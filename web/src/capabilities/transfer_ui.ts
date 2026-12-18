@@ -1,0 +1,537 @@
+import type { CommandEnvelope } from "../protocol/frames.ts";
+import {
+  downloadEncryptedFileBlob,
+  encryptedJsonFetch,
+  uploadEncryptedFileWithProgress,
+  type StoredSession,
+} from "../protocol/session_client.ts";
+import {
+  buildClipboardPullCommand,
+  buildClipboardPushCommand,
+} from "./clipboard.ts";
+import {
+  formatFileSize,
+  guessMimeTypeFromFileName,
+  normalizeUploadFileName,
+  type SharedFileItem,
+} from "./files.ts";
+import {
+  extractSafeHttpUrl,
+  filterOtherOnlinePeers,
+  formatFileProvenanceBadge,
+  isPreviewableImageName,
+  type OnlinePeer,
+  type TransferTargetId,
+} from "./peers.ts";
+
+export interface TransferPanelHooks {
+  nextReqId: () => string;
+  sendCommand: (cmd: CommandEnvelope, onReply?: (data: string | undefined, ok: boolean) => void) => void;
+  getSession: () => StoredSession | null;
+  onSessionUpdated: (updated: StoredSession) => void;
+  showBanner: (msg: string | null) => void;
+}
+
+export class TransferPanelController {
+  private readonly hooks: TransferPanelHooks;
+  private onlinePeers: OnlinePeer[] = [];
+  private selectedTransferTarget: TransferTargetId = "all";
+  private activeToastThumbUrl: string | null = null;
+
+  constructor(hooks: TransferPanelHooks) {
+    this.hooks = hooks;
+  }
+
+  bind(): void {
+    this.bindClipboard();
+    this.bindFileTransfer();
+  }
+
+  setOnlinePeers(peers: OnlinePeer[]): void {
+    this.onlinePeers = peers;
+    this.renderTransferTargets();
+  }
+
+  renderTransferTargets(): void {
+    const session = this.hooks.getSession();
+    const selfNameEl = document.getElementById("self-device-name");
+    if (selfNameEl && session) {
+      selfNameEl.textContent = session.deviceLabel;
+    }
+
+    const others = filterOtherOnlinePeers(this.onlinePeers, session?.deviceId ?? "");
+    if (
+      this.selectedTransferTarget !== "all" &&
+      this.selectedTransferTarget !== "host" &&
+      !others.some((p) => p.deviceId === this.selectedTransferTarget)
+    ) {
+      this.selectedTransferTarget = "all";
+    }
+
+    const pills = document.getElementById("transfer-target-pills");
+    if (!pills) return;
+    pills.innerHTML = "";
+
+    const options: { id: TransferTargetId; label: string }[] = [
+      {
+        id: "all",
+        label: others.length > 0 ? `🌐 全部设备 (${others.length + 1})` : "🌐 电脑 + 所有手机",
+      },
+      { id: "host", label: "💻 仅传电脑" },
+      ...others.map((p) => ({ id: p.deviceId, label: `📱 ${p.deviceLabel}` })),
+    ];
+
+    for (const opt of options) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `target-pill${this.selectedTransferTarget === opt.id ? " active" : ""}`;
+      btn.dataset.targetId = opt.id;
+      btn.textContent = opt.label;
+      pills.appendChild(btn);
+    }
+
+    const hintEl = document.getElementById("upload-target-hint");
+    if (hintEl) {
+      hintEl.textContent = `🔒 端到端加密传输 → 发送至：${this.currentTargetDisplayLabel()}`;
+    }
+  }
+
+  async refreshSharedFilesList(): Promise<void> {
+    const container = document.getElementById("shared-files-list")!;
+    const session = this.hooks.getSession();
+    if (!session) {
+      container.innerHTML = `<span class="card-label">尚未配对连接电脑</span>`;
+      return;
+    }
+    try {
+      const res = await encryptedJsonFetch<{ ok: boolean; files?: SharedFileItem[] }>(
+        session,
+        "GET",
+        "/api/files/list",
+      );
+      if (!res.ok || !res.data) {
+        container.innerHTML = `<span class="card-label">加载加密文件列表失败</span>`;
+        return;
+      }
+      const files = res.data.files ?? [];
+      container.innerHTML = "";
+      if (files.length === 0) {
+        const empty = document.createElement("span");
+        empty.className = "card-label";
+        empty.textContent = "暂无文件。手机拍的照片或电脑放入 Downloads/LAN Control 的文件都会加密传输并显示在这里。";
+        container.appendChild(empty);
+        return;
+      }
+      for (const item of files) {
+        const row = document.createElement("div");
+        row.className = "shared-file-row";
+
+        const info = document.createElement("div");
+        info.className = "shared-file-info";
+        const nameEl = document.createElement("span");
+        nameEl.className = "shared-file-name";
+        nameEl.textContent = item.name;
+        const metaEl = document.createElement("span");
+        metaEl.className = "shared-file-meta";
+        const badge = formatFileProvenanceBadge(
+          item.fromDeviceId,
+          item.fromLabel,
+          item.targetDeviceId,
+          item.targetLabel,
+          session.deviceId,
+        );
+        metaEl.textContent = badge
+          ? `${formatFileSize(item.sizeBytes)} · ${badge}`
+          : formatFileSize(item.sizeBytes);
+        info.append(nameEl, metaEl);
+
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "download-pill";
+        dlBtn.textContent = "⬇ 加密下载";
+        dlBtn.addEventListener("click", () => {
+          void this.triggerDecryptedSave(item.name, dlBtn);
+        });
+
+        row.append(info, dlBtn);
+        container.appendChild(row);
+      }
+    } catch {
+      container.innerHTML = `<span class="card-label">网络异常，无法读取电脑共享目录</span>`;
+    }
+  }
+
+  showIncomingFileToast(fromLabel: string, file: SharedFileItem): void {
+    const session = this.hooks.getSession();
+    if (!session) return;
+
+    this.revokeToastThumbUrl();
+    const toast = document.getElementById("peer-drop-toast")!;
+    const senderEl = document.getElementById("peer-toast-sender")!;
+    const thumbEl = document.getElementById("peer-toast-thumb") as HTMLImageElement;
+    const bodyEl = document.getElementById("peer-toast-body")!;
+    const actionsEl = document.getElementById("peer-toast-actions")!;
+
+    senderEl.textContent = `🔒 来自 ${fromLabel} 的加密文件`;
+    bodyEl.textContent = `${file.name} (${formatFileSize(file.sizeBytes)})`;
+    thumbEl.removeAttribute("src");
+    thumbEl.classList.add("hidden");
+
+    if (isPreviewableImageName(file.name) && file.sizeBytes <= 25 * 1024 * 1024) {
+      void downloadEncryptedFileBlob(
+        session,
+        file.name,
+        guessMimeTypeFromFileName(file.name),
+      )
+        .then((blob) => {
+          if (!blob || toast.classList.contains("hidden")) return;
+          this.revokeToastThumbUrl();
+          this.activeToastThumbUrl = URL.createObjectURL(blob);
+          thumbEl.src = this.activeToastThumbUrl;
+          thumbEl.classList.remove("hidden");
+        })
+        .catch(() => {
+          // Ignore preview failure
+        });
+    }
+
+    actionsEl.innerHTML = "";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "download-pill";
+    saveBtn.textContent = "⬇ 解密保存到本手机";
+    saveBtn.addEventListener("click", () => {
+      void this.triggerDecryptedSave(file.name, saveBtn);
+    });
+    actionsEl.appendChild(saveBtn);
+
+    toast.classList.remove("hidden");
+  }
+
+  showIncomingTextToast(fromLabel: string, text: string): void {
+    this.revokeToastThumbUrl();
+    const toast = document.getElementById("peer-drop-toast")!;
+    const senderEl = document.getElementById("peer-toast-sender")!;
+    const thumbEl = document.getElementById("peer-toast-thumb") as HTMLImageElement;
+    const bodyEl = document.getElementById("peer-toast-body")!;
+    const actionsEl = document.getElementById("peer-toast-actions")!;
+
+    senderEl.textContent = `🔒 来自 ${fromLabel} 的加密文字`;
+    thumbEl.removeAttribute("src");
+    thumbEl.classList.add("hidden");
+    bodyEl.textContent = text;
+
+    const clipArea = document.getElementById("clipboard-text") as HTMLTextAreaElement | null;
+    if (clipArea) {
+      clipArea.value = text;
+    }
+
+    actionsEl.innerHTML = "";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "chip-toggle active";
+    copyBtn.textContent = "📋 复制文字";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          copyBtn.textContent = "✓ 已复制";
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+      const temp = document.createElement("textarea");
+      temp.value = text;
+      temp.style.position = "fixed";
+      temp.style.opacity = "0";
+      document.body.appendChild(temp);
+      temp.focus();
+      temp.select();
+      document.execCommand("copy");
+      document.body.removeChild(temp);
+      copyBtn.textContent = "✓ 已复制";
+    });
+    actionsEl.appendChild(copyBtn);
+
+    const safeUrl = extractSafeHttpUrl(text);
+    if (safeUrl) {
+      const openLink = document.createElement("a");
+      openLink.className = "download-pill";
+      openLink.href = safeUrl;
+      openLink.target = "_blank";
+      openLink.rel = "noopener noreferrer";
+      openLink.textContent = "🔗 打开链接";
+      actionsEl.appendChild(openLink);
+    }
+
+    toast.classList.remove("hidden");
+  }
+
+  private revokeToastThumbUrl(): void {
+    if (this.activeToastThumbUrl) {
+      URL.revokeObjectURL(this.activeToastThumbUrl);
+      this.activeToastThumbUrl = null;
+    }
+  }
+
+  private async triggerDecryptedSave(fileName: string, btnEl: HTMLButtonElement): Promise<void> {
+    const session = this.hooks.getSession();
+    if (!session) return;
+    const origText = btnEl.textContent;
+    btnEl.disabled = true;
+    btnEl.textContent = "解密中…";
+    try {
+      const blob = await downloadEncryptedFileBlob(
+        session,
+        fileName,
+        guessMimeTypeFromFileName(fileName),
+      );
+      if (!blob) {
+        btnEl.textContent = "下载失败";
+        return;
+      }
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(objUrl), 30_000);
+      btnEl.textContent = "✓ 已保存";
+    } catch {
+      btnEl.textContent = "校验失败";
+    } finally {
+      btnEl.disabled = false;
+      window.setTimeout(() => {
+        btnEl.textContent = origText;
+      }, 2200);
+    }
+  }
+
+  private currentTargetDisplayLabel(): string {
+    if (this.selectedTransferTarget === "all") return "全部设备";
+    if (this.selectedTransferTarget === "host") return "仅电脑";
+    const found = this.onlinePeers.find((p) => p.deviceId === this.selectedTransferTarget);
+    return found ? found.deviceLabel : "全部设备";
+  }
+
+  private bindClipboard(): void {
+    const clipArea = document.getElementById("clipboard-text") as HTMLTextAreaElement;
+    const statusEl = document.getElementById("clipboard-status")!;
+
+    const flashStatus = (msg: string) => {
+      statusEl.textContent = msg;
+      window.setTimeout(() => {
+        if (statusEl.textContent === msg) statusEl.textContent = "";
+      }, 2200);
+    };
+
+    const pushClip = (pasteImmediately: boolean) => {
+      const cmd = buildClipboardPushCommand(
+        this.hooks.nextReqId(),
+        clipArea.value,
+        pasteImmediately,
+      );
+      if (!cmd) {
+        flashStatus("内容为空");
+        return;
+      }
+      this.hooks.sendCommand(cmd, (_data, ok) => {
+        flashStatus(ok ? (pasteImmediately ? "已加密粘贴到电脑" : "已加密写入电脑剪贴板") : "发送失败");
+      });
+    };
+
+    document.getElementById("btn-clip-push-paste")!.addEventListener("click", () => pushClip(true));
+
+    document.getElementById("btn-peer-send-text")!.addEventListener("click", async () => {
+      const text = clipArea.value.trim();
+      if (!text) {
+        flashStatus("内容为空");
+        return;
+      }
+      const session = this.hooks.getSession();
+      if (!session) {
+        flashStatus("尚未配对");
+        return;
+      }
+      const target =
+        this.selectedTransferTarget === "host" ? "all" : this.selectedTransferTarget;
+      try {
+        const res = await encryptedJsonFetch<{ ok: boolean }>(
+          session,
+          "POST",
+          "/api/peers/text",
+          { target, text },
+        );
+        flashStatus(res.ok ? "已加密推送至在线手机" : "发送失败");
+      } catch {
+        flashStatus("网络错误");
+      }
+    });
+
+    document.getElementById("btn-clip-pull")!.addEventListener("click", () => {
+      const cmd = buildClipboardPullCommand(this.hooks.nextReqId());
+      this.hooks.sendCommand(cmd, (data, ok) => {
+        if (ok) {
+          clipArea.value = data ?? "";
+          flashStatus("已从电脑加密拉取");
+        } else {
+          flashStatus("拉取失败");
+        }
+      });
+    });
+
+    document.getElementById("btn-clip-copy-phone")!.addEventListener("click", async () => {
+      if (!clipArea.value) return;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(clipArea.value);
+          flashStatus("已复制到手机");
+          return;
+        }
+      } catch {
+        // Fallback below for plain HTTP LAN context
+      }
+      clipArea.focus();
+      clipArea.select();
+      const copied = document.execCommand("copy");
+      flashStatus(copied ? "已复制到手机" : "请长按文本框复制");
+    });
+  }
+
+  private bindFileTransfer(): void {
+    const cameraInput = document.getElementById("input-camera-capture") as HTMLInputElement;
+    const filePicker = document.getElementById("input-file-picker") as HTMLInputElement;
+    const progressBox = document.getElementById("upload-progress-box")!;
+    const fileLabel = document.getElementById("upload-file-label")!;
+    const speedLabel = document.getElementById("upload-speed-label")!;
+    const fillBar = document.getElementById("upload-progress-fill")!;
+
+    const enqueueUploadBatch = async (files: FileList | null, isCameraCapture: boolean) => {
+      if (!files || files.length === 0) return;
+      const list = Array.from(files);
+      const session = this.hooks.getSession();
+      if (!session) {
+        this.hooks.showBanner("尚未配对电脑，请先扫码配对后再传文件。");
+        return;
+      }
+
+      progressBox.classList.remove("hidden");
+      let successCount = 0;
+      let lastSavedName = "";
+
+      for (let i = 0; i < list.length; i += 1) {
+        const file = list[i]!;
+        const uploadName = normalizeUploadFileName(file.name, isCameraCapture, new Date());
+        const prefix = list.length > 1 ? `(${i + 1}/${list.length}) ` : "";
+        fileLabel.textContent = `🔒 ${prefix}正在加密并发送：${uploadName}`;
+        speedLabel.textContent = "加密中…";
+        fillBar.style.width = "0%";
+
+        const startedAt = performance.now();
+        const result = await uploadEncryptedFileWithProgress(
+          session,
+          file,
+          uploadName,
+          this.selectedTransferTarget,
+          (loaded, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((loaded * 100) / total)) : 100;
+            const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+            const mbps = loaded / (1024 * 1024) / elapsedSec;
+            fillBar.style.width = `${pct}%`;
+            speedLabel.textContent = `${pct}% · ${mbps.toFixed(1)} MB/s`;
+          },
+        );
+
+        if (result.ok) {
+          successCount += 1;
+          lastSavedName = result.savedName ?? uploadName;
+          fillBar.style.width = "100%";
+        } else {
+          fileLabel.textContent = `❌ 上传失败：${uploadName}`;
+          speedLabel.textContent = "请重试";
+        }
+      }
+
+      if (successCount > 0) {
+        const destName = this.currentTargetDisplayLabel();
+        fileLabel.textContent =
+          list.length === 1
+            ? `✓ 已加密发送至 ${destName}：${lastSavedName}`
+            : `✓ 已全部加密发送至 ${destName}（共 ${successCount} 个文件）`;
+        speedLabel.textContent = "完成";
+        void this.refreshSharedFilesList();
+      }
+    };
+
+    cameraInput.addEventListener("change", () => {
+      void enqueueUploadBatch(cameraInput.files, true);
+      cameraInput.value = "";
+    });
+
+    filePicker.addEventListener("change", () => {
+      void enqueueUploadBatch(filePicker.files, false);
+      filePicker.value = "";
+    });
+
+    document.getElementById("btn-refresh-files")!.addEventListener("click", () => {
+      void this.refreshSharedFilesList();
+    });
+
+    const pillsContainer = document.getElementById("transfer-target-pills")!;
+    pillsContainer.addEventListener("click", (ev) => {
+      const pill = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-target-id]");
+      if (!pill || !pill.dataset.targetId) return;
+      this.selectedTransferTarget = pill.dataset.targetId;
+      this.renderTransferTargets();
+    });
+
+    const renameBox = document.getElementById("rename-inline-box")!;
+    const renameInput = document.getElementById("rename-device-input") as HTMLInputElement;
+    document.getElementById("btn-rename-device")!.addEventListener("click", () => {
+      const hidden = renameBox.classList.toggle("hidden");
+      if (!hidden) {
+        renameInput.value = this.hooks.getSession()?.deviceLabel ?? "";
+        renameInput.focus();
+      }
+    });
+
+    const submitRename = async () => {
+      const label = renameInput.value.trim();
+      const session = this.hooks.getSession();
+      if (!label || !session) return;
+      try {
+        const res = await encryptedJsonFetch<{ ok: boolean; deviceLabel?: string }>(
+          session,
+          "POST",
+          "/api/device/rename",
+          { label },
+        );
+        if (res.ok && res.data) {
+          const nextSession: StoredSession = {
+            ...session,
+            deviceLabel: res.data.deviceLabel ?? label,
+          };
+          this.hooks.onSessionUpdated(nextSession);
+          renameBox.classList.add("hidden");
+          this.renderTransferTargets();
+        }
+      } catch {
+        // Ignore
+      }
+    };
+
+    document.getElementById("btn-save-device-name")!.addEventListener("click", () => {
+      void submitRename();
+    });
+
+    document.getElementById("btn-close-peer-toast")!.addEventListener("click", () => {
+      this.revokeToastThumbUrl();
+      document.getElementById("peer-drop-toast")!.classList.add("hidden");
+    });
+
+    this.renderTransferTargets();
+  }
+}

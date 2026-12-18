@@ -1,13 +1,25 @@
 import {
+  utf8Decode,
+  utf8Encode,
+  WS_KIND_BINARY,
+  WS_KIND_TEXT,
+  type WsCipherSession,
+} from "./protocol/crypto.ts";
+import {
   createCommand,
   encodePointerFrame,
   POINTER_OP,
   type CommandEnvelope,
 } from "./protocol/frames.ts";
 import {
+  buildEncryptedWsConnect,
   computeReconnectDelayMs,
   detectMobileDeviceLabel,
+  encryptedJsonFetch,
+  extractPairingFromHash,
   extractTicketFromHash,
+  performEncryptedPairing,
+  type QrPairingFragment,
   type StoredSession,
 } from "./protocol/session_client.ts";
 import {
@@ -23,27 +35,13 @@ import {
   type KeyboardInputMode,
   type ModifierKey,
 } from "./capabilities/keyboard.ts";
-import { DEFAULT_DECK_TILES, formatElapsedTimer } from "./capabilities/deck.ts";
+import { bindDeckAndPresenter } from "./capabilities/deck.ts";
+import type { SharedFileItem } from "./capabilities/files.ts";
 import {
-  buildClipboardPullCommand,
-  buildClipboardPushCommand,
-} from "./capabilities/clipboard.ts";
-import {
-  buildFileDownloadUrl,
-  buildFileUploadUrl,
-  formatFileSize,
-  normalizeUploadFileName,
-  type SharedFileItem,
-} from "./capabilities/files.ts";
-import {
-  extractSafeHttpUrl,
-  filterOtherOnlinePeers,
   formatDistinctDeviceLabel,
-  formatFileProvenanceBadge,
-  isPreviewableImageName,
   type OnlinePeer,
-  type TransferTargetId,
 } from "./capabilities/peers.ts";
+import { TransferPanelController } from "./capabilities/transfer_ui.ts";
 import {
   buildNormDragCommand,
   buildNormTapCommand,
@@ -63,7 +61,8 @@ import {
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
 
-const STORAGE_KEY = "lan_control_session_v1";
+const LEGACY_STORAGE_KEY = "lan_control_session_v1";
+const STORAGE_KEY = "lan_control_session_v2";
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
 
 function loadTouchpadPrefs(): Partial<TouchpadPreferences> {
@@ -84,12 +83,31 @@ function saveTouchpadPrefs(prefs: TouchpadPreferences): void {
   }
 }
 
+function consumeLegacyUnencryptedSession(): string | null {
+  try {
+    const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
+    if (raw) {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      const parsed = JSON.parse(raw) as { deviceId?: string };
+      return parsed.deviceId ?? "upgraded";
+    }
+  } catch {
+    // Ignore
+  }
+  return null;
+}
+
 function loadStoredSession(): StoredSession | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<StoredSession>;
-    if (parsed.deviceId && parsed.sessionToken && parsed.deviceLabel) {
+    if (
+      parsed.deviceId &&
+      parsed.masterKeyB64 &&
+      parsed.deviceLabel &&
+      parsed.hostFingerprint
+    ) {
       return parsed as StoredSession;
     }
   } catch {
@@ -114,8 +132,8 @@ function clearStoredSession(): void {
   }
 }
 
-function getOrCreateDeviceId(): string {
-  const existing = loadStoredSession()?.deviceId;
+function getOrCreateDeviceId(legacyDeviceId: string | null): string {
+  const existing = loadStoredSession()?.deviceId ?? (legacyDeviceId !== "upgraded" ? legacyDeviceId : null);
   if (existing) return existing;
   const rand = Math.random().toString(36).slice(2, 10);
   return `rem_${rand}`;
@@ -123,6 +141,7 @@ function getOrCreateDeviceId(): string {
 
 class LanControlApp {
   private ws: WebSocket | null = null;
+  private wsCipher: WsCipherSession | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
@@ -130,13 +149,9 @@ class LanControlApp {
   private dragLocked = false;
   private isImeComposing = false;
   private kbMode: KeyboardInputMode = "live";
-  private presenterTimerId: number | null = null;
-  private presenterStartSec = 0;
   private readonly modifierBar = new StickyModifierBar();
   private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
   private currentSession: StoredSession | null = null;
-  private onlinePeers: OnlinePeer[] = [];
-  private selectedTransferTarget: TransferTargetId = "all";
 
   private activePanelId = "pointer";
   private screenQuality: ScreenQualityName = "native";
@@ -159,21 +174,56 @@ class LanControlApp {
   private readonly connDot = document.getElementById("conn-dot")!;
   private readonly connLabel = document.getElementById("conn-label")!;
   private readonly latencyPill = document.getElementById("latency-pill")!;
+  private readonly e2eePill = document.getElementById("e2ee-pill")!;
   private readonly banner = document.getElementById("pairing-banner")!;
+
+  private readonly transferPanel = new TransferPanelController({
+    nextReqId: () => this.nextReqId(),
+    sendCommand: (cmd, onReply) => {
+      if (onReply) {
+        this.pendingReplies.set(cmd.id, onReply);
+      }
+      this.sendCommand(cmd);
+    },
+    getSession: () => this.currentSession ?? loadStoredSession(),
+    onSessionUpdated: (updated) => {
+      this.currentSession = updated;
+      saveStoredSession(updated);
+    },
+    showBanner: (msg) => this.showBanner(msg),
+  });
 
   async boot(): Promise<void> {
     this.bindTabs();
     this.bindTouchpad();
     this.bindScreenViewer();
     this.bindKeyboard();
-    this.renderDeck();
-    this.bindClipboard();
-    this.bindFileTransfer();
+    bindDeckAndPresenter({
+      nextReqId: () => this.nextReqId(),
+      sendCommand: (cmd) => this.sendCommand(cmd),
+      isImeComposing: () => this.isImeComposing,
+      isImmersiveFullscreen: () => this.fsCtrl.immersive,
+      exitImmersiveFullscreen: () => this.exitScreenFullscreen(),
+    });
+    this.transferPanel.bind();
 
-    const ticket = extractTicketFromHash(window.location.hash);
-    if (ticket) {
+    const legacyDeviceId = consumeLegacyUnencryptedSession();
+    const rawHash = window.location.hash;
+    const pairingFrag = extractPairingFromHash(rawHash);
+    const bareTicket = !pairingFrag ? extractTicketFromHash(rawHash) : null;
+
+    if (pairingFrag || bareTicket) {
       history.replaceState(null, "", window.location.pathname + window.location.search);
-      const paired = await this.redeemTicket(ticket);
+    }
+
+    if (bareTicket && !pairingFrag) {
+      this.setConnectionState("disconnected", "需刷新二维码");
+      this.showBanner("检测到旧版明文二维码，请刷新电脑端二维码后重新扫码以启用端到端加密。");
+      return;
+    }
+
+    if (pairingFrag) {
+      const paired = await this.redeemEncryptedQr(pairingFrag, legacyDeviceId);
       if (paired) {
         this.connectWebSocket(paired);
         return;
@@ -187,7 +237,11 @@ class LanControlApp {
     }
 
     this.setConnectionState("disconnected", "未配对");
-    this.showBanner("请使用手机相机重新扫描电脑端显示的配对二维码。");
+    this.showBanner(
+      legacyDeviceId
+        ? "已升级端到端加密（E2EE）安全协议，请重新扫描电脑端二维码完成加密配对。"
+        : "请使用手机相机扫描电脑端显示的加密配对二维码。",
+    );
   }
 
   private nextReqId(): string {
@@ -195,9 +249,19 @@ class LanControlApp {
     return `cmd_${this.reqSeq}`;
   }
 
-  private setConnectionState(state: "connected" | "connecting" | "disconnected", text: string): void {
+  private setConnectionState(
+    state: "connected" | "connecting" | "disconnected",
+    text: string,
+    fingerprint?: string,
+  ): void {
     this.connDot.className = `status-dot ${state === "disconnected" ? "" : state}`.trim();
     this.connLabel.textContent = text;
+    if (state === "connected" && fingerprint) {
+      this.e2eePill.textContent = `🔒 ${fingerprint}`;
+      this.e2eePill.classList.remove("hidden");
+    } else {
+      this.e2eePill.classList.add("hidden");
+    }
   }
 
   private showBanner(message: string | null): void {
@@ -210,37 +274,29 @@ class LanControlApp {
     }
   }
 
-  private async redeemTicket(ticket: string): Promise<StoredSession | null> {
-    this.setConnectionState("connecting", "正在配对…");
-    const deviceId = getOrCreateDeviceId();
+  private async redeemEncryptedQr(
+    frag: QrPairingFragment,
+    legacyDeviceId: string | null,
+  ): Promise<StoredSession | null> {
+    this.setConnectionState("connecting", "正在加密握手…");
+    const deviceId = getOrCreateDeviceId(legacyDeviceId);
     const deviceLabel = formatDistinctDeviceLabel(
       detectMobileDeviceLabel(navigator.userAgent),
       deviceId,
     );
     try {
-      const resp = await fetch("/api/pair", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ticket, deviceId, deviceLabel }),
-      });
-      const body = (await resp.json()) as {
-        ok: boolean;
-        deviceLabel?: string;
-        sessionToken?: string;
-        error?: string;
-      };
-      if (!resp.ok || !body.ok || !body.sessionToken) {
-        this.showBanner(`配对票据无效或已过期（${body.error ?? "unauthorized"}），请重新扫码。`);
+      const res = await performEncryptedPairing(frag, deviceId, deviceLabel);
+      if (!res.ok) {
+        const msg =
+          res.error === "mitm_verification_failed"
+            ? "端到端公钥校验失败（疑似非安全网络干扰），请靠近路由器并刷新二维码重试。"
+            : `配对票据无效或已过期（${res.error}），请重新扫码。`;
+        this.showBanner(msg);
         return null;
       }
-      const session: StoredSession = {
-        deviceId,
-        deviceLabel: body.deviceLabel ?? deviceLabel,
-        sessionToken: body.sessionToken,
-      };
-      saveStoredSession(session);
+      saveStoredSession(res.session);
       this.showBanner(null);
-      return session;
+      return res.session;
     } catch {
       this.showBanner("无法连接电脑局域网服务，请确认手机与电脑处于同一 Wi-Fi。");
       return null;
@@ -249,44 +305,50 @@ class LanControlApp {
 
   private async verifyStoredSession(session: StoredSession): Promise<boolean> {
     try {
-      const resp = await fetch("/api/session/verify", {
-        headers: { Authorization: `Bearer ${session.sessionToken}` },
-      });
-      if (resp.status === 401) {
+      const res = await encryptedJsonFetch<{
+        ok?: boolean;
+        deviceLabel?: string;
+        hostFingerprint?: string;
+      }>(session, "GET", "/api/session/verify");
+      if (res.status === 401 || res.status === 403) {
         clearStoredSession();
         return false;
       }
-      if (resp.ok) {
-        const body = (await resp.json()) as { deviceLabel?: string };
-        if (body.deviceLabel && body.deviceLabel !== session.deviceLabel) {
-          session.deviceLabel = body.deviceLabel;
+      if (res.ok && res.data) {
+        if (res.data.hostFingerprint && res.data.hostFingerprint !== session.hostFingerprint) {
+          clearStoredSession();
+          return false;
+        }
+        if (res.data.deviceLabel && res.data.deviceLabel !== session.deviceLabel) {
+          session.deviceLabel = res.data.deviceLabel;
           saveStoredSession(session);
         }
       }
-      return resp.ok;
+      return res.ok;
     } catch {
-      // Temporary Wi-Fi blip: keep token and let WS reconnect handle recovery
+      // Temporary Wi-Fi blip: keep session key and let WS reconnect handle recovery
       return true;
     }
   }
 
   private connectWebSocket(session: StoredSession): void {
     this.currentSession = session;
-    this.renderTransferTargets();
+    this.transferPanel.renderTransferTargets();
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.setConnectionState("connecting", "连接中…");
+    this.setConnectionState("connecting", "建立加密通道…");
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(session.sessionToken)}`;
-    const ws = new WebSocket(wsUrl);
+    const { url, cipher } = buildEncryptedWsConnect(session, proto, window.location.host);
+    const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.wsCipher = cipher;
 
     ws.addEventListener("open", () => {
       this.reconnectAttempt = 0;
-      this.setConnectionState("connected", "已连接电脑");
+      this.setConnectionState("connected", "已加密连接", session.hostFingerprint);
       this.showBanner(null);
       this.startHeartbeat();
       if (this.activePanelId === "screen") {
@@ -295,60 +357,31 @@ class LanControlApp {
     });
 
     ws.addEventListener("message", (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
-        this.onBinaryFrame(new Uint8Array(ev.data));
+      if (!(ev.data instanceof ArrayBuffer) || !this.wsCipher) {
+        ws.close();
         return;
       }
-      if (typeof ev.data === "string") {
-        try {
-          const msg = JSON.parse(ev.data) as {
-            type?: string;
-            ts?: number;
-            id?: string;
-            ok?: boolean;
-            data?: string;
-            peers?: OnlinePeer[];
-            fromId?: string;
-            fromLabel?: string;
-            file?: SharedFileItem;
-            text?: string;
-          };
-          if (msg.type === "pong" && typeof msg.ts === "number") {
-            const rtt = Math.max(1, Date.now() - msg.ts);
-            this.latencyPill.textContent = `${rtt} ms`;
-          } else if (msg.type === "peers_updated" && Array.isArray(msg.peers)) {
-            this.onlinePeers = msg.peers;
-            const me = msg.peers.find((p) => p.deviceId === session.deviceId);
-            if (me && me.deviceLabel !== session.deviceLabel) {
-              session.deviceLabel = me.deviceLabel;
-              saveStoredSession(session);
-            }
-            this.renderTransferTargets();
-          } else if (msg.type === "peer_file_drop" && msg.file && msg.fromLabel) {
-            this.showIncomingFileToast(msg.fromLabel, msg.file);
-            if (this.activePanelId === "clipboard") {
-              void this.refreshSharedFilesList();
-            }
-          } else if (msg.type === "peer_text_drop" && typeof msg.text === "string" && msg.fromLabel) {
-            this.showIncomingTextToast(msg.fromLabel, msg.text);
-          } else if (msg.id && this.pendingReplies.has(msg.id)) {
-            const resolver = this.pendingReplies.get(msg.id)!;
-            this.pendingReplies.delete(msg.id);
-            resolver(msg.data, Boolean(msg.ok));
-          }
-        } catch {
-          // Ignore non-JSON frames
+      try {
+        const opened = this.wsCipher.openFrame(new Uint8Array(ev.data));
+        if (opened.kind === WS_KIND_BINARY) {
+          this.onBinaryFrame(opened.payload);
+        } else if (opened.kind === WS_KIND_TEXT) {
+          this.onDecryptedTextFrame(utf8Decode(opened.payload), session);
         }
+      } catch {
+        // Reject tampered or replayed frame by terminating connection
+        ws.close();
       }
     });
 
     ws.addEventListener("close", async () => {
       this.stopHeartbeat();
       this.ws = null;
+      this.wsCipher = null;
       const stillValid = await this.verifyStoredSession(session);
       if (!stillValid) {
         this.setConnectionState("disconnected", "授权已失效");
-        this.showBanner("电脑端已解除此手机授权，请重新扫码配对。");
+        this.showBanner("电脑端已解除此手机授权或更换了主机密钥，请重新扫码配对。");
         return;
       }
       const delay = computeReconnectDelayMs(this.reconnectAttempt);
@@ -358,12 +391,57 @@ class LanControlApp {
     });
   }
 
+  private onDecryptedTextFrame(rawText: string, session: StoredSession): void {
+    try {
+      const msg = JSON.parse(rawText) as {
+        type?: string;
+        ts?: number;
+        id?: string;
+        ok?: boolean;
+        data?: string;
+        peers?: OnlinePeer[];
+        fromId?: string;
+        fromLabel?: string;
+        file?: SharedFileItem;
+        text?: string;
+      };
+      if (msg.type === "pong" && typeof msg.ts === "number") {
+        const rtt = Math.max(1, Date.now() - msg.ts);
+        this.latencyPill.textContent = `${rtt} ms`;
+      } else if (msg.type === "peers_updated" && Array.isArray(msg.peers)) {
+        const me = msg.peers.find((p) => p.deviceId === session.deviceId);
+        if (me && me.deviceLabel !== session.deviceLabel) {
+          session.deviceLabel = me.deviceLabel;
+          saveStoredSession(session);
+        }
+        this.transferPanel.setOnlinePeers(msg.peers);
+      } else if (msg.type === "peer_file_drop" && msg.file && msg.fromLabel) {
+        this.transferPanel.showIncomingFileToast(msg.fromLabel, msg.file);
+        if (this.activePanelId === "clipboard") {
+          void this.transferPanel.refreshSharedFilesList();
+        }
+      } else if (msg.type === "peer_text_drop" && typeof msg.text === "string" && msg.fromLabel) {
+        this.transferPanel.showIncomingTextToast(msg.fromLabel, msg.text);
+      } else if (msg.id && this.pendingReplies.has(msg.id)) {
+        const resolver = this.pendingReplies.get(msg.id)!;
+        this.pendingReplies.delete(msg.id);
+        resolver(msg.data, Boolean(msg.ok));
+      }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+
+  private sendEncryptedText(text: string): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsCipher) {
+      this.ws.send(this.wsCipher.sealFrame(WS_KIND_TEXT, utf8Encode(text)));
+    }
+  }
+
   private startHeartbeat(): void {
     this.stopHeartbeat();
     const sendPing = () => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
-      }
+      this.sendEncryptedText(JSON.stringify({ type: "ping", ts: Date.now() }));
     };
     sendPing();
     this.pingTimer = window.setInterval(sendPing, 3000);
@@ -377,14 +455,23 @@ class LanControlApp {
   }
 
   private sendCommand(cmd: CommandEnvelope): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(cmd));
-    }
+    this.sendEncryptedText(JSON.stringify(cmd));
   }
 
-  private sendPointerBinary(op: typeof POINTER_OP.MOVE | typeof POINTER_OP.SCROLL, dx: number, dy: number, dtMs: number): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && (dx !== 0 || dy !== 0)) {
-      this.ws.send(encodePointerFrame({ op, dx, dy, dtMs }));
+  private sendPointerBinary(
+    op: typeof POINTER_OP.MOVE | typeof POINTER_OP.SCROLL,
+    dx: number,
+    dy: number,
+    dtMs: number,
+  ): void {
+    if (
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN &&
+      this.wsCipher &&
+      (dx !== 0 || dy !== 0)
+    ) {
+      const raw9 = encodePointerFrame({ op, dx, dy, dtMs });
+      this.ws.send(this.wsCipher.sealFrame(WS_KIND_BINARY, raw9));
     }
   }
 
@@ -414,7 +501,7 @@ class LanControlApp {
       }
 
       if (panelId === "clipboard") {
-        void this.refreshSharedFilesList();
+        void this.transferPanel.refreshSharedFilesList();
       }
     });
   }
@@ -426,7 +513,7 @@ class LanControlApp {
       this.sendCommand(buildScreenUnsubscribeCommand(this.nextReqId()));
       return;
     }
-    hud.textContent = "正在连接桌面画面流…";
+    hud.textContent = "正在连接加密桌面画面流…";
     const cmd = buildScreenSubscribeCommand(
       this.nextReqId(),
       this.screenQuality,
@@ -493,7 +580,7 @@ class LanControlApp {
             this.lastFpsTickMs = now;
           }
           document.getElementById("screen-hud")!.textContent =
-            `${parsed.width}×${parsed.height} · ${this.measuredFps || 1} fps` +
+            `🔒 ${parsed.width}×${parsed.height} · ${this.measuredFps || 1} fps` +
             (this.screenTransform.zoom > 1.02 ? ` · ${Math.round(this.screenTransform.zoom * 100)}%` : "");
 
           this.redrawScreenCanvas();
@@ -620,7 +707,6 @@ class LanControlApp {
     const rot = this.currentScreenRotation(physW, physH);
     stage.dataset.rot = String(rot);
 
-    // Show ↻ 翻转 button in floating menu whenever portrait-lock 90/270 projection is active
     const rotateBtn = document.getElementById("btn-float-rotate");
     if (rotateBtn) {
       rotateBtn.classList.toggle("hidden", rot === 0);
@@ -728,7 +814,6 @@ class LanControlApp {
     });
     document.addEventListener("fullscreenchange", () => {
       if (!document.fullscreenElement && this.fsCtrl.immersive) {
-        // Android system swipe exited native fullscreen: disarm auto-reentry immediately!
         this.exitScreenFullscreen();
       }
     });
@@ -739,7 +824,6 @@ class LanControlApp {
       }
     });
 
-    // Prevent floating dock touches from leaking onto underlying canvas pointer capture
     document.getElementById("screen-float-dock")!.addEventListener("pointerdown", (ev) => {
       ev.stopPropagation();
     });
@@ -906,7 +990,6 @@ class LanControlApp {
       this.sendCommand(cmd);
     });
 
-    // Inline mini-keyboard so users can type while watching the live desktop screen
     kbToggleBtn.addEventListener("click", () => {
       const hidden = miniKb.classList.toggle("hidden");
       kbToggleBtn.classList.toggle("active", !hidden);
@@ -951,7 +1034,6 @@ class LanControlApp {
       this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
     });
 
-    // Dual-mode canvas gestures: Trackpad Overlay vs Direct Touch + Pinch-Zoom
     const overlayTrackpad = new TouchpadGestureEngine(loadTouchpadPrefs());
     const pointers = new Map<number, { x: number; y: number }>();
     let downTimeMs = 0;
@@ -1103,7 +1185,6 @@ class LanControlApp {
 
       if (pointers.size === 1 && maxTouches === 1 && !longPressFired && totalTravel > 10) {
         if (this.screenTransform.zoom > 1.05) {
-          // When zoomed in, 1-finger drag smoothly pans the zoomed viewport
           const lPan = physicalDeltaToLogical(dx, dy, rot);
           this.screenTransform.applyPinchAndPan(
             1,
@@ -1116,7 +1197,6 @@ class LanControlApp {
           );
           this.redrawScreenCanvas();
         } else {
-          // At 100% view, 1-finger drag directly drags windows/selections on Mac desktop
           if (!draggingDesktop) {
             const startNorm = toNorm(downPos.x, downPos.y);
             if (startNorm) {
@@ -1284,8 +1364,8 @@ class LanControlApp {
       const isBatch = this.kbMode === "batch";
       sendBtn.classList.toggle("hidden", !isBatch);
       imeInput.placeholder = isBatch
-        ? "草稿模式：可自由编辑多行文字，点击下方「发送草稿」一次性上屏…"
-        : "实时模式：手机选词/语音上屏即刻同步到电脑…";
+        ? "草稿模式：可自由编辑多行文字，点击下方「发送草稿」一次性加密上屏…"
+        : "实时模式：手机选词/语音上屏即刻端到端加密同步到电脑…";
     });
 
     const flushBatchText = () => {
@@ -1318,7 +1398,6 @@ class LanControlApp {
     });
     imeInput.addEventListener("compositionend", () => {
       this.isImeComposing = false;
-      // Defer clearing until after mobile Safari finishes committing composition state
       queueMicrotask(tryFlushLiveInput);
     });
     imeInput.addEventListener("input", () => {
@@ -1399,567 +1478,6 @@ class LanControlApp {
         }),
       );
     });
-  }
-
-  private renderDeck(): void {
-    const grid = document.getElementById("deck-grid")!;
-    grid.innerHTML = "";
-    for (const tile of DEFAULT_DECK_TILES) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "deck-tile";
-      btn.textContent = tile.label;
-      btn.dataset.cap = tile.cap;
-      btn.dataset.action = tile.action;
-      grid.appendChild(btn);
-    }
-    grid.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".deck-tile");
-      if (!btn || !btn.dataset.cap || !btn.dataset.action) return;
-      this.sendCommand(createCommand(this.nextReqId(), btn.dataset.cap, btn.dataset.action));
-    });
-
-    // Media & precise volume slider
-    const panelDeck = document.getElementById("panel-deck")!;
-    panelDeck.addEventListener("click", (ev) => {
-      const mediaBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-media]");
-      if (!mediaBtn || !mediaBtn.dataset.media) return;
-      this.sendCommand(createCommand(this.nextReqId(), "media", mediaBtn.dataset.media));
-    });
-
-    const volSlider = document.getElementById("volume-slider") as HTMLInputElement;
-    const volLabel = document.getElementById("vol-label")!;
-    let volDebounce: number | null = null;
-    volSlider.addEventListener("input", () => {
-      volLabel.textContent = `${volSlider.value}%`;
-      if (volDebounce !== null) window.clearTimeout(volDebounce);
-      volDebounce = window.setTimeout(() => {
-        this.sendCommand(
-          createCommand(this.nextReqId(), "media", "volume_set", { level: volSlider.value }),
-        );
-      }, 90);
-    });
-
-    // Fullscreen PPT / Keynote Presenter overlay with layered Esc unwind
-    const overlay = document.getElementById("presenter-overlay")!;
-    const timerEl = document.getElementById("presenter-timer")!;
-
-    const updateTimer = () => {
-      const elapsed = Math.floor(Date.now() / 1000) - this.presenterStartSec;
-      timerEl.textContent = formatElapsedTimer(elapsed);
-    };
-
-    const closePresenter = () => {
-      overlay.classList.add("hidden");
-      if (this.presenterTimerId !== null) {
-        window.clearInterval(this.presenterTimerId);
-        this.presenterTimerId = null;
-      }
-    };
-
-    document.getElementById("btn-open-presenter")!.addEventListener("click", () => {
-      overlay.classList.remove("hidden");
-      this.presenterStartSec = Math.floor(Date.now() / 1000);
-      updateTimer();
-      if (this.presenterTimerId !== null) window.clearInterval(this.presenterTimerId);
-      this.presenterTimerId = window.setInterval(updateTimer, 1000);
-    });
-
-    document.getElementById("btn-close-presenter")!.addEventListener("click", closePresenter);
-    document.getElementById("btn-reset-timer")!.addEventListener("click", () => {
-      this.presenterStartSec = Math.floor(Date.now() / 1000);
-      updateTimer();
-    });
-
-    overlay.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-deck]");
-      if (!btn || !btn.dataset.deck) return;
-      this.sendCommand(createCommand(this.nextReqId(), "deck", btn.dataset.deck));
-    });
-
-    window.addEventListener("keydown", (ev) => {
-      if (ev.isComposing || this.isImeComposing || ev.keyCode === 229) return;
-      if (ev.key === "Escape") {
-        const qualityPop = document.getElementById("screen-quality-popover");
-        if (qualityPop && !qualityPop.classList.contains("hidden")) {
-          ev.preventDefault();
-          qualityPop.classList.add("hidden");
-        } else if (!overlay.classList.contains("hidden")) {
-          ev.preventDefault();
-          closePresenter();
-        } else if (this.fsCtrl.immersive) {
-          ev.preventDefault();
-          this.exitScreenFullscreen();
-        }
-      }
-    });
-  }
-
-  private bindClipboard(): void {
-    const clipArea = document.getElementById("clipboard-text") as HTMLTextAreaElement;
-    const statusEl = document.getElementById("clipboard-status")!;
-
-    const flashStatus = (msg: string) => {
-      statusEl.textContent = msg;
-      window.setTimeout(() => {
-        if (statusEl.textContent === msg) statusEl.textContent = "";
-      }, 2200);
-    };
-
-    const pushClip = (pasteImmediately: boolean) => {
-      const cmd = buildClipboardPushCommand(this.nextReqId(), clipArea.value, pasteImmediately);
-      if (!cmd) {
-        flashStatus("内容为空");
-        return;
-      }
-      this.pendingReplies.set(cmd.id, (_data, ok) => {
-        flashStatus(ok ? (pasteImmediately ? "已粘贴到电脑" : "已写入电脑剪贴板") : "发送失败");
-      });
-      this.sendCommand(cmd);
-    };
-
-    document.getElementById("btn-clip-push-paste")!.addEventListener("click", () => pushClip(true));
-
-    document.getElementById("btn-peer-send-text")!.addEventListener("click", async () => {
-      const text = clipArea.value.trim();
-      if (!text) {
-        flashStatus("内容为空");
-        return;
-      }
-      const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
-      if (!token) {
-        flashStatus("尚未配对");
-        return;
-      }
-      const target =
-        this.selectedTransferTarget === "host" ? "all" : this.selectedTransferTarget;
-      try {
-        const resp = await fetch("/api/peers/text", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ target, text }),
-        });
-        flashStatus(resp.ok ? "已推送至在线手机" : "发送失败");
-      } catch {
-        flashStatus("网络错误");
-      }
-    });
-
-    document.getElementById("btn-clip-pull")!.addEventListener("click", () => {
-      const cmd = buildClipboardPullCommand(this.nextReqId());
-      this.pendingReplies.set(cmd.id, (data, ok) => {
-        if (ok) {
-          clipArea.value = data ?? "";
-          flashStatus("已从电脑拉取");
-        } else {
-          flashStatus("拉取失败");
-        }
-      });
-      this.sendCommand(cmd);
-    });
-
-    document.getElementById("btn-clip-copy-phone")!.addEventListener("click", async () => {
-      if (!clipArea.value) return;
-      try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(clipArea.value);
-          flashStatus("已复制到手机");
-          return;
-        }
-      } catch {
-        // Fallback below for plain HTTP LAN context
-      }
-      clipArea.focus();
-      clipArea.select();
-      const copied = document.execCommand("copy");
-      flashStatus(copied ? "已复制到手机" : "请长按文本框复制");
-    });
-  }
-
-  private async refreshSharedFilesList(): Promise<void> {
-    const container = document.getElementById("shared-files-list")!;
-    const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
-    if (!token) {
-      container.innerHTML = `<span class="card-label">尚未配对连接电脑</span>`;
-      return;
-    }
-    try {
-      const resp = await fetch("/api/files/list", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!resp.ok) {
-        container.innerHTML = `<span class="card-label">加载文件列表失败</span>`;
-        return;
-      }
-      const data = (await resp.json()) as { ok: boolean; files?: SharedFileItem[] };
-      const files = data.files ?? [];
-      container.innerHTML = "";
-      if (files.length === 0) {
-        const empty = document.createElement("span");
-        empty.className = "card-label";
-        empty.textContent = "暂无文件。手机拍的照片或电脑放入 Downloads/LAN Control 的文件都会显示在这里。";
-        container.appendChild(empty);
-        return;
-      }
-      for (const item of files) {
-        const row = document.createElement("div");
-        row.className = "shared-file-row";
-
-        const info = document.createElement("div");
-        info.className = "shared-file-info";
-        const nameEl = document.createElement("span");
-        nameEl.className = "shared-file-name";
-        nameEl.textContent = item.name;
-        const metaEl = document.createElement("span");
-        metaEl.className = "shared-file-meta";
-        const badge = formatFileProvenanceBadge(
-          item.fromDeviceId,
-          item.fromLabel,
-          item.targetDeviceId,
-          item.targetLabel,
-          this.currentSession?.deviceId ?? "",
-        );
-        metaEl.textContent = badge
-          ? `${formatFileSize(item.sizeBytes)} · ${badge}`
-          : formatFileSize(item.sizeBytes);
-        info.append(nameEl, metaEl);
-
-        const link = document.createElement("a");
-        link.className = "download-pill";
-        link.href = buildFileDownloadUrl(item.name, token);
-        link.download = item.name;
-        link.textContent = "⬇ 下载";
-
-        row.append(info, link);
-        container.appendChild(row);
-      }
-    } catch {
-      container.innerHTML = `<span class="card-label">网络异常，无法读取电脑共享目录</span>`;
-    }
-  }
-
-  private uploadSingleFileWithProgress(
-    file: File,
-    targetName: string,
-    targetRecipient: TransferTargetId,
-    token: string,
-    onProgress: (loaded: number, total: number) => void,
-  ): Promise<{ ok: boolean; savedName?: string }> {
-    return new Promise((resolve) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", buildFileUploadUrl(targetName, targetRecipient), true);
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-
-      xhr.upload.addEventListener("progress", (ev) => {
-        if (ev.lengthComputable) {
-          onProgress(ev.loaded, ev.total);
-        }
-      });
-
-      xhr.addEventListener("load", () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            const parsed = JSON.parse(xhr.responseText) as {
-              ok?: boolean;
-              file?: { name?: string };
-            };
-            resolve({ ok: Boolean(parsed.ok), savedName: parsed.file?.name });
-            return;
-          } catch {
-            // Fallthrough
-          }
-        }
-        resolve({ ok: false });
-      });
-
-      xhr.addEventListener("error", () => resolve({ ok: false }));
-      xhr.addEventListener("abort", () => resolve({ ok: false }));
-      xhr.send(file);
-    });
-  }
-
-  private bindFileTransfer(): void {
-    const cameraInput = document.getElementById("input-camera-capture") as HTMLInputElement;
-    const filePicker = document.getElementById("input-file-picker") as HTMLInputElement;
-    const progressBox = document.getElementById("upload-progress-box")!;
-    const fileLabel = document.getElementById("upload-file-label")!;
-    const speedLabel = document.getElementById("upload-speed-label")!;
-    const fillBar = document.getElementById("upload-progress-fill")!;
-
-    const enqueueUploadBatch = async (files: FileList | null, isCameraCapture: boolean) => {
-      if (!files || files.length === 0) return;
-      const list = Array.from(files);
-      const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
-      if (!token) {
-        this.showBanner("尚未配对电脑，请先扫码配对后再传文件。");
-        return;
-      }
-
-      progressBox.classList.remove("hidden");
-      let successCount = 0;
-      let lastSavedName = "";
-
-      for (let i = 0; i < list.length; i += 1) {
-        const file = list[i]!;
-        const uploadName = normalizeUploadFileName(file.name, isCameraCapture, new Date());
-        const prefix = list.length > 1 ? `(${i + 1}/${list.length}) ` : "";
-        fileLabel.textContent = `${prefix}${uploadName}`;
-        speedLabel.textContent = "0%";
-        fillBar.style.width = "0%";
-
-        const startedAt = performance.now();
-        const result = await this.uploadSingleFileWithProgress(
-          file,
-          uploadName,
-          this.selectedTransferTarget,
-          token,
-          (loaded, total) => {
-            const pct = total > 0 ? Math.min(100, Math.round((loaded * 100) / total)) : 100;
-            const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
-            const mbps = loaded / (1024 * 1024) / elapsedSec;
-            fillBar.style.width = `${pct}%`;
-            speedLabel.textContent = `${pct}% · ${mbps.toFixed(1)} MB/s`;
-          },
-        );
-
-        if (result.ok) {
-          successCount += 1;
-          lastSavedName = result.savedName ?? uploadName;
-          fillBar.style.width = "100%";
-        } else {
-          fileLabel.textContent = `❌ 上传失败：${uploadName}`;
-          speedLabel.textContent = "请重试";
-        }
-      }
-
-      if (successCount > 0) {
-        const destName = this.currentTargetDisplayLabel();
-        fileLabel.textContent =
-          list.length === 1
-            ? `✓ 已发送至 ${destName}：${lastSavedName}`
-            : `✓ 已全部发送至 ${destName}（共 ${successCount} 个文件）`;
-        speedLabel.textContent = "完成";
-        void this.refreshSharedFilesList();
-      }
-    };
-
-    cameraInput.addEventListener("change", () => {
-      void enqueueUploadBatch(cameraInput.files, true);
-      // Clear value so shooting another photo back-to-back triggers change reliably
-      cameraInput.value = "";
-    });
-
-    filePicker.addEventListener("change", () => {
-      void enqueueUploadBatch(filePicker.files, false);
-      filePicker.value = "";
-    });
-
-    document.getElementById("btn-refresh-files")!.addEventListener("click", () => {
-      void this.refreshSharedFilesList();
-    });
-
-    // Peer target selection & device nickname editor
-    const pillsContainer = document.getElementById("transfer-target-pills")!;
-    pillsContainer.addEventListener("click", (ev) => {
-      const pill = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-target-id]");
-      if (!pill || !pill.dataset.targetId) return;
-      this.selectedTransferTarget = pill.dataset.targetId;
-      this.renderTransferTargets();
-    });
-
-    const renameBox = document.getElementById("rename-inline-box")!;
-    const renameInput = document.getElementById("rename-device-input") as HTMLInputElement;
-    document.getElementById("btn-rename-device")!.addEventListener("click", () => {
-      const hidden = renameBox.classList.toggle("hidden");
-      if (!hidden) {
-        renameInput.value = this.currentSession?.deviceLabel ?? "";
-        renameInput.focus();
-      }
-    });
-
-    const submitRename = async () => {
-      const label = renameInput.value.trim();
-      const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
-      if (!label || !token) return;
-      try {
-        const resp = await fetch("/api/device/rename", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ label }),
-        });
-        if (resp.ok && this.currentSession) {
-          const data = (await resp.json()) as { deviceLabel?: string };
-          this.currentSession.deviceLabel = data.deviceLabel ?? label;
-          saveStoredSession(this.currentSession);
-          renameBox.classList.add("hidden");
-          this.renderTransferTargets();
-        }
-      } catch {
-        // Ignore
-      }
-    };
-
-    document.getElementById("btn-save-device-name")!.addEventListener("click", () => {
-      void submitRename();
-    });
-
-    document.getElementById("btn-close-peer-toast")!.addEventListener("click", () => {
-      document.getElementById("peer-drop-toast")!.classList.add("hidden");
-    });
-
-    this.renderTransferTargets();
-  }
-
-  private currentTargetDisplayLabel(): string {
-    if (this.selectedTransferTarget === "all") return "全部设备";
-    if (this.selectedTransferTarget === "host") return "仅电脑";
-    const found = this.onlinePeers.find((p) => p.deviceId === this.selectedTransferTarget);
-    return found ? found.deviceLabel : "全部设备";
-  }
-
-  private renderTransferTargets(): void {
-    const selfNameEl = document.getElementById("self-device-name");
-    if (selfNameEl && this.currentSession) {
-      selfNameEl.textContent = this.currentSession.deviceLabel;
-    }
-
-    const others = filterOtherOnlinePeers(
-      this.onlinePeers,
-      this.currentSession?.deviceId ?? "",
-    );
-    if (
-      this.selectedTransferTarget !== "all" &&
-      this.selectedTransferTarget !== "host" &&
-      !others.some((p) => p.deviceId === this.selectedTransferTarget)
-    ) {
-      this.selectedTransferTarget = "all";
-    }
-
-    const pills = document.getElementById("transfer-target-pills");
-    if (!pills) return;
-    pills.innerHTML = "";
-
-    const options: { id: TransferTargetId; label: string }[] = [
-      {
-        id: "all",
-        label: others.length > 0 ? `🌐 全部设备 (${others.length + 1})` : "🌐 电脑 + 所有手机",
-      },
-      { id: "host", label: "💻 仅传电脑" },
-      ...others.map((p) => ({ id: p.deviceId, label: `📱 ${p.deviceLabel}` })),
-    ];
-
-    for (const opt of options) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = `target-pill${this.selectedTransferTarget === opt.id ? " active" : ""}`;
-      btn.dataset.targetId = opt.id;
-      btn.textContent = opt.label;
-      pills.appendChild(btn);
-    }
-
-    const hintEl = document.getElementById("upload-target-hint");
-    if (hintEl) {
-      hintEl.textContent = `拍照或选文件 → 发送至：${this.currentTargetDisplayLabel()}`;
-    }
-  }
-
-  private showIncomingFileToast(fromLabel: string, file: SharedFileItem): void {
-    const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
-    if (!token) return;
-
-    const toast = document.getElementById("peer-drop-toast")!;
-    const senderEl = document.getElementById("peer-toast-sender")!;
-    const thumbEl = document.getElementById("peer-toast-thumb") as HTMLImageElement;
-    const bodyEl = document.getElementById("peer-toast-body")!;
-    const actionsEl = document.getElementById("peer-toast-actions")!;
-
-    const dlUrl = buildFileDownloadUrl(file.name, token);
-    senderEl.textContent = `📲 来自 ${fromLabel} 的文件`;
-    bodyEl.textContent = `${file.name} (${formatFileSize(file.sizeBytes)})`;
-
-    if (isPreviewableImageName(file.name)) {
-      thumbEl.src = dlUrl;
-      thumbEl.classList.remove("hidden");
-    } else {
-      thumbEl.removeAttribute("src");
-      thumbEl.classList.add("hidden");
-    }
-
-    actionsEl.innerHTML = "";
-    const saveLink = document.createElement("a");
-    saveLink.className = "download-pill";
-    saveLink.href = dlUrl;
-    saveLink.download = file.name;
-    saveLink.textContent = "⬇ 保存到本手机";
-    actionsEl.appendChild(saveLink);
-
-    toast.classList.remove("hidden");
-  }
-
-  private showIncomingTextToast(fromLabel: string, text: string): void {
-    const toast = document.getElementById("peer-drop-toast")!;
-    const senderEl = document.getElementById("peer-toast-sender")!;
-    const thumbEl = document.getElementById("peer-toast-thumb") as HTMLImageElement;
-    const bodyEl = document.getElementById("peer-toast-body")!;
-    const actionsEl = document.getElementById("peer-toast-actions")!;
-
-    senderEl.textContent = `💬 来自 ${fromLabel} 的文字`;
-    thumbEl.removeAttribute("src");
-    thumbEl.classList.add("hidden");
-    bodyEl.textContent = text;
-
-    // Also populate clipboard textarea so user can edit/re-use it easily
-    const clipArea = document.getElementById("clipboard-text") as HTMLTextAreaElement | null;
-    if (clipArea) {
-      clipArea.value = text;
-    }
-
-    actionsEl.innerHTML = "";
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "chip-toggle active";
-    copyBtn.textContent = "📋 复制文字";
-    copyBtn.addEventListener("click", async () => {
-      try {
-        if (navigator.clipboard && window.isSecureContext) {
-          await navigator.clipboard.writeText(text);
-          copyBtn.textContent = "✓ 已复制";
-          return;
-        }
-      } catch {
-        // Fallback below
-      }
-      const temp = document.createElement("textarea");
-      temp.value = text;
-      temp.style.position = "fixed";
-      temp.style.opacity = "0";
-      document.body.appendChild(temp);
-      temp.focus();
-      temp.select();
-      document.execCommand("copy");
-      document.body.removeChild(temp);
-      copyBtn.textContent = "✓ 已复制";
-    });
-    actionsEl.appendChild(copyBtn);
-
-    const safeUrl = extractSafeHttpUrl(text);
-    if (safeUrl) {
-      const openLink = document.createElement("a");
-      openLink.className = "download-pill";
-      openLink.href = safeUrl;
-      openLink.target = "_blank";
-      openLink.rel = "noopener noreferrer";
-      openLink.textContent = "🔗 打开链接";
-      actionsEl.appendChild(openLink);
-    }
-
-    toast.classList.remove("hidden");
   }
 }
 

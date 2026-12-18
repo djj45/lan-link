@@ -1,4 +1,5 @@
 pub mod capabilities;
+pub mod crypto;
 pub mod file_transfer;
 pub mod net_discovery;
 pub mod os_input;

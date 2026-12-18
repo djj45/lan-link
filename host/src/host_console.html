@@ -166,6 +166,7 @@
       <header>
         <h1>LAN Control 电脑端控制台</h1>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="badge ok" id="e2ee-badge">🔒 E2EE 端到端加密</span>
           <span class="badge" id="perm-badge">正在检测系统权限…</span>
           <span class="badge" id="screen-perm-badge">正在检测录屏权限…</span>
           <button type="button" class="btn hidden" id="btn-req-screen-perm">请求录屏权限</button>
@@ -217,6 +218,10 @@
 
       function render(data) {
         latestState = data;
+        const e2eeBadge = document.getElementById("e2ee-badge");
+        if (e2eeBadge && data.hostFingerprint) {
+          e2eeBadge.textContent = `🔒 E2EE 已启用 · 指纹 ${data.hostFingerprint}`;
+        }
         const permBadge = document.getElementById("perm-badge");
         const permGuide = document.getElementById("perm-guide");
         if (data.permissions.accessibilityGranted) {

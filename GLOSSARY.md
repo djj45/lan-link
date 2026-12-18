@@ -22,6 +22,10 @@ _Avoid_: Invite link, OTP, QR token, room code
 A paired **Remote** recognized by the **Host** across reconnects until explicitly revoked by the desktop user.
 _Avoid_: Peer, paired client, authorized device
 
+**E2EE Session Key**:
+A 256-bit shared symmetric master secret derived locally on a **Trusted Device** and the **Host** via QR-bound `X25519` ECDH + `HKDF-SHA256`, never transmitted over the network and used to authenticate and encrypt all **Control Session** frames and file/peer transfers via `ChaCha20-Poly1305`.
+_Avoid_: Bearer token, password, API secret
+
 **Control Session**:
 An active, authenticated live connection between one **Trusted Device** and the **Host**.
 _Avoid_: Socket, channel, room

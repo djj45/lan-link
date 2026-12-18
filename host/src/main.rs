@@ -22,6 +22,18 @@ async fn main() {
     let perms = check_input_permissions();
     let mut pairing = PairingStore::load_with_persistence(".lan-control-state.json");
     let ticket = pairing.current_or_issue_ticket(unix_now_sec(), 1800);
+    let host_fp = pairing.host_fingerprint();
+    let sample_lan_urls: Vec<(String, std::net::Ipv4Addr, String)> =
+        discover_system_lan_candidates()
+            .into_iter()
+            .map(|c| {
+                let ip_str = c.ip.to_string();
+                let url = pairing.build_pairing_url(&ip_str, port, &ticket.code);
+                (c.interface_name, c.ip, url)
+            })
+            .collect();
+    let fallback_local_url = pairing.build_pairing_url("127.0.0.1", port, &ticket.code);
+
     let registry = CapabilityRegistry::with_defaults();
     let shared_display_rect = Arc::new(Mutex::new(None));
     let sink = Box::new(OsInputSink::with_display_rect(shared_display_rect.clone()));
@@ -35,9 +47,9 @@ async fn main() {
         .expect("failed to bind LAN Control port");
 
     let console_url = format!("http://127.0.0.1:{port}/host");
-    let candidates = discover_system_lan_candidates();
     println!("====================================================");
     println!("  LAN Control Host listening on 0.0.0.0:{port}");
+    println!("  E2EE Security     : X25519 + ChaCha20-Poly1305 (FP {host_fp})");
     println!("  Local Host Console: {console_url}");
     println!("  Shared Files Dir  : {files_dir_display}");
     println!("====================================================");
@@ -54,31 +66,21 @@ async fn main() {
         println!("       {sguide}");
     }
 
-    if let Some(primary) = candidates.first() {
-        let pairing_url = format!("http://{}:{port}/#ticket={}", primary.ip, ticket.code);
-        println!(
-            "\nPrimary Wi-Fi/LAN Interface: {} ({})",
-            primary.interface_name, primary.ip
-        );
-        println!("Scan QR code with your phone camera (same Wi-Fi):\n");
-        if let Ok(qr) = render_terminal_qr(&pairing_url) {
+    if let Some((iface, ip, pairing_url)) = sample_lan_urls.first() {
+        println!("\nPrimary Wi-Fi/LAN Interface: {iface} ({ip})");
+        println!("Scan E2EE QR code with your phone camera (same Wi-Fi):\n");
+        if let Ok(qr) = render_terminal_qr(pairing_url) {
             println!("{qr}");
         }
         println!("Pairing URL: {pairing_url}");
-        if candidates.len() > 1 {
+        if sample_lan_urls.len() > 1 {
             println!("\nAlternate LAN addresses:");
-            for alt in candidates.iter().skip(1) {
-                println!(
-                    "  - {} -> http://{}:{port}/#ticket={}",
-                    alt.interface_name, alt.ip, ticket.code
-                );
+            for (alt_iface, _, alt_url) in sample_lan_urls.iter().skip(1) {
+                println!("  - {alt_iface} -> {alt_url}");
             }
         }
     } else {
-        println!(
-            "\nNo private LAN IPv4 detected. Local test URL: http://127.0.0.1:{port}/#ticket={}",
-            ticket.code
-        );
+        println!("\nNo private LAN IPv4 detected. Local test URL: {fallback_local_url}");
     }
 
     if should_open_console {

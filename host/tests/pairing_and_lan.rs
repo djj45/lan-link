@@ -96,3 +96,81 @@ fn persists_trusted_devices_with_0600_permissions_and_enforces_loopback_console_
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn enforces_qr_bound_x25519_encrypted_pairing_and_blocks_mitm_without_burning_ticket() {
+    use lan_control_host::crypto::{
+        base64url_encode, derive_pairing_master_key, derive_subkey, seal_b64_token, x25519_base,
+        x25519_ecdh,
+    };
+
+    let mut store = PairingStore::new();
+    let ticket = store.issue_ticket("tkt_e2ee_secret", 5_000, 300);
+    let host_pub = store.host_public_key();
+
+    // 1. Active attacker who intercepted HTTP traffic but did NOT see the QR ticket tries to pair
+    let attacker_sk = [0x11u8; 32];
+    let attacker_pk = x25519_base(&attacker_sk);
+    let attacker_ecdh = x25519_ecdh(&attacker_sk, &host_pub).unwrap();
+    let wrong_master = derive_pairing_master_key(
+        &attacker_ecdh,
+        "tkt_guessed_wrong",
+        "rem_attacker",
+        &attacker_pk,
+        &host_pub,
+    );
+    let wrong_c2s = derive_subkey(&wrong_master, b"", "lan-pair-c2s-v1");
+    let bad_sealed = seal_b64_token(
+        &wrong_c2s,
+        b"pair-req-v1|rem_attacker",
+        br#"{"ticket":"tkt_guessed_wrong","deviceLabel":"Evil"}"#,
+    );
+    assert_eq!(
+        store.redeem_encrypted_pair_request(
+            "rem_attacker",
+            &base64url_encode(&attacker_pk),
+            &bad_sealed,
+            5_010,
+        ),
+        Err(PairingError::InvalidOrUsedTicket)
+    );
+
+    // 2. Real phone that scanned `#ticket=...&pk=...` pairs cleanly; ticket was NOT burned by attacker
+    let phone_sk = [0x22u8; 32];
+    let phone_pk = x25519_base(&phone_sk);
+    let phone_ecdh = x25519_ecdh(&phone_sk, &host_pub).unwrap();
+    let expected_master = derive_pairing_master_key(
+        &phone_ecdh,
+        &ticket.code,
+        "rem_iphone",
+        &phone_pk,
+        &host_pub,
+    );
+    let phone_c2s = derive_subkey(&expected_master, b"", "lan-pair-c2s-v1");
+    let valid_sealed = seal_b64_token(
+        &phone_c2s,
+        b"pair-req-v1|rem_iphone",
+        br#"{"ticket":"tkt_e2ee_secret","deviceLabel":"DJJ iPhone"}"#,
+    );
+    let (trusted, host_derived_master) = store
+        .redeem_encrypted_pair_request(
+            "rem_iphone",
+            &base64url_encode(&phone_pk),
+            &valid_sealed,
+            5_020,
+        )
+        .expect("QR-bound E2EE pairing must succeed");
+    assert_eq!(host_derived_master, expected_master);
+    assert_eq!(trusted.master_key_bytes(), Some(expected_master));
+
+    // 3. Replaying the exact captured encrypted pair request fails because single-use ticket was burned
+    assert_eq!(
+        store.redeem_encrypted_pair_request(
+            "rem_iphone",
+            &base64url_encode(&phone_pk),
+            &valid_sealed,
+            5_021,
+        ),
+        Err(PairingError::InvalidOrUsedTicket)
+    );
+}

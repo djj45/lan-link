@@ -8,7 +8,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use lan_control_host::capabilities::{
     CapabilityRegistry, InputSink, MouseButton, PointerFrame, PointerOp, SystemAction,
 };
-use lan_control_host::pairing::PairingStore;
+use lan_control_host::crypto::{
+    base64url_encode, build_lancry1_header, derive_lancry1_key, derive_pairing_master_key,
+    derive_subkey, encrypt_lancry1_chunk, open_b64_token, seal_b64_token, x25519_base,
+    x25519_ecdh, Lancry1StreamDecryptor, WsCipherSession, WS_KIND_BINARY, WS_KIND_TEXT,
+};
+use lan_control_host::pairing::{unix_now_ms, PairingStore};
 use lan_control_host::server::{build_router, AppState};
 
 #[derive(Clone, Default)]
@@ -58,16 +63,26 @@ impl InputSink for SharedRecordingSink {
     }
 }
 
-async fn raw_http_request(addr: std::net::SocketAddr, raw_req: &str) -> (u16, String) {
+async fn raw_http_request_bytes(
+    addr: std::net::SocketAddr,
+    head_str: &str,
+    body_bytes: &[u8],
+) -> (u16, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     stream
-        .write_all(raw_req.as_bytes())
+        .write_all(head_str.as_bytes())
         .await
-        .expect("write request");
+        .expect("write head");
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.expect("write body");
+    }
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.expect("read response");
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").expect("HTTP header separator");
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let head = String::from_utf8_lossy(&buf[..sep]);
     let status_line = head.lines().next().expect("status line");
     let code: u16 = status_line
         .split_whitespace()
@@ -75,13 +90,20 @@ async fn raw_http_request(addr: std::net::SocketAddr, raw_req: &str) -> (u16, St
         .expect("status code")
         .parse()
         .expect("numeric code");
-    (code, body.to_string())
+    (code, buf[sep + 4..].to_vec())
+}
+
+async fn raw_http_request(addr: std::net::SocketAddr, raw_req: &str) -> (u16, String) {
+    let (code, body) = raw_http_request_bytes(addr, raw_req, &[]).await;
+    (code, String::from_utf8_lossy(&body).to_string())
 }
 
 #[tokio::test]
-async fn pairs_via_ticket_and_streams_dual_channel_ws_control_until_revoked() {
+async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_replay() {
     let mut pairing = PairingStore::new();
-    pairing.issue_ticket("tkt_slice1_demo", 1_000, 9_999_999_999);
+    let host_pub = pairing.host_public_key();
+    let host_fp = pairing.host_fingerprint();
+    pairing.issue_ticket("tkt_e2ee_live", 1_000, 9_999_999_999);
 
     let recorder = SharedRecordingSink::default();
     let state = AppState::new(
@@ -102,37 +124,62 @@ async fn pairs_via_ticket_and_streams_dual_channel_ws_control_until_revoked() {
         .expect("serve");
     });
 
-    // 1. Serves embedded zero-install PWA index, compiled JS assets, and loopback /host console
+    // 1. Serves embedded zero-install PWA index, compiled crypto/transfer JS assets, and /host console
     let (host_status, host_html) = raw_http_request(
         addr,
         "GET /host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert_eq!(host_status, 200);
-    assert!(host_html.contains("LAN Control 电脑端控制台"));
-    let (index_status, index_html) = raw_http_request(
+    assert!(host_html.contains("E2EE 端到端加密"));
+
+    let (crypto_js_status, crypto_js) = raw_http_request(
         addr,
-        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /assets/protocol/crypto.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert_eq!(index_status, 200);
-    assert!(index_html.contains("无线触控板"));
+    assert_eq!(crypto_js_status, 200);
+    assert!(crypto_js.contains("chacha20Poly1305Seal"));
 
-    let (js_status, js_body) = raw_http_request(
+    let (transfer_js_status, _) = raw_http_request(
         addr,
-        "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /assets/capabilities/transfer_ui.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert_eq!(js_status, 200);
-    assert!(js_body.contains("LanControlApp"));
+    assert_eq!(transfer_js_status, 200);
 
-    // 2. Unauthenticated WebSocket connection is rejected
+    // 2. Unauthenticated or legacy plaintext WebSocket connection is rejected
     let unauth_ws =
         tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=forged")).await;
-    assert!(unauth_ws.is_err(), "forged token must be rejected");
+    assert!(unauth_ws.is_err(), "legacy/forged token must be rejected");
 
-    // 3. Redeem single-use Pairing Ticket
-    let pair_json = r#"{"ticket":"tkt_slice1_demo","deviceId":"iphone-16","deviceLabel":"iPhone Safari"}"#;
+    // 3. Perform Mutual QR-Bound X25519 + ChaCha20-Poly1305 Pairing
+    let device_id = "iphone-16";
+    let client_sk = [0x37u8; 32];
+    let client_pk = x25519_base(&client_sk);
+    let ecdh = x25519_ecdh(&client_sk, &host_pub).unwrap();
+    let master_key = derive_pairing_master_key(
+        &ecdh,
+        "tkt_e2ee_live",
+        device_id,
+        &client_pk,
+        &host_pub,
+    );
+    let pair_c2s = derive_subkey(&master_key, b"", "lan-pair-c2s-v1");
+    let pair_s2c = derive_subkey(&master_key, b"", "lan-pair-s2c-v1");
+    let http_key = derive_subkey(&master_key, b"", "lan-http-v1");
+
+    let sealed_pair_req = seal_b64_token(
+        &pair_c2s,
+        b"pair-req-v1|iphone-16",
+        br#"{"ticket":"tkt_e2ee_live","deviceLabel":"iPhone Safari"}"#,
+    );
+    let pair_json = serde_json::json!({
+        "deviceId": device_id,
+        "clientPubKey": base64url_encode(&client_pk),
+        "sealed": sealed_pair_req,
+    })
+    .to_string();
     let pair_req = format!(
         "POST /api/pair HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         pair_json.len(),
@@ -141,75 +188,195 @@ async fn pairs_via_ticket_and_streams_dual_channel_ws_control_until_revoked() {
     let (pair_status, pair_body) = raw_http_request(addr, &pair_req).await;
     assert_eq!(pair_status, 200);
     let parsed: serde_json::Value = serde_json::from_str(&pair_body).expect("pair json");
-    let token = parsed["sessionToken"].as_str().expect("sessionToken");
+    let sealed_resp = parsed["sealed"].as_str().expect("sealed pair response");
+    let (_, resp_plain) =
+        open_b64_token(&pair_s2c, b"pair-resp-v1|iphone-16", sealed_resp).expect("mutual auth");
+    let resp_val: serde_json::Value = serde_json::from_slice(&resp_plain).unwrap();
+    assert_eq!(resp_val["hostFingerprint"], host_fp);
 
-    // Replay of the same ticket must fail with 401
+    // Replay of the same pairing packet must fail with 401
     let (replay_status, _) = raw_http_request(addr, &pair_req).await;
     assert_eq!(replay_status, 401);
 
-    // 4. Open authenticated Dual-Channel WebSocket Control Session
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}"))
-        .await
-        .expect("ws connect");
+    // 4. Open E2EE WebSocket Control Session & verify handshake replay is blocked
+    let conn_salt = [0x55u8; 16];
+    let ws_claim = serde_json::json!({
+        "tsMs": unix_now_ms(),
+        "connSalt": base64url_encode(&conn_salt),
+    })
+    .to_string();
+    let ws_auth = seal_b64_token(&http_key, b"ws-auth-v1|iphone-16", ws_claim.as_bytes());
+    let ws_url = format!("ws://{addr}/ws?device={device_id}&auth={ws_auth}");
 
-    // Fast binary path: 9-byte PointerFrame
-    let frame = PointerFrame {
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("encrypted ws connect");
+
+    // Replaying the exact captured WebSocket handshake URL must be rejected by ReplayGuard!
+    let replayed_ws = tokio_tungstenite::connect_async(&ws_url).await;
+    assert!(
+        replayed_ws.is_err(),
+        "replayed WebSocket auth token must be rejected"
+    );
+
+    let mut client_cipher = WsCipherSession::new_client(&master_key, &conn_salt);
+
+    // Encrypted fast binary path: 9-byte PointerFrame wrapped in ChaCha20-Poly1305
+    let ptr_frame = PointerFrame {
         op: PointerOp::Move,
         dx: 24,
         dy: -11,
         dt_ms: 8,
     }
     .encode();
-    ws.send(WsMessage::Binary(frame.to_vec().into()))
+    let enc_ptr = client_cipher.seal_frame(WS_KIND_BINARY, &ptr_frame);
+    ws.send(WsMessage::Binary(enc_ptr.into()))
         .await
-        .expect("send binary frame");
+        .expect("send encrypted pointer frame");
 
-    // Structured JSON Command path: Chinese IME commit
+    // Encrypted structured JSON Command path: Chinese IME commit
     let cmd = serde_json::json!({
         "id": "c1",
         "cap": "keyboard",
         "action": "ime_commit",
-        "args": { "text": "洗澡回来就能用" }
+        "args": { "text": "端到端加密不怕公共WiFi" }
     })
     .to_string();
-    ws.send(WsMessage::Text(cmd.into()))
+    let enc_cmd = client_cipher.seal_frame(WS_KIND_TEXT, cmd.as_bytes());
+    ws.send(WsMessage::Binary(enc_cmd.into()))
         .await
-        .expect("send json command");
+        .expect("send encrypted command");
 
-    // Connection open pushes initial online peers roster, followed by CommandAck for c1
+    // Receive encrypted PeersUpdated + encrypted CommandAck for c1
     let mut got_ack = false;
     for _ in 0..3 {
         let msg = ws.next().await.expect("ws frame").expect("ws ok");
-        if let WsMessage::Text(txt) = msg {
-            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
-            if v["id"] == "c1" {
-                assert_eq!(v["ok"], true);
-                got_ack = true;
-                break;
+        if let WsMessage::Binary(wire) = msg {
+            let (kind, plain) = client_cipher.open_frame(&wire).expect("decrypt server ws");
+            if kind == WS_KIND_TEXT {
+                let v: serde_json::Value = serde_json::from_slice(&plain).expect("json");
+                if v["id"] == "c1" {
+                    assert_eq!(v["ok"], true);
+                    got_ack = true;
+                    break;
+                }
             }
         }
     }
-    assert!(got_ack, "expected ack for c1");
-
+    assert!(got_ack, "expected encrypted ack for c1");
     assert_eq!(
         recorder.snapshot(),
-        vec!["move:24,-11", "ime:洗澡回来就能用"]
+        vec!["move:24,-11", "ime:端到端加密不怕公共WiFi"]
     );
 
-    // 5. Revoking the device immediately terminates subsequent messages on live session
+    // 5. Encrypted LANCRY1 File Upload & Download round-trip (zero plaintext on wire)
+    let secret_file_bytes = b"Top-secret contract PDF payload over public coffee-shop Wi-Fi";
+    let upload_salt = [0x77u8; 16];
+    let upload_skey = derive_lancry1_key(&http_key, &upload_salt, device_id);
+    let mut upload_wire = Vec::new();
+    upload_wire.extend_from_slice(&build_lancry1_header(&upload_salt));
+    upload_wire.extend_from_slice(&encrypt_lancry1_chunk(
+        &upload_skey,
+        0,
+        true,
+        secret_file_bytes,
+    ));
+
+    let sealed_meta = seal_b64_token(
+        &http_key,
+        b"file-upload-meta-v1|iphone-16",
+        br#"{"name":"secret_contract.pdf","target":"host"}"#,
+    );
+    let up_auth = seal_b64_token(
+        &http_key,
+        b"http-auth-v1|iphone-16",
+        serde_json::json!({
+            "tsMs": unix_now_ms(),
+            "method": "POST",
+            "path": "/api/files/upload"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let up_head = format!(
+        "POST /api/files/upload?meta={sealed_meta} HTTP/1.1\r\nHost: localhost\r\nX-Lan-Device: {device_id}\r\nX-Lan-Auth: {up_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        upload_wire.len()
+    );
+    let (up_code, _) = raw_http_request_bytes(addr, &up_head, &upload_wire).await;
+    assert_eq!(up_code, 200);
+
+    // Download via sealed POST /api/files/download and decrypt LANCRY1 response stream
+    let dl_auth = seal_b64_token(
+        &http_key,
+        b"http-auth-v1|iphone-16",
+        serde_json::json!({
+            "tsMs": unix_now_ms(),
+            "method": "POST",
+            "path": "/api/files/download"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let dl_req_sealed = seal_b64_token(
+        &http_key,
+        b"http-req-v1|iphone-16|/api/files/download",
+        br#"{"name":"secret_contract.pdf"}"#,
+    );
+    let dl_body_json = serde_json::json!({ "sealed": dl_req_sealed }).to_string();
+    let dl_head = format!(
+        "POST /api/files/download HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Lan-Device: {device_id}\r\nX-Lan-Auth: {dl_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        dl_body_json.len()
+    );
+    let (dl_code, dl_wire_raw) =
+        raw_http_request_bytes(addr, &dl_head, dl_body_json.as_bytes()).await;
+    assert_eq!(dl_code, 200);
+    // Note: Hyper chunked transfer encoding on streaming response — decode HTTP chunks if chunked
+    let dl_lancry = decode_http_chunked_if_needed(&dl_wire_raw);
+    let mut dec = Lancry1StreamDecryptor::new(http_key, device_id);
+    let mut downloaded_plain = Vec::new();
+    for chunk in dec.push_bytes(&dl_lancry).expect("decrypt download") {
+        downloaded_plain.extend_from_slice(&chunk);
+    }
+    dec.finish().expect("download stream complete");
+    assert_eq!(downloaded_plain, secret_file_bytes);
+
+    // 6. Sending an unencrypted plaintext WS frame or revoked command terminates session immediately
     {
         let mut store = state.pairing.lock().unwrap();
-        assert!(store.revoke_device("iphone-16"));
+        assert!(store.revoke_device(device_id));
     }
-    ws.send(WsMessage::Text(
-        r#"{"id":"c2","cap":"deck","action":"lock_screen"}"#.into(),
-    ))
-    .await
-    .expect("send after revoke");
+    let post_revoke = client_cipher.seal_frame(
+        WS_KIND_TEXT,
+        br#"{"id":"c2","cap":"deck","action":"lock_screen"}"#,
+    );
+    let _ = ws.send(WsMessage::Binary(post_revoke.into())).await;
     let close_or_end = ws.next().await;
     if let Some(Ok(msg)) = close_or_end {
         assert!(matches!(msg, WsMessage::Close(_)));
     }
-    // Revoked command must NOT have executed
     assert_eq!(recorder.snapshot().len(), 2);
+}
+
+fn decode_http_chunked_if_needed(raw: &[u8]) -> Vec<u8> {
+    if raw.starts_with(b"LANCRY1\0") {
+        return raw.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&raw[pos..pos + rel_crlf]);
+        let Ok(chunk_len) = usize::from_str_radix(size_str.trim(), 16) else {
+            break;
+        };
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    out
 }
