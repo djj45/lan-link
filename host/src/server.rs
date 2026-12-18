@@ -2,17 +2,22 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
+use axum::body::{Body, Bytes};
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
 use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink};
+use crate::file_transfer::{
+    default_transfer_dir, encode_rfc5987_filename, FileTransferStore, SharedFileEntry,
+};
 use crate::net_discovery::discover_system_lan_candidates;
 use crate::os_input::{check_input_permissions, PermissionStatus};
 use crate::pairing::{unix_now_sec, PairingStore};
@@ -37,12 +42,14 @@ const ASSET_KEYBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities
 const ASSET_DECK_JS: &str = include_str!("../../web/dist/assets/capabilities/deck.js");
 const ASSET_CLIPBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/clipboard.js");
 const ASSET_SCREEN_JS: &str = include_str!("../../web/dist/assets/capabilities/screen.js");
+const ASSET_FILES_JS: &str = include_str!("../../web/dist/assets/capabilities/files.js");
 
 pub struct AppState {
     pub pairing: Mutex<PairingStore>,
     pub capabilities: CapabilityRegistry,
     pub sink: Mutex<Box<dyn InputSink + Send>>,
     pub screen: Arc<ScreenStreamManager>,
+    pub files: FileTransferStore,
     pub active_sessions: Mutex<HashMap<String, usize>>,
     pub port: u16,
 }
@@ -55,7 +62,18 @@ impl AppState {
     ) -> Arc<Self> {
         let rect = Arc::new(Mutex::new(None));
         let screen = Arc::new(ScreenStreamManager::new_headless_for_test(rect));
-        Self::with_port_and_screen(pairing, capabilities, sink, screen, 9845)
+        let test_dir = std::env::temp_dir().join(format!(
+            "lan_control_test_files_{}",
+            std::process::id()
+        ));
+        Self::with_port_screen_and_files(
+            pairing,
+            capabilities,
+            sink,
+            screen,
+            FileTransferStore::new(test_dir),
+            9845,
+        )
     }
 
     pub fn with_port(
@@ -66,14 +84,22 @@ impl AppState {
     ) -> Arc<Self> {
         let rect = Arc::new(Mutex::new(None));
         let screen = Arc::new(ScreenStreamManager::new(rect));
-        Self::with_port_and_screen(pairing, capabilities, sink, screen, port)
+        Self::with_port_screen_and_files(
+            pairing,
+            capabilities,
+            sink,
+            screen,
+            FileTransferStore::new(default_transfer_dir()),
+            port,
+        )
     }
 
-    pub fn with_port_and_screen(
+    pub fn with_port_screen_and_files(
         pairing: PairingStore,
         capabilities: CapabilityRegistry,
         sink: Box<dyn InputSink + Send>,
         screen: Arc<ScreenStreamManager>,
+        files: FileTransferStore,
         port: u16,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -81,6 +107,7 @@ impl AppState {
             capabilities,
             sink: Mutex::new(sink),
             screen,
+            files,
             active_sessions: Mutex::new(HashMap::new()),
             port,
         })
@@ -94,7 +121,8 @@ impl AppState {
         port: u16,
     ) -> Arc<Self> {
         let screen = Arc::new(ScreenStreamManager::new(display_rect));
-        Self::with_port_and_screen(pairing, capabilities, sink, screen, port)
+        let files = FileTransferStore::new(default_transfer_dir());
+        Self::with_port_screen_and_files(pairing, capabilities, sink, screen, files, port)
     }
 }
 
@@ -111,6 +139,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/pair", post(api_pair))
         .route("/api/session/verify", get(api_verify_session))
+        .route("/api/files/list", get(api_files_list))
+        .route(
+            "/api/files/upload",
+            post(api_files_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/files/download/{name}", get(api_files_download))
         .route("/ws", get(ws_upgrade))
         // Loopback-only Host Console & management endpoints
         .route("/host", get(serve_host_console))
@@ -121,6 +155,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/host/request-screen-permission",
             post(api_host_request_screen_permission),
         )
+        .route(
+            "/api/host/files/upload",
+            post(api_host_files_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/host/files/reveal", post(api_host_files_reveal))
         .with_state(state)
 }
 
@@ -159,6 +198,7 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/deck.js" => Some(ASSET_DECK_JS),
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
+        "capabilities/files.js" => Some(ASSET_FILES_JS),
         _ => None,
     };
 
@@ -207,11 +247,16 @@ struct HostConsoleStatusResponse {
     ticket_expires_at_sec: u64,
     permissions: PermissionStatus,
     screen_subscribers: usize,
+    files_dir: String,
+    files: Vec<SharedFileEntry>,
     nics: Vec<HostNicOption>,
     devices: Vec<HostDeviceView>,
 }
 
-fn build_host_status_payload(state: &AppState, force_new_ticket: bool) -> HostConsoleStatusResponse {
+async fn build_host_status_payload(
+    state: &AppState,
+    force_new_ticket: bool,
+) -> HostConsoleStatusResponse {
     let now = unix_now_sec();
     let (ticket, summaries) = {
         let mut store = state.pairing.lock().expect("pairing lock");
@@ -223,21 +268,22 @@ fn build_host_status_payload(state: &AppState, force_new_ticket: bool) -> HostCo
         (t, store.list_devices())
     };
 
-    let active_map = state.active_sessions.lock().expect("active_sessions lock");
-    let devices: Vec<HostDeviceView> = summaries
-        .into_iter()
-        .map(|d| {
-            let count = active_map.get(&d.device_id).copied().unwrap_or(0);
-            HostDeviceView {
-                device_id: d.device_id,
-                device_label: d.device_label,
-                paired_at_sec: d.paired_at_sec,
-                online: count > 0,
-                active_connections: count,
-            }
-        })
-        .collect();
-    drop(active_map);
+    let devices: Vec<HostDeviceView> = {
+        let active_map = state.active_sessions.lock().expect("active_sessions lock");
+        summaries
+            .into_iter()
+            .map(|d| {
+                let count = active_map.get(&d.device_id).copied().unwrap_or(0);
+                HostDeviceView {
+                    device_id: d.device_id,
+                    device_label: d.device_label,
+                    paired_at_sec: d.paired_at_sec,
+                    online: count > 0,
+                    active_connections: count,
+                }
+            })
+            .collect()
+    };
 
     let candidates = discover_system_lan_candidates();
     let mut nics: Vec<HostNicOption> = candidates
@@ -266,6 +312,9 @@ fn build_host_status_payload(state: &AppState, force_new_ticket: bool) -> HostCo
         });
     }
 
+    let files = state.files.list_files().await.unwrap_or_default();
+    let files_dir = state.files.root_dir().display().to_string();
+
     HostConsoleStatusResponse {
         ok: true,
         port: state.port,
@@ -273,6 +322,8 @@ fn build_host_status_payload(state: &AppState, force_new_ticket: bool) -> HostCo
         ticket_expires_at_sec: ticket.expires_at_sec,
         permissions: check_input_permissions(),
         screen_subscribers: state.screen.subscriber_count(),
+        files_dir,
+        files,
         nics,
         devices,
     }
@@ -285,7 +336,7 @@ async fn api_host_status(
     if !is_loopback_peer(peer) {
         return (StatusCode::FORBIDDEN, "loopback_only").into_response();
     }
-    Json(build_host_status_payload(&state, false)).into_response()
+    Json(build_host_status_payload(&state, false).await).into_response()
 }
 
 async fn api_host_refresh_ticket(
@@ -295,7 +346,7 @@ async fn api_host_refresh_ticket(
     if !is_loopback_peer(peer) {
         return (StatusCode::FORBIDDEN, "loopback_only").into_response();
     }
-    Json(build_host_status_payload(&state, true)).into_response()
+    Json(build_host_status_payload(&state, true).await).into_response()
 }
 
 async fn api_host_request_screen_permission(
@@ -306,7 +357,7 @@ async fn api_host_request_screen_permission(
         return (StatusCode::FORBIDDEN, "loopback_only").into_response();
     }
     let _ = request_screen_capture_permission();
-    Json(build_host_status_payload(&state, false)).into_response()
+    Json(build_host_status_payload(&state, false).await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -327,7 +378,152 @@ async fn api_host_revoke_device(
         let mut store = state.pairing.lock().expect("pairing lock");
         store.revoke_device(&req.device_id);
     }
-    Json(build_host_status_payload(&state, false)).into_response()
+    Json(build_host_status_payload(&state, false).await).into_response()
+}
+
+async fn api_host_files_upload(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    body: Body,
+) -> Response {
+    if !is_loopback_peer(peer) {
+        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
+    }
+    let raw_name = params.get("name").cloned().unwrap_or_default();
+    match state.files.save_stream(&raw_name, body.into_data_stream()).await {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "file": entry })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.as_code() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_host_files_reveal(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !is_loopback_peer(peer) {
+        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
+    }
+    let dir = state.files.root_dir().to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+    Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })).into_response()
+}
+
+fn is_bearer_or_query_authorized(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> bool {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    let token = bearer.or(query_token).unwrap_or("");
+    if token.is_empty() {
+        return false;
+    }
+    let store = state.pairing.lock().expect("pairing lock");
+    store.verify_session(token).is_ok()
+}
+
+async fn api_files_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_bearer_or_query_authorized(&state, &headers, None) {
+        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    }
+    let files = state.files.list_files().await.unwrap_or_default();
+    Json(serde_json::json!({ "ok": true, "files": files })).into_response()
+}
+
+async fn api_files_upload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    body: Body,
+) -> Response {
+    if !is_bearer_or_query_authorized(&state, &headers, params.get("token").map(String::as_str)) {
+        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    }
+    let raw_name = params.get("name").cloned().unwrap_or_default();
+    match state.files.save_stream(&raw_name, body.into_data_stream()).await {
+        Ok(entry) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "file": entry })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.as_code() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_files_download(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_bearer_or_query_authorized(&state, &headers, params.get("token").map(String::as_str)) {
+        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    }
+    let (safe_name, file_len, file) = match state.files.open_for_download(&name).await {
+        Ok(v) => v,
+        Err(err) => return (StatusCode::NOT_FOUND, err.as_code()).into_response(),
+    };
+
+    let reader_stream = futures_util::stream::unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(Bytes::from(buf)), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+
+    let encoded = encode_rfc5987_filename(&safe_name);
+    let disposition = format!("attachment; filename*=UTF-8''{encoded}");
+
+    let mut resp = Response::new(Body::from_stream(reader_stream));
+    *resp.status_mut() = StatusCode::OK;
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&file_len.to_string()) {
+        hdrs.insert(header::CONTENT_LENGTH, len_val);
+    }
+    if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
+        hdrs.insert(header::CONTENT_DISPOSITION, disp_val);
+    }
+    resp
 }
 
 #[derive(Serialize)]

@@ -26,6 +26,7 @@ async fn main() {
     let shared_display_rect = Arc::new(Mutex::new(None));
     let sink = Box::new(OsInputSink::with_display_rect(shared_display_rect.clone()));
     let state = AppState::new_live(pairing, registry, shared_display_rect, sink, port);
+    let files_dir_display = state.files.root_dir().display().to_string();
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -38,6 +39,7 @@ async fn main() {
     println!("====================================================");
     println!("  LAN Control Host listening on 0.0.0.0:{port}");
     println!("  Local Host Console: {console_url}");
+    println!("  Shared Files Dir  : {files_dir_display}");
     println!("====================================================");
     if perms.accessibility_granted {
         println!("[OK] Input control permission: GRANTED ({})", perms.platform);

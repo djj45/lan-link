@@ -29,6 +29,13 @@ import {
   buildClipboardPushCommand,
 } from "./capabilities/clipboard.ts";
 import {
+  buildFileDownloadUrl,
+  buildFileUploadUrl,
+  formatFileSize,
+  normalizeUploadFileName,
+  type SharedFileItem,
+} from "./capabilities/files.ts";
+import {
   buildNormDragCommand,
   buildNormTapCommand,
   buildScreenSubscribeCommand,
@@ -118,6 +125,7 @@ class LanControlApp {
   private presenterStartSec = 0;
   private readonly modifierBar = new StickyModifierBar();
   private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
+  private currentSession: StoredSession | null = null;
 
   private activePanelId = "pointer";
   private screenQuality: ScreenQualityName = "native";
@@ -149,6 +157,7 @@ class LanControlApp {
     this.bindKeyboard();
     this.renderDeck();
     this.bindClipboard();
+    this.bindFileTransfer();
 
     const ticket = extractTicketFromHash(window.location.hash);
     if (ticket) {
@@ -240,6 +249,7 @@ class LanControlApp {
   }
 
   private connectWebSocket(session: StoredSession): void {
+    this.currentSession = session;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -358,6 +368,10 @@ class LanControlApp {
       } else if (prevPanel === "screen") {
         document.getElementById("screen-quality-popover")?.classList.add("hidden");
         this.syncScreenSubscription(false);
+      }
+
+      if (panelId === "clipboard") {
+        void this.refreshSharedFilesList();
       }
     });
   }
@@ -1492,6 +1506,177 @@ class LanControlApp {
       clipArea.select();
       const copied = document.execCommand("copy");
       flashStatus(copied ? "已复制到手机" : "请长按文本框复制");
+    });
+  }
+
+  private async refreshSharedFilesList(): Promise<void> {
+    const container = document.getElementById("shared-files-list")!;
+    const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
+    if (!token) {
+      container.innerHTML = `<span class="card-label">尚未配对连接电脑</span>`;
+      return;
+    }
+    try {
+      const resp = await fetch("/api/files/list", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!resp.ok) {
+        container.innerHTML = `<span class="card-label">加载文件列表失败</span>`;
+        return;
+      }
+      const data = (await resp.json()) as { ok: boolean; files?: SharedFileItem[] };
+      const files = data.files ?? [];
+      container.innerHTML = "";
+      if (files.length === 0) {
+        const empty = document.createElement("span");
+        empty.className = "card-label";
+        empty.textContent = "暂无文件。手机拍的照片或电脑放入 Downloads/LAN Control 的文件都会显示在这里。";
+        container.appendChild(empty);
+        return;
+      }
+      for (const item of files) {
+        const row = document.createElement("div");
+        row.className = "shared-file-row";
+
+        const info = document.createElement("div");
+        info.className = "shared-file-info";
+        const nameEl = document.createElement("span");
+        nameEl.className = "shared-file-name";
+        nameEl.textContent = item.name;
+        const metaEl = document.createElement("span");
+        metaEl.className = "shared-file-meta";
+        metaEl.textContent = formatFileSize(item.sizeBytes);
+        info.append(nameEl, metaEl);
+
+        const link = document.createElement("a");
+        link.className = "download-pill";
+        link.href = buildFileDownloadUrl(item.name, token);
+        link.download = item.name;
+        link.textContent = "⬇ 下载";
+
+        row.append(info, link);
+        container.appendChild(row);
+      }
+    } catch {
+      container.innerHTML = `<span class="card-label">网络异常，无法读取电脑共享目录</span>`;
+    }
+  }
+
+  private uploadSingleFileWithProgress(
+    file: File,
+    targetName: string,
+    token: string,
+    onProgress: (loaded: number, total: number) => void,
+  ): Promise<{ ok: boolean; savedName?: string }> {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", buildFileUploadUrl(targetName), true);
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+
+      xhr.upload.addEventListener("progress", (ev) => {
+        if (ev.lengthComputable) {
+          onProgress(ev.loaded, ev.total);
+        }
+      });
+
+      xhr.addEventListener("load", () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          try {
+            const parsed = JSON.parse(xhr.responseText) as {
+              ok?: boolean;
+              file?: { name?: string };
+            };
+            resolve({ ok: Boolean(parsed.ok), savedName: parsed.file?.name });
+            return;
+          } catch {
+            // Fallthrough
+          }
+        }
+        resolve({ ok: false });
+      });
+
+      xhr.addEventListener("error", () => resolve({ ok: false }));
+      xhr.addEventListener("abort", () => resolve({ ok: false }));
+      xhr.send(file);
+    });
+  }
+
+  private bindFileTransfer(): void {
+    const cameraInput = document.getElementById("input-camera-capture") as HTMLInputElement;
+    const filePicker = document.getElementById("input-file-picker") as HTMLInputElement;
+    const progressBox = document.getElementById("upload-progress-box")!;
+    const fileLabel = document.getElementById("upload-file-label")!;
+    const speedLabel = document.getElementById("upload-speed-label")!;
+    const fillBar = document.getElementById("upload-progress-fill")!;
+
+    const enqueueUploadBatch = async (files: FileList | null, isCameraCapture: boolean) => {
+      if (!files || files.length === 0) return;
+      const list = Array.from(files);
+      const token = this.currentSession?.sessionToken ?? loadStoredSession()?.sessionToken;
+      if (!token) {
+        this.showBanner("尚未配对电脑，请先扫码配对后再传文件。");
+        return;
+      }
+
+      progressBox.classList.remove("hidden");
+      let successCount = 0;
+      let lastSavedName = "";
+
+      for (let i = 0; i < list.length; i += 1) {
+        const file = list[i]!;
+        const uploadName = normalizeUploadFileName(file.name, isCameraCapture, new Date());
+        const prefix = list.length > 1 ? `(${i + 1}/${list.length}) ` : "";
+        fileLabel.textContent = `${prefix}${uploadName}`;
+        speedLabel.textContent = "0%";
+        fillBar.style.width = "0%";
+
+        const startedAt = performance.now();
+        const result = await this.uploadSingleFileWithProgress(
+          file,
+          uploadName,
+          token,
+          (loaded, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((loaded * 100) / total)) : 100;
+            const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+            const mbps = loaded / (1024 * 1024) / elapsedSec;
+            fillBar.style.width = `${pct}%`;
+            speedLabel.textContent = `${pct}% · ${mbps.toFixed(1)} MB/s`;
+          },
+        );
+
+        if (result.ok) {
+          successCount += 1;
+          lastSavedName = result.savedName ?? uploadName;
+          fillBar.style.width = "100%";
+        } else {
+          fileLabel.textContent = `❌ 上传失败：${uploadName}`;
+          speedLabel.textContent = "请重试";
+        }
+      }
+
+      if (successCount > 0) {
+        fileLabel.textContent =
+          list.length === 1
+            ? `✓ 已存入电脑：${lastSavedName}`
+            : `✓ 已全部传完（共 ${successCount} 个文件）`;
+        speedLabel.textContent = "完成";
+        void this.refreshSharedFilesList();
+      }
+    };
+
+    cameraInput.addEventListener("change", () => {
+      void enqueueUploadBatch(cameraInput.files, true);
+      // Clear value so shooting another photo back-to-back triggers change reliably
+      cameraInput.value = "";
+    });
+
+    filePicker.addEventListener("change", () => {
+      void enqueueUploadBatch(filePicker.files, false);
+      filePicker.value = "";
+    });
+
+    document.getElementById("btn-refresh-files")!.addEventListener("click", () => {
+      void this.refreshSharedFilesList();
     });
   }
 }

@@ -131,6 +131,28 @@
         color: #fde68a;
         font-size: 13px;
       }
+      .dropzone {
+        border: 2px dashed var(--border);
+        border-radius: 12px;
+        padding: 18px;
+        text-align: center;
+        color: var(--muted);
+        font-size: 13px;
+        cursor: pointer;
+        transition: border-color 0.15s, background 0.15s;
+      }
+      .dropzone.dragover {
+        border-color: var(--accent);
+        background: rgba(59, 130, 246, 0.1);
+        color: var(--text);
+      }
+      .file-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        max-height: 240px;
+        overflow-y: auto;
+      }
       .hidden { display: none; }
     </style>
   </head>
@@ -164,6 +186,24 @@
           <div class="device-list" id="device-list"></div>
         </section>
       </div>
+
+      <section class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div>
+            <h2>文件互传目录（手机拍照/传文件自动保存在此，放入此目录的文件手机可直接下载）</h2>
+            <div class="device-sub" id="files-dir-label" style="margin-top:4px"></div>
+          </div>
+          <div style="display:flex;gap:8px">
+            <label class="btn primary" for="host-file-input">➕ 选择电脑文件发给手机</label>
+            <input type="file" id="host-file-input" multiple class="hidden" />
+            <button type="button" class="btn" id="btn-reveal-finder">📂 在访达 (Finder) 中打开</button>
+          </div>
+        </div>
+        <div class="dropzone" id="host-dropzone">
+          将电脑上的任意文件拖拽到此处即可共享给手机下载（<span id="host-upload-status">支持多文件大体积直传</span>）
+        </div>
+        <div class="file-list" id="host-file-list"></div>
+      </section>
     </div>
 
     <script>
@@ -273,6 +313,34 @@
             list.appendChild(row);
           }
         }
+
+        document.getElementById("files-dir-label").textContent = `保存路径：${data.filesDir || ""}`;
+        const fileList = document.getElementById("host-file-list");
+        fileList.innerHTML = "";
+        const files = data.files || [];
+        if (files.length === 0) {
+          const emptyF = document.createElement("div");
+          emptyF.className = "device-sub";
+          emptyF.textContent = "目录暂无文件。手机端点击「拍照直传」或拖入电脑文件后将在此显示。";
+          fileList.appendChild(emptyF);
+        } else {
+          for (const f of files) {
+            const fRow = document.createElement("div");
+            fRow.className = "device-row";
+            const fName = document.createElement("div");
+            fName.className = "device-name";
+            fName.textContent = f.name;
+            const fSize = document.createElement("div");
+            fSize.className = "device-sub";
+            const mb = f.sizeBytes >= 1048576
+              ? (f.sizeBytes / 1048576).toFixed(2) + " MB"
+              : (f.sizeBytes / 1024).toFixed(1) + " KB";
+            fSize.textContent = mb;
+            fRow.appendChild(fName);
+            fRow.appendChild(fSize);
+            fileList.appendChild(fRow);
+          }
+        }
       }
 
       async function pollStatus() {
@@ -290,6 +358,45 @@
       document.getElementById("btn-req-screen-perm").addEventListener("click", async () => {
         const resp = await fetch("/api/host/request-screen-permission", { method: "POST" });
         if (resp.ok) render(await resp.json());
+      });
+
+      document.getElementById("btn-reveal-finder").addEventListener("click", async () => {
+        await fetch("/api/host/files/reveal", { method: "POST" });
+      });
+
+      async function uploadHostFiles(fileList) {
+        const statusEl = document.getElementById("host-upload-status");
+        for (const file of Array.from(fileList)) {
+          statusEl.textContent = `正在加入共享: ${file.name}…`;
+          await fetch(`/api/host/files/upload?name=${encodeURIComponent(file.name)}`, {
+            method: "POST",
+            body: file,
+          });
+        }
+        statusEl.textContent = "已加入共享！手机端「互传」页可直接下载";
+        await pollStatus();
+      }
+
+      const hostInput = document.getElementById("host-file-input");
+      hostInput.addEventListener("change", () => {
+        if (hostInput.files && hostInput.files.length > 0) {
+          uploadHostFiles(hostInput.files);
+          hostInput.value = "";
+        }
+      });
+
+      const dropzone = document.getElementById("host-dropzone");
+      dropzone.addEventListener("dragover", (ev) => {
+        ev.preventDefault();
+        dropzone.classList.add("dragover");
+      });
+      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+      dropzone.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        dropzone.classList.remove("dragover");
+        if (ev.dataTransfer && ev.dataTransfer.files.length > 0) {
+          uploadHostFiles(ev.dataTransfer.files);
+        }
       });
 
       pollStatus();
