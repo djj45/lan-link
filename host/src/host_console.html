@@ -69,13 +69,18 @@
       .card h2 { margin: 0; font-size: 16px; }
       .qr-box {
         background: #ffffff;
-        border-radius: 14px;
-        padding: 12px;
+        border-radius: 12px;
+        padding: 10px;
+        width: fit-content;
+        align-self: center;
         display: grid;
         place-items: center;
-        min-height: 240px;
       }
-      .qr-box svg { width: 220px; height: 220px; }
+      .qr-box svg {
+        display: block;
+        width: 204px;
+        height: 204px;
+      }
       .nic-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
       .btn {
         appearance: none;

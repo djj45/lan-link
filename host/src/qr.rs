@@ -15,7 +15,8 @@ pub fn render_svg_qr(payload: &str) -> Result<String, String> {
     let code = QrCode::new(payload.as_bytes()).map_err(|e| e.to_string())?;
     Ok(code
         .render()
-        .min_dimensions(240, 240)
+        .min_dimensions(204, 204)
+        .quiet_zone(false)
         .dark_color(svg::Color("#111827"))
         .light_color(svg::Color("#ffffff"))
         .build())
