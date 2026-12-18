@@ -7,6 +7,19 @@ export type ScreenQualityName = "native" | "hd" | "balanced" | "eco";
 export type ScreenTouchMode = "direct" | "trackpad";
 export type ScreenRotationDeg = 0 | 90 | 270;
 
+export interface ScreenQualityOption {
+  key: ScreenQualityName;
+  label: string;
+  detail: string;
+}
+
+export const SCREEN_QUALITY_OPTIONS: readonly ScreenQualityOption[] = [
+  { key: "native", label: "原生超清", detail: "Retina 1:1 · 30fps" },
+  { key: "hd", label: "高清 2.5K", detail: "2560P · 30fps" },
+  { key: "balanced", label: "流畅 1080P", detail: "1920P · 24fps" },
+  { key: "eco", label: "省流 720P", detail: "1280P · 12fps" },
+] as const;
+
 export interface DecodedScreenFrame {
   displayIndex: number;
   displayCount: number;

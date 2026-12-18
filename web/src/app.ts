@@ -38,6 +38,7 @@ import {
   physicalDeltaToLogical,
   physicalPointToLogical,
   resolveEffectiveRotation,
+  SCREEN_QUALITY_OPTIONS,
   ScreenViewportTransform,
   toLogicalViewportSize,
   type DecodedScreenFrame,
@@ -355,6 +356,7 @@ class LanControlApp {
         this.syncScreenSubscription(true);
         this.redrawScreenCanvas();
       } else if (prevPanel === "screen") {
+        document.getElementById("screen-quality-popover")?.classList.add("hidden");
         this.syncScreenSubscription(false);
       }
     });
@@ -476,6 +478,7 @@ class LanControlApp {
 
   private syncImmersiveDom(active: boolean): void {
     document.body.classList.toggle("screen-immersive", active);
+    document.getElementById("screen-quality-popover")?.classList.add("hidden");
     const floatDock = document.getElementById("screen-float-dock")!;
     const floatMenu = document.getElementById("screen-float-menu")!;
     floatDock.classList.toggle("hidden", !active);
@@ -718,22 +721,114 @@ class LanControlApp {
       syncTouchModeUi();
     });
 
-    const qualityOrder: { key: ScreenQualityName; label: string }[] = [
-      { key: "native", label: "原生超清" },
-      { key: "hd", label: "高清 2.5K" },
-      { key: "balanced", label: "流畅 1080P" },
-      { key: "eco", label: "省流 720P" },
-    ];
-    const cycleQuality = () => {
-      const idx = qualityOrder.findIndex((q) => q.key === this.screenQuality);
-      const next = qualityOrder[(idx + 1) % qualityOrder.length]!;
-      this.screenQuality = next.key;
-      qualityBtn.textContent = next.label;
-      floatQualityBtn.textContent = next.label;
-      this.syncScreenSubscription(true);
+    const qualityPopover = document.getElementById("screen-quality-popover")!;
+    let activeQualityAnchor: HTMLElement | null = null;
+
+    const closeQualityPopover = () => {
+      qualityPopover.classList.add("hidden");
+      qualityBtn.setAttribute("aria-expanded", "false");
+      floatQualityBtn.setAttribute("aria-expanded", "false");
+      activeQualityAnchor = null;
     };
-    qualityBtn.addEventListener("click", cycleQuality);
-    floatQualityBtn.addEventListener("click", cycleQuality);
+
+    const renderQualityOptions = () => {
+      const currentOpt =
+        SCREEN_QUALITY_OPTIONS.find((q) => q.key === this.screenQuality) ??
+        SCREEN_QUALITY_OPTIONS[0]!;
+      qualityBtn.textContent = `${currentOpt.label} ▾`;
+      floatQualityBtn.textContent = `${currentOpt.label} ▾`;
+
+      qualityPopover.innerHTML = "";
+      for (const opt of SCREEN_QUALITY_OPTIONS) {
+        const selected = opt.key === this.screenQuality;
+        const row = document.createElement("button");
+        row.type = "button";
+        row.role = "option";
+        row.className = `quality-option${selected ? " selected" : ""}`;
+        row.dataset.quality = opt.key;
+        row.setAttribute("aria-selected", String(selected));
+
+        const textWrap = document.createElement("span");
+        textWrap.className = "quality-opt-text";
+        const title = document.createElement("span");
+        title.className = "quality-opt-label";
+        title.textContent = opt.label;
+        const detail = document.createElement("span");
+        detail.className = "quality-opt-detail";
+        detail.textContent = opt.detail;
+        textWrap.append(title, detail);
+
+        const check = document.createElement("span");
+        check.className = "quality-opt-check";
+        check.textContent = selected ? "✓" : "";
+
+        row.append(textWrap, check);
+        qualityPopover.appendChild(row);
+      }
+    };
+
+    const toggleQualityPopover = (anchor: HTMLElement) => {
+      const isOpenForSame =
+        !qualityPopover.classList.contains("hidden") && activeQualityAnchor === anchor;
+      if (isOpenForSame) {
+        closeQualityPopover();
+        return;
+      }
+      renderQualityOptions();
+      activeQualityAnchor = anchor;
+      qualityPopover.classList.remove("hidden");
+      anchor.setAttribute("aria-expanded", "true");
+
+      const anchorRect = anchor.getBoundingClientRect();
+      const popW = Math.max(196, qualityPopover.offsetWidth);
+      const popH = qualityPopover.offsetHeight || 200;
+      const left = Math.max(
+        10,
+        Math.min(window.innerWidth - popW - 10, anchorRect.right - popW),
+      );
+      const fitsBelow = anchorRect.bottom + 8 + popH <= window.innerHeight - 10;
+      const top = fitsBelow
+        ? anchorRect.bottom + 8
+        : Math.max(10, anchorRect.top - popH - 8);
+
+      qualityPopover.style.left = `${Math.round(left)}px`;
+      qualityPopover.style.top = `${Math.round(top)}px`;
+    };
+
+    renderQualityOptions();
+
+    qualityBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleQualityPopover(qualityBtn);
+    });
+    floatQualityBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleQualityPopover(floatQualityBtn);
+    });
+    qualityPopover.addEventListener("pointerdown", (ev) => {
+      ev.stopPropagation();
+    });
+    qualityPopover.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const optBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-quality]");
+      if (!optBtn || !optBtn.dataset.quality) return;
+      const chosen = optBtn.dataset.quality as ScreenQualityName;
+      const changed = chosen !== this.screenQuality;
+      this.screenQuality = chosen;
+      renderQualityOptions();
+      closeQualityPopover();
+      if (changed) {
+        this.syncScreenSubscription(true);
+      }
+    });
+    document.addEventListener("pointerdown", (ev) => {
+      if (qualityPopover.classList.contains("hidden")) return;
+      const t = ev.target as Node | null;
+      if (t && (qualityPopover.contains(t) || qualityBtn.contains(t) || floatQualityBtn.contains(t))) {
+        return;
+      }
+      closeQualityPopover();
+    });
 
     displayBtn.addEventListener("click", () => {
       this.screenDisplayIdx = (this.screenDisplayIdx + 1) % Math.max(1, this.screenDisplayCount);
@@ -1328,7 +1423,11 @@ class LanControlApp {
     window.addEventListener("keydown", (ev) => {
       if (ev.isComposing || this.isImeComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape") {
-        if (!overlay.classList.contains("hidden")) {
+        const qualityPop = document.getElementById("screen-quality-popover");
+        if (qualityPop && !qualityPop.classList.contains("hidden")) {
+          ev.preventDefault();
+          qualityPop.classList.add("hidden");
+        } else if (!overlay.classList.contains("hidden")) {
           ev.preventDefault();
           closePresenter();
         } else if (this.fsCtrl.immersive) {

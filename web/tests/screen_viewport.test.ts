@@ -9,6 +9,7 @@ import {
   physicalDeltaToLogical,
   resolveEffectiveRotation,
   SCREEN_FRAME_OPCODE,
+  SCREEN_QUALITY_OPTIONS,
   ScreenViewportTransform,
 } from "../src/capabilities/screen.ts";
 
@@ -129,5 +130,9 @@ test("Android regression: exiting fullscreen while holding phone in landscape mu
     ctrl2.onViewportResize(393, 310, false),
     false,
     "soft keyboard shrinking portrait height must NOT trigger false landscape fullscreen",
+  );
+  assert.deepEqual(
+    SCREEN_QUALITY_OPTIONS.map((o) => o.key),
+    ["native", "hd", "balanced", "eco"],
   );
 });

@@ -58,7 +58,9 @@
             </div>
             <div class="screen-toolbar-right">
               <button type="button" class="chip-toggle hidden" id="btn-screen-display">屏幕 1</button>
-              <button type="button" class="chip-toggle active" id="btn-screen-quality">原生超清</button>
+              <button type="button" class="chip-toggle active" id="btn-screen-quality" aria-haspopup="listbox" aria-expanded="false">
+                原生超清 ▾
+              </button>
               <button type="button" class="chip-toggle hidden" id="btn-screen-reset-zoom">100%</button>
               <button type="button" class="chip-toggle" id="btn-screen-kb-toggle">⌨️</button>
               <button type="button" class="chip-toggle active" id="btn-screen-fullscreen">⛶ 横屏全屏</button>
@@ -72,7 +74,9 @@
             <div class="screen-float-dock hidden" id="screen-float-dock">
               <div class="float-menu hidden" id="screen-float-menu">
                 <button type="button" class="float-chip" id="btn-float-mode">👆 直点</button>
-                <button type="button" class="float-chip" id="btn-float-quality">原生超清</button>
+                <button type="button" class="float-chip" id="btn-float-quality" aria-haspopup="listbox" aria-expanded="false">
+                  原生超清 ▾
+                </button>
                 <button type="button" class="float-chip" id="btn-float-kb">⌨️ 键盘</button>
                 <button type="button" class="float-chip hidden" id="btn-float-rotate">↻ 翻转</button>
                 <button type="button" class="float-chip hidden" id="btn-float-zoom-reset">100%</button>
@@ -95,6 +99,8 @@
               </button>
             </div>
           </div>
+
+          <div class="quality-popover hidden" id="screen-quality-popover" role="listbox" aria-label="清晰度选择"></div>
 
           <div class="screen-mini-kb hidden" id="screen-mini-kb">
             <input
