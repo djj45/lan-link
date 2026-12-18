@@ -10,12 +10,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink};
 use crate::net_discovery::discover_system_lan_candidates;
 use crate::os_input::{check_input_permissions, PermissionStatus};
 use crate::pairing::{unix_now_sec, PairingStore};
 use crate::qr::render_svg_qr;
+use crate::screen_stream::{
+    check_screen_capture_permission, request_screen_capture_permission, LogicalDisplayRect,
+    ScreenFrame, ScreenQualityPreset, ScreenStreamConfig, ScreenStreamManager,
+};
 
 const INDEX_HTML: &str = include_str!("../../web/dist/index.html");
 const HOST_CONSOLE_HTML: &str = include_str!("./host_console.html");
@@ -31,11 +36,13 @@ const ASSET_TOUCHPAD_JS: &str = include_str!("../../web/dist/assets/capabilities
 const ASSET_KEYBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/keyboard.js");
 const ASSET_DECK_JS: &str = include_str!("../../web/dist/assets/capabilities/deck.js");
 const ASSET_CLIPBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/clipboard.js");
+const ASSET_SCREEN_JS: &str = include_str!("../../web/dist/assets/capabilities/screen.js");
 
 pub struct AppState {
     pub pairing: Mutex<PairingStore>,
     pub capabilities: CapabilityRegistry,
     pub sink: Mutex<Box<dyn InputSink + Send>>,
+    pub screen: Arc<ScreenStreamManager>,
     pub active_sessions: Mutex<HashMap<String, usize>>,
     pub port: u16,
 }
@@ -46,7 +53,9 @@ impl AppState {
         capabilities: CapabilityRegistry,
         sink: Box<dyn InputSink + Send>,
     ) -> Arc<Self> {
-        Self::with_port(pairing, capabilities, sink, 9845)
+        let rect = Arc::new(Mutex::new(None));
+        let screen = Arc::new(ScreenStreamManager::new_headless_for_test(rect));
+        Self::with_port_and_screen(pairing, capabilities, sink, screen, 9845)
     }
 
     pub fn with_port(
@@ -55,13 +64,37 @@ impl AppState {
         sink: Box<dyn InputSink + Send>,
         port: u16,
     ) -> Arc<Self> {
+        let rect = Arc::new(Mutex::new(None));
+        let screen = Arc::new(ScreenStreamManager::new(rect));
+        Self::with_port_and_screen(pairing, capabilities, sink, screen, port)
+    }
+
+    pub fn with_port_and_screen(
+        pairing: PairingStore,
+        capabilities: CapabilityRegistry,
+        sink: Box<dyn InputSink + Send>,
+        screen: Arc<ScreenStreamManager>,
+        port: u16,
+    ) -> Arc<Self> {
         Arc::new(Self {
             pairing: Mutex::new(pairing),
             capabilities,
             sink: Mutex::new(sink),
+            screen,
             active_sessions: Mutex::new(HashMap::new()),
             port,
         })
+    }
+
+    pub fn new_live(
+        pairing: PairingStore,
+        capabilities: CapabilityRegistry,
+        display_rect: Arc<Mutex<Option<LogicalDisplayRect>>>,
+        sink: Box<dyn InputSink + Send>,
+        port: u16,
+    ) -> Arc<Self> {
+        let screen = Arc::new(ScreenStreamManager::new(display_rect));
+        Self::with_port_and_screen(pairing, capabilities, sink, screen, port)
     }
 }
 
@@ -84,6 +117,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/host/status", get(api_host_status))
         .route("/api/host/ticket", post(api_host_refresh_ticket))
         .route("/api/host/revoke", post(api_host_revoke_device))
+        .route(
+            "/api/host/request-screen-permission",
+            post(api_host_request_screen_permission),
+        )
         .with_state(state)
 }
 
@@ -121,6 +158,7 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/keyboard.js" => Some(ASSET_KEYBOARD_JS),
         "capabilities/deck.js" => Some(ASSET_DECK_JS),
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
+        "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
         _ => None,
     };
 
@@ -168,6 +206,7 @@ struct HostConsoleStatusResponse {
     ticket_code: String,
     ticket_expires_at_sec: u64,
     permissions: PermissionStatus,
+    screen_subscribers: usize,
     nics: Vec<HostNicOption>,
     devices: Vec<HostDeviceView>,
 }
@@ -233,6 +272,7 @@ fn build_host_status_payload(state: &AppState, force_new_ticket: bool) -> HostCo
         ticket_code: ticket.code,
         ticket_expires_at_sec: ticket.expires_at_sec,
         permissions: check_input_permissions(),
+        screen_subscribers: state.screen.subscriber_count(),
         nics,
         devices,
     }
@@ -256,6 +296,17 @@ async fn api_host_refresh_ticket(
         return (StatusCode::FORBIDDEN, "loopback_only").into_response();
     }
     Json(build_host_status_payload(&state, true)).into_response()
+}
+
+async fn api_host_request_screen_permission(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if !is_loopback_peer(peer) {
+        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
+    }
+    let _ = request_screen_capture_permission();
+    Json(build_host_status_payload(&state, false)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -470,6 +521,80 @@ impl Drop for ActiveSessionGuard {
     }
 }
 
+struct ScreenSubGuard {
+    screen: Arc<ScreenStreamManager>,
+    subscribed: bool,
+}
+
+impl ScreenSubGuard {
+    fn new(screen: Arc<ScreenStreamManager>) -> Self {
+        Self {
+            screen,
+            subscribed: false,
+        }
+    }
+
+    fn subscribe_or_update(
+        &mut self,
+        cfg: ScreenStreamConfig,
+        rx_slot: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
+    ) {
+        if !self.subscribed {
+            let rx = self.screen.subscribe(cfg);
+            *rx_slot = Some(rx);
+            self.subscribed = true;
+        } else {
+            self.screen.reconfigure(cfg);
+        }
+    }
+
+    fn unsubscribe(&mut self, rx_slot: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>) {
+        if self.subscribed {
+            self.screen.unsubscribe();
+            self.subscribed = false;
+            *rx_slot = None;
+        }
+    }
+}
+
+impl Drop for ScreenSubGuard {
+    fn drop(&mut self) {
+        if self.subscribed {
+            self.screen.unsubscribe();
+        }
+    }
+}
+
+fn parse_screen_config(args: &std::collections::BTreeMap<String, String>) -> ScreenStreamConfig {
+    let display_index = args
+        .get("display")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let preset = args
+        .get("preset")
+        .map(|s| ScreenQualityPreset::from_name(s))
+        .unwrap_or(ScreenQualityPreset::Balanced);
+    ScreenStreamConfig {
+        display_index,
+        preset,
+    }
+}
+
+async fn wait_for_next_screen_frame(
+    rx_opt: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
+) -> Option<Arc<ScreenFrame>> {
+    match rx_opt {
+        Some(rx) => {
+            if rx.changed().await.is_ok() {
+                rx.borrow_and_update().clone()
+            } else {
+                std::future::pending().await
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn handle_control_session(
     mut socket: WebSocket,
     token: String,
@@ -477,68 +602,129 @@ async fn handle_control_session(
     state: Arc<AppState>,
 ) {
     let _session_guard = ActiveSessionGuard::new(state.clone(), device_id);
+    let mut screen_guard = ScreenSubGuard::new(state.screen.clone());
+    let mut screen_rx: Option<watch::Receiver<Option<Arc<ScreenFrame>>>> = None;
 
-    while let Some(Ok(msg)) = socket.recv().await {
-        let still_trusted = {
-            let store = state.pairing.lock().expect("pairing lock");
-            store.verify_session(&token).is_ok()
-        };
-        if !still_trusted {
-            let _ = socket.send(Message::Close(None)).await;
-            break;
-        }
+    loop {
+        tokio::select! {
+            maybe_msg = socket.recv() => {
+                let Some(Ok(msg)) = maybe_msg else {
+                    break;
+                };
 
-        match msg {
-            Message::Binary(bytes) => {
-                let mut sink = state.sink.lock().expect("sink lock");
-                let _ = state.capabilities.handle_pointer_bytes(&bytes, &mut **sink);
-            }
-            Message::Text(text) => {
-                match serde_json::from_str::<IncomingTextEnvelope>(&text) {
-                    Ok(IncomingTextEnvelope::Ping { r#type, ts }) if r#type == "ping" => {
-                        let pong = serde_json::json!({ "type": "pong", "ts": ts }).to_string();
-                        if socket.send(Message::Text(pong.into())).await.is_err() {
-                            break;
-                        }
+                let still_trusted = {
+                    let store = state.pairing.lock().expect("pairing lock");
+                    store.verify_session(&token).is_ok()
+                };
+                if !still_trusted {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+
+                match msg {
+                    Message::Binary(bytes) => {
+                        let mut sink = state.sink.lock().expect("sink lock");
+                        let _ = state.capabilities.handle_pointer_bytes(&bytes, &mut **sink);
                     }
-                    Ok(IncomingTextEnvelope::Command(cmd)) => {
-                        let id = cmd.id.clone();
-                        let dispatch_res = {
-                            let mut sink = state.sink.lock().expect("sink lock");
-                            state.capabilities.dispatch(&cmd, &mut **sink)
-                        };
-                        let ack = match dispatch_res {
-                            Ok(data) => CommandAck {
-                                id,
-                                ok: true,
-                                data,
-                                error: None,
-                            },
-                            Err(err) => CommandAck {
-                                id,
-                                ok: false,
-                                data: None,
-                                error: Some(format_capability_error(err)),
-                            },
-                        };
-                        if let Ok(json) = serde_json::to_string(&ack) {
-                            if socket.send(Message::Text(json.into())).await.is_err() {
-                                break;
+                    Message::Text(text) => {
+                        match serde_json::from_str::<IncomingTextEnvelope>(&text) {
+                            Ok(IncomingTextEnvelope::Ping { r#type, ts }) if r#type == "ping" => {
+                                let pong = serde_json::json!({ "type": "pong", "ts": ts }).to_string();
+                                if socket.send(Message::Text(pong.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(IncomingTextEnvelope::Command(cmd)) => {
+                                let id = cmd.id.clone();
+
+                                // Handle session-scoped screen streaming subscribe/unsubscribe
+                                if cmd.cap == "screen" && (cmd.action == "subscribe" || cmd.action == "unsubscribe") {
+                                    let mut initial_frame: Option<Arc<ScreenFrame>> = None;
+                                    if cmd.action == "subscribe" {
+                                        let cfg = parse_screen_config(&cmd.args);
+                                        screen_guard.subscribe_or_update(cfg, &mut screen_rx);
+                                        if let Some(rx) = &mut screen_rx {
+                                            initial_frame = rx.borrow_and_update().clone();
+                                        }
+                                    } else {
+                                        screen_guard.unsubscribe(&mut screen_rx);
+                                    }
+
+                                    let status_json = serde_json::json!({
+                                        "subscribed": screen_guard.subscribed,
+                                        "screenCaptureGranted": check_screen_capture_permission(),
+                                    })
+                                    .to_string();
+                                    let ack = CommandAck {
+                                        id,
+                                        ok: true,
+                                        data: Some(status_json),
+                                        error: None,
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&ack) {
+                                        if socket.send(Message::Text(json.into())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    if let Some(frame) = initial_frame {
+                                        if socket
+                                            .send(Message::Binary(frame.wire_bytes.clone().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    continue;
+                                }
+
+                                let dispatch_res = {
+                                    let mut sink = state.sink.lock().expect("sink lock");
+                                    state.capabilities.dispatch(&cmd, &mut **sink)
+                                };
+                                let ack = match dispatch_res {
+                                    Ok(data) => CommandAck {
+                                        id,
+                                        ok: true,
+                                        data,
+                                        error: None,
+                                    },
+                                    Err(err) => CommandAck {
+                                        id,
+                                        ok: false,
+                                        data: None,
+                                        error: Some(format_capability_error(err)),
+                                    },
+                                };
+                                if let Ok(json) = serde_json::to_string(&ack) {
+                                    if socket.send(Message::Text(json.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                let err_msg = serde_json::json!({
+                                    "ok": false,
+                                    "error": "malformed_text_frame"
+                                })
+                                .to_string();
+                                let _ = socket.send(Message::Text(err_msg.into())).await;
                             }
                         }
                     }
-                    _ => {
-                        let err_msg = serde_json::json!({
-                            "ok": false,
-                            "error": "malformed_text_frame"
-                        })
-                        .to_string();
-                        let _ = socket.send(Message::Text(err_msg.into())).await;
-                    }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+            Some(frame) = wait_for_next_screen_frame(&mut screen_rx) => {
+                if socket
+                    .send(Message::Binary(frame.wire_bytes.clone().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }

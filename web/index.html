@@ -50,6 +50,49 @@
           </div>
         </section>
 
+        <section class="panel" id="panel-screen" aria-label="电脑实时画面">
+          <div class="screen-toolbar">
+            <div class="segmented" id="screen-touch-mode">
+              <button type="button" class="seg-btn active" data-touch-mode="direct">👆 触屏直点</button>
+              <button type="button" class="seg-btn" data-touch-mode="trackpad">🖱️ 触控指针</button>
+            </div>
+            <div class="screen-toolbar-right">
+              <button type="button" class="chip-toggle hidden" id="btn-screen-display">屏幕 1</button>
+              <button type="button" class="chip-toggle" id="btn-screen-quality">流畅</button>
+              <button type="button" class="chip-toggle hidden" id="btn-screen-reset-zoom">100%</button>
+              <button type="button" class="chip-toggle" id="btn-screen-kb-toggle">⌨️ 打字</button>
+            </div>
+          </div>
+
+          <div class="screen-stage" id="screen-stage">
+            <canvas id="screen-canvas"></canvas>
+            <div class="screen-hud" id="screen-hud">等待电脑画面…</div>
+            <div class="screen-perm-card hidden" id="screen-perm-card">
+              <p class="hint-primary">需开启电脑「录屏与系统录音」权限</p>
+              <p class="hint-sub">
+                在 Mac「系统设置 → 隐私与安全 → 录屏与系统录音」中开启「终端」或「Antigravity」开关，即可实时回传电脑桌面。
+              </p>
+              <button type="button" class="action-btn primary" id="btn-request-screen-perm">
+                在电脑端弹出录屏授权
+              </button>
+            </div>
+          </div>
+
+          <div class="screen-mini-kb hidden" id="screen-mini-kb">
+            <input
+              type="text"
+              id="screen-quick-input"
+              placeholder="输入中文/文字回车直传电脑…"
+              autocomplete="off"
+              autocorrect="off"
+              spellcheck="false"
+            />
+            <button type="button" class="key-chip" id="btn-screen-send-text">发送</button>
+            <button type="button" class="key-chip" id="btn-screen-backspace">⌫</button>
+            <button type="button" class="key-chip" id="btn-screen-enter">↵</button>
+          </div>
+        </section>
+
         <section class="panel" id="panel-keyboard" aria-label="双模键盘">
           <div class="card">
             <div class="card-header-row">
@@ -188,8 +231,9 @@
 
       <nav class="tabbar" id="tabbar">
         <button type="button" class="tab-btn active" data-panel="pointer">触控板</button>
+        <button type="button" class="tab-btn" data-panel="screen">电脑画面</button>
         <button type="button" class="tab-btn" data-panel="keyboard">键盘</button>
-        <button type="button" class="tab-btn" data-panel="deck">快捷面板</button>
+        <button type="button" class="tab-btn" data-panel="deck">快捷</button>
         <button type="button" class="tab-btn" data-panel="clipboard">剪贴板</button>
       </nav>
     </div>

@@ -23,6 +23,7 @@ test("registers default Remote capabilities and Deck Macro Tiles", () => {
   const registry = createDefaultRemoteRegistry();
   assert.deepEqual(registry.listIds(), [
     "pointer",
+    "screen",
     "keyboard",
     "media",
     "deck",

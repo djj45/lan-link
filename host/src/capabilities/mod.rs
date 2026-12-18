@@ -3,6 +3,7 @@ pub mod deck;
 pub mod keyboard;
 pub mod media;
 pub mod pointer;
+pub mod screen;
 
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,7 @@ use self::deck::DeckCapability;
 use self::keyboard::KeyboardCapability;
 use self::media::MediaCapability;
 use self::pointer::PointerCapability;
+use self::screen::ScreenCapability;
 
 pub const POINTER_FRAME_LEN: usize = 9;
 
@@ -69,6 +71,13 @@ pub enum MouseButton {
     Middle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Move,
+    End,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemAction {
     MediaPlayPause,
@@ -96,6 +105,16 @@ pub trait InputSink {
         String::new()
     }
     fn write_clipboard(&mut self, _text: &str) {}
+    fn move_pointer_norm(&mut self, _norm_x: f64, _norm_y: f64) {}
+    fn click_pointer_norm(
+        &mut self,
+        _norm_x: f64,
+        _norm_y: f64,
+        _button: MouseButton,
+        _click_count: u8,
+    ) {
+    }
+    fn drag_pointer_norm(&mut self, _phase: DragPhase, _norm_x: f64, _norm_y: f64) {}
 }
 
 pub type CommandArgs = BTreeMap<String, String>;
@@ -144,6 +163,7 @@ impl CapabilityRegistry {
         registry.register(Box::new(MediaCapability));
         registry.register(Box::new(DeckCapability));
         registry.register(Box::new(ClipboardCapability));
+        registry.register(Box::new(ScreenCapability));
         registry
     }
 

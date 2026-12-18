@@ -44,6 +44,10 @@ _Avoid_: Packet, request, message, event
 A compact binary motion sample carrying high-frequency relative cursor movement or scroll deltas from a **Remote** to the **Host**.
 _Avoid_: Mouse packet, touch sample, raw event
 
+**Screen Frame**:
+A binary display snapshot pushed from the **Host** to subscribed **Remote** sessions carrying compressed desktop pixels and display geometry metadata.
+_Avoid_: Video chunk, screenshot packet, mirror buffer
+
 **Deck**:
 A customizable grid of **Macro Tile** triggers displayed on a **Remote** for one-tap execution of **Host** shortcuts or system actions.
 _Avoid_: Dashboard, macro pad, button panel, stream deck

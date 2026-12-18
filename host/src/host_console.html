@@ -138,7 +138,11 @@
     <div class="wrap">
       <header>
         <h1>LAN Control 电脑端控制台</h1>
-        <span class="badge" id="perm-badge">正在检测系统权限…</span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="badge" id="perm-badge">正在检测系统权限…</span>
+          <span class="badge" id="screen-perm-badge">正在检测录屏权限…</span>
+          <button type="button" class="btn hidden" id="btn-req-screen-perm">请求录屏权限</button>
+        </div>
       </header>
 
       <div class="guide hidden" id="perm-guide"></div>
@@ -179,6 +183,24 @@
           permBadge.textContent = "需开启设备控制权限";
           permGuide.textContent = data.permissions.guidance || "";
           permGuide.classList.remove("hidden");
+        }
+
+        const screenBadge = document.getElementById("screen-perm-badge");
+        const reqScreenBtn = document.getElementById("btn-req-screen-perm");
+        if (data.permissions.screenCaptureGranted) {
+          screenBadge.className = "badge ok";
+          screenBadge.textContent = data.screenSubscribers > 0
+            ? `录屏画面串流中 (${data.screenSubscribers} 台手机)`
+            : "录屏画面权限已就绪";
+          reqScreenBtn.classList.add("hidden");
+        } else {
+          screenBadge.className = "badge warn";
+          screenBadge.textContent = "未开启录屏权限（画面功能需开启）";
+          reqScreenBtn.classList.remove("hidden");
+          if (data.permissions.accessibilityGranted && data.permissions.screenGuidance) {
+            permGuide.textContent = data.permissions.screenGuidance;
+            permGuide.classList.remove("hidden");
+          }
         }
 
         const nicTabs = document.getElementById("nic-tabs");
@@ -262,6 +284,11 @@
 
       document.getElementById("btn-refresh-qr").addEventListener("click", async () => {
         const resp = await fetch("/api/host/ticket", { method: "POST" });
+        if (resp.ok) render(await resp.json());
+      });
+
+      document.getElementById("btn-req-screen-perm").addEventListener("click", async () => {
+        const resp = await fetch("/api/host/request-screen-permission", { method: "POST" });
         if (resp.ok) render(await resp.json());
       });
 

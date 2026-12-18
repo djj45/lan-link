@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use lan_control_host::capabilities::CapabilityRegistry;
 use lan_control_host::net_discovery::discover_system_lan_candidates;
@@ -22,7 +23,9 @@ async fn main() {
     let mut pairing = PairingStore::load_with_persistence(".lan-control-state.json");
     let ticket = pairing.current_or_issue_ticket(unix_now_sec(), 1800);
     let registry = CapabilityRegistry::with_defaults();
-    let state = AppState::with_port(pairing, registry, Box::new(OsInputSink::new()), port);
+    let shared_display_rect = Arc::new(Mutex::new(None));
+    let sink = Box::new(OsInputSink::with_display_rect(shared_display_rect.clone()));
+    let state = AppState::new_live(pairing, registry, shared_display_rect, sink, port);
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -37,10 +40,16 @@ async fn main() {
     println!("  Local Host Console: {console_url}");
     println!("====================================================");
     if perms.accessibility_granted {
-        println!("[OK] Input injection permission: GRANTED ({})", perms.platform);
+        println!("[OK] Input control permission: GRANTED ({})", perms.platform);
     } else if let Some(guide) = perms.guidance {
-        println!("[WARN] Input injection permission NOT granted!");
+        println!("[WARN] Input control permission NOT granted!");
         println!("       {guide}");
+    }
+    if perms.screen_capture_granted {
+        println!("[OK] Screen capture permission: GRANTED (ScreenCaptureKit ready)");
+    } else if let Some(sguide) = perms.screen_guidance {
+        println!("[INFO] Screen capture permission not yet granted (needed only for 画面 tab):");
+        println!("       {sguide}");
     }
 
     if let Some(primary) = candidates.first() {

@@ -1,14 +1,20 @@
+use std::sync::{Arc, Mutex};
+
 use serde::Serialize;
 
-use crate::capabilities::{InputSink, MouseButton, SystemAction};
+use crate::capabilities::{DragPhase, InputSink, MouseButton, SystemAction};
+use crate::screen_stream::{check_screen_capture_permission, LogicalDisplayRect};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionStatus {
     pub platform: &'static str,
     pub accessibility_granted: bool,
+    pub screen_capture_granted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guidance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_guidance: Option<String>,
 }
 
 /// Maps cross-platform key names to macOS virtual key codes (`CGKeyCode`).
@@ -95,6 +101,7 @@ pub fn check_input_permissions() -> PermissionStatus {
     #[cfg(target_os = "macos")]
     {
         let granted = macos::is_accessibility_trusted();
+        let screen_granted = check_screen_capture_permission();
         let guidance = if granted {
             None
         } else {
@@ -103,10 +110,20 @@ pub fn check_input_permissions() -> PermissionStatus {
                     .to_string(),
             )
         };
+        let screen_guidance = if screen_granted {
+            None
+        } else {
+            Some(
+                "如需查看电脑实时画面，请在 macOS「系统设置 → 隐私与安全 → 录屏与系统录音」中开启当前终端或 Antigravity 的开关。"
+                    .to_string(),
+            )
+        };
         PermissionStatus {
             platform: "macos",
             accessibility_granted: granted,
+            screen_capture_granted: screen_granted,
             guidance,
+            screen_guidance,
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -114,7 +131,9 @@ pub fn check_input_permissions() -> PermissionStatus {
         PermissionStatus {
             platform: std::env::consts::OS,
             accessibility_granted: true,
+            screen_capture_granted: false,
             guidance: None,
+            screen_guidance: None,
         }
     }
 }
@@ -122,11 +141,19 @@ pub fn check_input_permissions() -> PermissionStatus {
 #[derive(Default)]
 pub struct OsInputSink {
     left_button_held: bool,
+    active_display_rect: Option<Arc<Mutex<Option<LogicalDisplayRect>>>>,
 }
 
 impl OsInputSink {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_display_rect(rect: Arc<Mutex<Option<LogicalDisplayRect>>>) -> Self {
+        Self {
+            left_button_held: false,
+            active_display_rect: Some(rect),
+        }
     }
 }
 
@@ -136,7 +163,8 @@ mod macos {
     use std::process::Command;
     use std::ptr;
 
-    use crate::capabilities::{MouseButton, SystemAction};
+    use crate::capabilities::{DragPhase, MouseButton, SystemAction};
+    use crate::screen_stream::LogicalDisplayRect;
     use super::map_macos_keycode;
 
     type CGEventRef = *mut c_void;
@@ -179,6 +207,7 @@ mod macos {
     const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
     const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
     const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
     const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
     const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
@@ -330,6 +359,32 @@ mod macos {
 
     pub fn set_button(button: MouseButton, pressed: bool) {
         let loc = current_cursor_location();
+        post_button_at(loc, button, pressed, 1);
+    }
+
+    fn resolve_norm_point(
+        norm_x: f64,
+        norm_y: f64,
+        override_rect: Option<LogicalDisplayRect>,
+    ) -> CGPoint {
+        let rect = override_rect.unwrap_or_else(|| unsafe {
+            let bounds = CGDisplayBounds(CGMainDisplayID());
+            LogicalDisplayRect {
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            }
+        });
+        let w = (rect.width - 1.0).max(1.0);
+        let h = (rect.height - 1.0).max(1.0);
+        CGPoint {
+            x: rect.x + norm_x.clamp(0.0, 1.0) * w,
+            y: rect.y + norm_y.clamp(0.0, 1.0) * h,
+        }
+    }
+
+    fn post_button_at(loc: CGPoint, button: MouseButton, pressed: bool, click_state: i64) {
         let (event_type, cg_btn) = match (button, pressed) {
             (MouseButton::Left, true) => (K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT),
             (MouseButton::Left, false) => (K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT),
@@ -341,8 +396,71 @@ mod macos {
         unsafe {
             let ev = CGEventCreateMouseEvent(ptr::null_mut(), event_type, loc, cg_btn);
             if !ev.is_null() {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
                 CGEventPost(K_CG_HID_EVENT_TAP, ev);
                 CFRelease(ev);
+            }
+        }
+    }
+
+    pub fn move_norm(
+        norm_x: f64,
+        norm_y: f64,
+        left_held: bool,
+        rect: Option<LogicalDisplayRect>,
+    ) {
+        let target = resolve_norm_point(norm_x, norm_y, rect);
+        let event_type = if left_held {
+            K_CG_EVENT_LEFT_MOUSE_DRAGGED
+        } else {
+            K_CG_EVENT_MOUSE_MOVED
+        };
+        unsafe {
+            let ev = CGEventCreateMouseEvent(
+                ptr::null_mut(),
+                event_type,
+                target,
+                K_CG_MOUSE_BUTTON_LEFT,
+            );
+            if !ev.is_null() {
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+        }
+    }
+
+    pub fn click_norm(
+        norm_x: f64,
+        norm_y: f64,
+        button: MouseButton,
+        click_count: u8,
+        rect: Option<LogicalDisplayRect>,
+    ) {
+        let target = resolve_norm_point(norm_x, norm_y, rect);
+        move_norm(norm_x, norm_y, false, rect);
+        for step in 1..=click_count.max(1) {
+            post_button_at(target, button, true, i64::from(step));
+            post_button_at(target, button, false, i64::from(step));
+        }
+    }
+
+    pub fn drag_norm(
+        phase: DragPhase,
+        norm_x: f64,
+        norm_y: f64,
+        rect: Option<LogicalDisplayRect>,
+    ) {
+        let target = resolve_norm_point(norm_x, norm_y, rect);
+        match phase {
+            DragPhase::Start => {
+                move_norm(norm_x, norm_y, false, rect);
+                post_button_at(target, MouseButton::Left, true, 1);
+            }
+            DragPhase::Move => {
+                move_norm(norm_x, norm_y, true, rect);
+            }
+            DragPhase::End => {
+                post_button_at(target, MouseButton::Left, false, 1);
             }
         }
     }
@@ -536,5 +654,55 @@ impl InputSink for OsInputSink {
         macos::write_clipboard_utf8(text);
         #[cfg(not(target_os = "macos"))]
         let _ = text;
+    }
+
+    fn move_pointer_norm(&mut self, norm_x: f64, norm_y: f64) {
+        #[cfg(target_os = "macos")]
+        {
+            let rect = self
+                .active_display_rect
+                .as_ref()
+                .and_then(|r| r.lock().ok().and_then(|g| *g));
+            macos::move_norm(norm_x, norm_y, self.left_button_held, rect);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (norm_x, norm_y);
+    }
+
+    fn click_pointer_norm(
+        &mut self,
+        norm_x: f64,
+        norm_y: f64,
+        button: MouseButton,
+        click_count: u8,
+    ) {
+        #[cfg(target_os = "macos")]
+        {
+            let rect = self
+                .active_display_rect
+                .as_ref()
+                .and_then(|r| r.lock().ok().and_then(|g| *g));
+            macos::click_norm(norm_x, norm_y, button, click_count, rect);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (norm_x, norm_y, button, click_count);
+    }
+
+    fn drag_pointer_norm(&mut self, phase: DragPhase, norm_x: f64, norm_y: f64) {
+        match phase {
+            DragPhase::Start => self.left_button_held = true,
+            DragPhase::End => self.left_button_held = false,
+            DragPhase::Move => {}
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let rect = self
+                .active_display_rect
+                .as_ref()
+                .and_then(|r| r.lock().ok().and_then(|g| *g));
+            macos::drag_norm(phase, norm_x, norm_y, rect);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (phase, norm_x, norm_y);
     }
 }

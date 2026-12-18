@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use lan_control_host::capabilities::{
-    CapabilityRegistry, Command, InputSink, MouseButton, PointerFrame, PointerOp, SystemAction,
+    CapabilityRegistry, Command, DragPhase, InputSink, MouseButton, PointerFrame, PointerOp,
+    SystemAction,
 };
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -48,6 +49,23 @@ impl InputSink for RecordingSink {
         self.clipboard = text.to_string();
         self.events.push(format!("clip_write:{text}"));
     }
+
+    fn click_pointer_norm(
+        &mut self,
+        norm_x: f64,
+        norm_y: f64,
+        button: MouseButton,
+        click_count: u8,
+    ) {
+        self.events.push(format!(
+            "tap_norm:{norm_x:.2},{norm_y:.2}:{button:?}:{click_count}"
+        ));
+    }
+
+    fn drag_pointer_norm(&mut self, phase: DragPhase, norm_x: f64, norm_y: f64) {
+        self.events
+            .push(format!("drag_norm:{phase:?}:{norm_x:.2},{norm_y:.2}"));
+    }
 }
 
 #[test]
@@ -79,7 +97,7 @@ fn routes_commands_across_registered_capability_seams() {
 
     assert_eq!(
         registry.registered_names(),
-        vec!["clipboard", "deck", "keyboard", "media", "pointer"]
+        vec!["clipboard", "deck", "keyboard", "media", "pointer", "screen"]
     );
 
     let mut ime_args = BTreeMap::new();
@@ -222,4 +240,48 @@ fn supports_bidirectional_clipboard_push_paste_and_pull() {
         )
         .expect("pull should succeed");
     assert_eq!(pulled.as_deref(), Some("局域网剪贴板同步内容"));
+}
+
+#[test]
+fn dispatches_normalized_screen_tap_double_click_and_drag() {
+    let registry = CapabilityRegistry::with_defaults();
+    let mut sink = RecordingSink::default();
+
+    let mut tap_args = BTreeMap::new();
+    tap_args.insert("x".to_string(), "0.25".to_string());
+    tap_args.insert("y".to_string(), "0.75".to_string());
+    tap_args.insert("button".to_string(), "left".to_string());
+    tap_args.insert("clicks".to_string(), "2".to_string());
+    registry
+        .dispatch(
+            &Command {
+                id: "st1".to_string(),
+                cap: "pointer".to_string(),
+                action: "tap_norm".to_string(),
+                args: tap_args,
+            },
+            &mut sink,
+        )
+        .expect("tap_norm should succeed");
+
+    let mut drag_args = BTreeMap::new();
+    drag_args.insert("phase".to_string(), "start".to_string());
+    drag_args.insert("x".to_string(), "0.50".to_string());
+    drag_args.insert("y".to_string(), "0.40".to_string());
+    registry
+        .dispatch(
+            &Command {
+                id: "sd1".to_string(),
+                cap: "pointer".to_string(),
+                action: "drag_norm".to_string(),
+                args: drag_args,
+            },
+            &mut sink,
+        )
+        .expect("drag_norm should succeed");
+
+    assert_eq!(
+        sink.events,
+        vec!["tap_norm:0.25,0.75:Left:2", "drag_norm:Start:0.50,0.40"]
+    );
 }
