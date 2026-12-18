@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink};
+use crate::os_input::{check_input_permissions, PermissionStatus};
 use crate::pairing::{unix_now_sec, PairingStore};
 
 const INDEX_HTML: &str = include_str!("../../web/dist/index.html");
@@ -101,15 +102,18 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct HealthResponse {
     ok: bool,
     capabilities: Vec<&'static str>,
+    permissions: PermissionStatus,
 }
 
 async fn api_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     Json(HealthResponse {
         ok: true,
         capabilities: state.capabilities.registered_names(),
+        permissions: check_input_permissions(),
     })
 }
 

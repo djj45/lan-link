@@ -10,11 +10,34 @@ import {
   extractTicketFromHash,
   type StoredSession,
 } from "./protocol/session_client.ts";
-import { applyPointerAcceleration } from "./capabilities/touchpad.ts";
+import {
+  TouchpadGestureEngine,
+  type TouchpadGestureOutput,
+  type TouchpadPreferences,
+} from "./capabilities/touchpad.ts";
 import { buildImeCommitCommand, StickyModifierBar, type ModifierKey } from "./capabilities/keyboard.ts";
 import { DEFAULT_DECK_TILES } from "./capabilities/deck.ts";
 
 const STORAGE_KEY = "lan_control_session_v1";
+const PREFS_KEY = "lan_control_touchpad_prefs_v1";
+
+function loadTouchpadPrefs(): Partial<TouchpadPreferences> {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (raw) return JSON.parse(raw) as Partial<TouchpadPreferences>;
+  } catch {
+    // Ignore
+  }
+  return {};
+}
+
+function saveTouchpadPrefs(prefs: TouchpadPreferences): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore
+  }
+}
 
 function loadStoredSession(): StoredSession | null {
   try {
@@ -259,61 +282,67 @@ class LanControlApp {
 
   private bindTouchpad(): void {
     const surface = document.getElementById("touchpad-surface")!;
-    const activePointers = new Map<number, { x: number; y: number; t: number }>();
-    let touchStartTime = 0;
-    let maxConcurrentTouches = 0;
-    let totalMovement = 0;
+    const dragBtn = document.getElementById("btn-drag-lock")!;
+    const slider = document.getElementById("sensitivity-slider") as HTMLInputElement;
+    const naturalBtn = document.getElementById("btn-natural-scroll")!;
 
-    surface.addEventListener("pointerdown", (ev) => {
-      surface.setPointerCapture(ev.pointerId);
-      const now = performance.now();
-      if (activePointers.size === 0) {
-        touchStartTime = now;
-        maxConcurrentTouches = 0;
-        totalMovement = 0;
-      }
-      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, t: now });
-      maxConcurrentTouches = Math.max(maxConcurrentTouches, activePointers.size);
+    const engine = new TouchpadGestureEngine(loadTouchpadPrefs());
+    const initPrefs = engine.getPreferences();
+    slider.value = String(initPrefs.sensitivity);
+    naturalBtn.classList.toggle("active", initPrefs.naturalScroll);
+    naturalBtn.setAttribute("aria-pressed", String(initPrefs.naturalScroll));
+
+    slider.addEventListener("input", () => {
+      const sensitivity = Number.parseFloat(slider.value) || 1.15;
+      engine.updatePreferences({ sensitivity });
+      saveTouchpadPrefs(engine.getPreferences());
     });
 
-    surface.addEventListener("pointermove", (ev) => {
-      const prev = activePointers.get(ev.pointerId);
-      if (!prev) return;
-      const now = performance.now();
-      const rawDx = ev.clientX - prev.x;
-      const rawDy = ev.clientY - prev.y;
-      const dtMs = Math.max(1, Math.round(now - prev.t));
-      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, t: now });
-      totalMovement += Math.hypot(rawDx, rawDy);
-
-      if (activePointers.size === 1 && maxConcurrentTouches === 1) {
-        const accel = applyPointerAcceleration(rawDx, rawDy, dtMs);
-        this.sendPointerBinary(POINTER_OP.MOVE, accel.dx, accel.dy, dtMs);
-      } else if (activePointers.size === 2) {
-        // Divide by 2 because both fingers fire pointermove
-        this.sendPointerBinary(
-          POINTER_OP.SCROLL,
-          Math.round(rawDx * 0.6),
-          Math.round(rawDy * 0.6),
-          dtMs,
-        );
-      }
+    naturalBtn.addEventListener("click", () => {
+      const next = !engine.getPreferences().naturalScroll;
+      engine.updatePreferences({ naturalScroll: next });
+      naturalBtn.classList.toggle("active", next);
+      naturalBtn.setAttribute("aria-pressed", String(next));
+      saveTouchpadPrefs(engine.getPreferences());
     });
 
-    const finishPointer = (ev: PointerEvent) => {
-      activePointers.delete(ev.pointerId);
-      if (activePointers.size === 0) {
-        const elapsed = performance.now() - touchStartTime;
-        if (elapsed < 240 && totalMovement < 10) {
-          const button = maxConcurrentTouches === 2 ? "right" : "left";
-          this.sendCommand(createCommand(this.nextReqId(), "pointer", "click", { button }));
+    const emitOutputs = (outputs: TouchpadGestureOutput[]) => {
+      for (const item of outputs) {
+        if (item.kind === "move") {
+          this.sendPointerBinary(POINTER_OP.MOVE, item.dx, item.dy, item.dtMs);
+        } else if (item.kind === "scroll") {
+          this.sendPointerBinary(POINTER_OP.SCROLL, item.dx, item.dy, item.dtMs);
+        } else if (item.kind === "click") {
+          this.sendCommand(
+            createCommand(this.nextReqId(), "pointer", "click", { button: item.button }),
+          );
+        } else if (item.kind === "drag_state") {
+          this.dragLocked = item.active;
+          dragBtn.setAttribute("aria-pressed", String(this.dragLocked));
+          this.sendCommand(
+            createCommand(this.nextReqId(), "pointer", "drag_lock", {
+              active: String(item.active),
+            }),
+          );
         }
       }
     };
 
-    surface.addEventListener("pointerup", finishPointer);
+    surface.addEventListener("pointerdown", (ev) => {
+      surface.setPointerCapture(ev.pointerId);
+      emitOutputs(engine.onPointerDown(ev.pointerId, ev.clientX, ev.clientY, performance.now()));
+    });
+
+    surface.addEventListener("pointermove", (ev) => {
+      emitOutputs(engine.onPointerMove(ev.pointerId, ev.clientX, ev.clientY, performance.now()));
+    });
+
+    surface.addEventListener("pointerup", (ev) => {
+      emitOutputs(engine.onPointerUp(ev.pointerId, performance.now()));
+    });
+
     surface.addEventListener("pointercancel", (ev) => {
-      activePointers.delete(ev.pointerId);
+      emitOutputs(engine.onPointerCancel(ev.pointerId));
     });
 
     document.getElementById("btn-left-click")!.addEventListener("click", () => {
@@ -322,7 +351,6 @@ class LanControlApp {
     document.getElementById("btn-right-click")!.addEventListener("click", () => {
       this.sendCommand(createCommand(this.nextReqId(), "pointer", "click", { button: "right" }));
     });
-    const dragBtn = document.getElementById("btn-drag-lock")!;
     dragBtn.addEventListener("click", () => {
       this.dragLocked = !this.dragLocked;
       dragBtn.setAttribute("aria-pressed", String(this.dragLocked));

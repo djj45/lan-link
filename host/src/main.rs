@@ -1,36 +1,11 @@
 use std::net::SocketAddr;
 
-use lan_control_host::capabilities::{CapabilityRegistry, InputSink, MouseButton, SystemAction};
+use lan_control_host::capabilities::CapabilityRegistry;
 use lan_control_host::net_discovery::discover_system_lan_candidates;
+use lan_control_host::os_input::{check_input_permissions, OsInputSink};
 use lan_control_host::pairing::{unix_now_sec, PairingStore};
 use lan_control_host::qr::render_terminal_qr;
 use lan_control_host::server::{build_router, AppState};
-
-struct LoggingPreviewSink;
-
-impl InputSink for LoggingPreviewSink {
-    fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
-        println!("[pointer] move dx={dx} dy={dy}");
-    }
-    fn scroll_rel(&mut self, dx: i32, dy: i32) {
-        println!("[pointer] scroll dx={dx} dy={dy}");
-    }
-    fn mouse_click(&mut self, button: MouseButton) {
-        println!("[pointer] click {button:?}");
-    }
-    fn set_mouse_button(&mut self, button: MouseButton, pressed: bool) {
-        println!("[pointer] button {button:?} pressed={pressed}");
-    }
-    fn insert_unicode_text(&mut self, text: &str) {
-        println!("[keyboard] ime_commit text={text:?}");
-    }
-    fn press_key_combo(&mut self, modifiers: &[String], key: &str) {
-        println!("[keyboard] combo modifiers={modifiers:?} key={key}");
-    }
-    fn trigger_system_action(&mut self, action: SystemAction) {
-        println!("[system] action={action:?}");
-    }
-}
 
 #[tokio::main]
 async fn main() {
@@ -39,10 +14,11 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(9845);
 
+    let perms = check_input_permissions();
     let mut pairing = PairingStore::new();
-    let ticket = pairing.issue_random_ticket(unix_now_sec(), 900);
+    let ticket = pairing.issue_random_ticket(unix_now_sec(), 1800);
     let registry = CapabilityRegistry::with_defaults();
-    let state = AppState::new(pairing, registry, Box::new(LoggingPreviewSink));
+    let state = AppState::new(pairing, registry, Box::new(OsInputSink::new()));
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -54,10 +30,19 @@ async fn main() {
     println!("====================================================");
     println!("  LAN Control Host listening on 0.0.0.0:{port}");
     println!("====================================================");
+    if perms.accessibility_granted {
+        println!("[OK] Input injection permission: GRANTED ({})", perms.platform);
+    } else if let Some(guide) = perms.guidance {
+        println!("[WARN] Input injection permission NOT granted!");
+        println!("       {guide}");
+    }
 
     if let Some(primary) = candidates.first() {
         let pairing_url = format!("http://{}:{port}/#ticket={}", primary.ip, ticket.code);
-        println!("Primary Wi-Fi/LAN Interface: {} ({})", primary.interface_name, primary.ip);
+        println!(
+            "\nPrimary Wi-Fi/LAN Interface: {} ({})",
+            primary.interface_name, primary.ip
+        );
         println!("Scan QR code with your phone camera (same Wi-Fi):\n");
         if let Ok(qr) = render_terminal_qr(&pairing_url) {
             println!("{qr}");
@@ -74,7 +59,7 @@ async fn main() {
         }
     } else {
         println!(
-            "No private LAN IPv4 detected. Local test URL: http://127.0.0.1:{port}/#ticket={}",
+            "\nNo private LAN IPv4 detected. Local test URL: http://127.0.0.1:{port}/#ticket={}",
             ticket.code
         );
     }

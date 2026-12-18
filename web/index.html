@@ -28,10 +28,19 @@
 
       <main class="stage">
         <section class="panel active" id="panel-pointer" aria-label="无线触控板">
+          <div class="touchpad-toolbar">
+            <label class="toolbar-item">
+              <span>灵敏度</span>
+              <input type="range" id="sensitivity-slider" min="0.5" max="2.4" step="0.1" value="1.2" />
+            </label>
+            <button type="button" class="chip-toggle active" id="btn-natural-scroll" aria-pressed="true">
+              自然滚动
+            </button>
+          </div>
           <div class="touchpad-surface" id="touchpad-surface">
             <div class="touchpad-hint">
               <p class="hint-primary">无线触控板</p>
-              <p class="hint-sub">单指移动 / 轻触左键 · 双指轻触右键 / 滑动滚轮</p>
+              <p class="hint-sub">单指移动 / 轻触左键 · 双指轻触右键 / 滑动滚轮 · 双击长按拖拽</p>
             </div>
           </div>
           <div class="mouse-buttons">

@@ -3,23 +3,189 @@ export interface AcceleratedDelta {
   dy: number;
 }
 
+export interface TouchpadPreferences {
+  sensitivity: number;
+  naturalScroll: boolean;
+}
+
+export type TouchpadGestureOutput =
+  | { kind: "move"; dx: number; dy: number; dtMs: number }
+  | { kind: "scroll"; dx: number; dy: number; dtMs: number }
+  | { kind: "click"; button: "left" | "right" | "middle" }
+  | { kind: "drag_state"; active: boolean };
+
 /**
- * Applies a velocity-aware pointer acceleration curve so slow finger movements
- * stay pixel-accurate while fast flicks traverse wide desktop monitors smoothly.
+ * Velocity-aware pointer acceleration curve: slow finger movements stay
+ * pixel-accurate while fast flicks traverse wide desktop monitors smoothly.
  */
+export function computeAccelerationGain(
+  rawDx: number,
+  rawDy: number,
+  dtMs: number,
+  sensitivity = 1.0,
+): number {
+  const safeDt = Math.max(dtMs, 4);
+  const distance = Math.hypot(rawDx, rawDy);
+  const velocityPxPerMs = distance / safeDt;
+  return Math.min(3.4, 0.85 + velocityPxPerMs * 0.78) * sensitivity;
+}
+
 export function applyPointerAcceleration(
   rawDx: number,
   rawDy: number,
   dtMs: number,
   sensitivity = 1.0,
 ): AcceleratedDelta {
-  const safeDt = Math.max(dtMs, 4);
-  const distance = Math.hypot(rawDx, rawDy);
-  const velocityPxPerMs = distance / safeDt;
-  const gain = Math.min(3.2, 0.85 + velocityPxPerMs * 0.75) * sensitivity;
-
+  const gain = computeAccelerationGain(rawDx, rawDy, dtMs, sensitivity);
   return {
     dx: Math.round(rawDx * gain),
     dy: Math.round(rawDy * gain),
   };
+}
+
+/**
+ * Stateful multi-touch gesture engine handling:
+ * - Sub-pixel remainder accumulation for silky 1px slow targeting
+ * - 1-finger tap (left), 2-finger tap (right), 3-finger tap (middle) with 12px jitter tolerance
+ * - 2-finger scroll with post-multi-touch cursor freeze (no cursor jump when lifting fingers)
+ * - Double-tap-and-hold (Tap-to-Drag) automatic left-button drag lifecycle
+ */
+export class TouchpadGestureEngine {
+  private readonly pointers = new Map<number, { x: number; y: number; t: number }>();
+  private gestureStartMs = 0;
+  private maxConcurrentTouches = 0;
+  private totalTravelPx = 0;
+  private remX = 0;
+  private remY = 0;
+  private scrollRemX = 0;
+  private scrollRemY = 0;
+
+  private lastSingleTapEndMs = -1000;
+  private tapDragActive = false;
+
+  private prefs: TouchpadPreferences;
+
+  constructor(prefs: Partial<TouchpadPreferences> = {}) {
+    this.prefs = {
+      sensitivity: prefs.sensitivity ?? 1.15,
+      naturalScroll: prefs.naturalScroll ?? true,
+    };
+  }
+
+  updatePreferences(next: Partial<TouchpadPreferences>): void {
+    this.prefs = { ...this.prefs, ...next };
+  }
+
+  getPreferences(): TouchpadPreferences {
+    return { ...this.prefs };
+  }
+
+  onPointerDown(pointerId: number, x: number, y: number, nowMs: number): TouchpadGestureOutput[] {
+    const out: TouchpadGestureOutput[] = [];
+    if (this.pointers.size === 0) {
+      this.gestureStartMs = nowMs;
+      this.maxConcurrentTouches = 0;
+      this.totalTravelPx = 0;
+      this.remX = 0;
+      this.remY = 0;
+      this.scrollRemX = 0;
+      this.scrollRemY = 0;
+
+      // Double-tap-and-hold within 280ms engages Tap-to-Drag
+      if (nowMs - this.lastSingleTapEndMs <= 280) {
+        this.tapDragActive = true;
+        out.push({ kind: "drag_state", active: true });
+      }
+    } else if (this.tapDragActive) {
+      // Adding a second finger cancels tap-drag cleanly
+      this.tapDragActive = false;
+      out.push({ kind: "drag_state", active: false });
+    }
+
+    this.pointers.set(pointerId, { x, y, t: nowMs });
+    this.maxConcurrentTouches = Math.max(this.maxConcurrentTouches, this.pointers.size);
+    return out;
+  }
+
+  onPointerMove(pointerId: number, x: number, y: number, nowMs: number): TouchpadGestureOutput[] {
+    const prev = this.pointers.get(pointerId);
+    if (!prev) return [];
+
+    const rawDx = x - prev.x;
+    const rawDy = y - prev.y;
+    const dtMs = Math.max(1, Math.round(nowMs - prev.t));
+    this.pointers.set(pointerId, { x, y, t: nowMs });
+    this.totalTravelPx += Math.hypot(rawDx, rawDy);
+
+    const out: TouchpadGestureOutput[] = [];
+
+    // Once >=2 fingers touched in this cycle, suppress 1-finger cursor jump on lift
+    if (this.pointers.size === 1 && this.maxConcurrentTouches === 1) {
+      const gain = computeAccelerationGain(rawDx, rawDy, dtMs, this.prefs.sensitivity);
+      const exactX = rawDx * gain + this.remX;
+      const exactY = rawDy * gain + this.remY;
+      const dx = Math.trunc(exactX);
+      const dy = Math.trunc(exactY);
+      this.remX = exactX - dx;
+      this.remY = exactY - dy;
+
+      if (dx !== 0 || dy !== 0) {
+        out.push({ kind: "move", dx, dy, dtMs });
+      }
+    } else if (this.pointers.size === 2 && this.totalTravelPx > 4) {
+      // Divide by 2 since both active pointers report parallel deltas
+      const sign = this.prefs.naturalScroll ? 1 : -1;
+      const exactSx = rawDx * 0.65 * sign + this.scrollRemX;
+      const exactSy = rawDy * 0.65 * sign + this.scrollRemY;
+      const sx = Math.trunc(exactSx);
+      const sy = Math.trunc(exactSy);
+      this.scrollRemX = exactSx - sx;
+      this.scrollRemY = exactSy - sy;
+
+      if (sx !== 0 || sy !== 0) {
+        out.push({ kind: "scroll", dx: sx, dy: sy, dtMs });
+      }
+    }
+
+    return out;
+  }
+
+  onPointerUp(pointerId: number, nowMs: number): TouchpadGestureOutput[] {
+    this.pointers.delete(pointerId);
+    const out: TouchpadGestureOutput[] = [];
+
+    if (this.pointers.size === 0) {
+      if (this.tapDragActive) {
+        this.tapDragActive = false;
+        this.lastSingleTapEndMs = -1000;
+        out.push({ kind: "drag_state", active: false });
+        return out;
+      }
+
+      const elapsed = nowMs - this.gestureStartMs;
+      // 12px micro-jitter tolerance for comfortable thumb tapping
+      if (elapsed <= 260 && this.totalTravelPx <= 12) {
+        if (this.maxConcurrentTouches === 1) {
+          this.lastSingleTapEndMs = nowMs;
+          out.push({ kind: "click", button: "left" });
+        } else if (this.maxConcurrentTouches === 2) {
+          out.push({ kind: "click", button: "right" });
+        } else if (this.maxConcurrentTouches >= 3) {
+          out.push({ kind: "click", button: "middle" });
+        }
+      }
+    }
+
+    return out;
+  }
+
+  onPointerCancel(pointerId: number): TouchpadGestureOutput[] {
+    this.pointers.delete(pointerId);
+    const out: TouchpadGestureOutput[] = [];
+    if (this.pointers.size === 0 && this.tapDragActive) {
+      this.tapDragActive = false;
+      out.push({ kind: "drag_state", active: false });
+    }
+    return out;
+  }
 }
