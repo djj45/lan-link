@@ -34,9 +34,14 @@ import {
   buildScreenSubscribeCommand,
   buildScreenUnsubscribeCommand,
   decodeScreenFrame,
+  physicalDeltaToLogical,
+  physicalPointToLogical,
+  resolveEffectiveRotation,
   ScreenViewportTransform,
+  toLogicalViewportSize,
   type DecodedScreenFrame,
   type ScreenQualityName,
+  type ScreenRotationDeg,
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
 
@@ -126,6 +131,9 @@ class LanControlApp {
   private measuredFps = 0;
   private decodingFrame = false;
   private queuedScreenPacket: Uint8Array | null = null;
+  private screenImmersive = false;
+  private screenAutoImmersive = false;
+  private preferredPortraitRot: 90 | 270 = 90;
 
   private readonly connDot = document.getElementById("conn-dot")!;
   private readonly connLabel = document.getElementById("conn-label")!;
@@ -443,18 +451,86 @@ class LanControlApp {
     this.decodingFrame = false;
   }
 
+  private currentScreenRotation(physW: number, physH: number): ScreenRotationDeg {
+    return resolveEffectiveRotation(
+      this.screenImmersive,
+      physW,
+      physH,
+      this.preferredPortraitRot,
+    );
+  }
+
+  private setScreenImmersive(active: boolean, fromAutoRotate = false): void {
+    this.screenImmersive = active;
+    this.screenAutoImmersive = active && fromAutoRotate;
+    document.body.classList.toggle("screen-immersive", active);
+
+    const floatDock = document.getElementById("screen-float-dock")!;
+    const floatMenu = document.getElementById("screen-float-menu")!;
+    floatDock.classList.toggle("hidden", !active);
+    if (!active) {
+      floatMenu.classList.add("hidden");
+    }
+
+    if (active && !fromAutoRotate) {
+      const rootEl = document.documentElement as HTMLElement & {
+        webkitRequestFullscreen?: () => Promise<void> | void;
+      };
+      try {
+        if (typeof rootEl.requestFullscreen === "function" && !document.fullscreenElement) {
+          void rootEl.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+        } else if (typeof rootEl.webkitRequestFullscreen === "function") {
+          rootEl.webkitRequestFullscreen();
+        }
+        const orient = screen.orientation as ScreenOrientation & {
+          lock?: (mode: string) => Promise<void>;
+        };
+        if (orient && typeof orient.lock === "function") {
+          void orient.lock("landscape").catch(() => {});
+        }
+      } catch {
+        // Fallback: CSS fixed 100vw x 100dvh + 90-deg canvas projection works on all iPhones!
+      }
+    } else if (!active) {
+      try {
+        if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+          void document.exitFullscreen().catch(() => {});
+        }
+        const orient = screen.orientation as ScreenOrientation & {
+          unlock?: () => void;
+        };
+        if (orient && typeof orient.unlock === "function") {
+          orient.unlock();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    window.setTimeout(() => this.redrawScreenCanvas(), 30);
+  }
+
   private redrawScreenCanvas(): void {
     const canvas = document.getElementById("screen-canvas") as HTMLCanvasElement;
     const stage = document.getElementById("screen-stage")!;
+    const physW = stage.clientWidth;
+    const physH = stage.clientHeight;
+    if (physW <= 0 || physH <= 0) return;
+
+    const rot = this.currentScreenRotation(physW, physH);
+    stage.dataset.rot = String(rot);
+
+    // Show ↻ 翻转 button in floating menu whenever portrait-lock 90/270 projection is active
+    const rotateBtn = document.getElementById("btn-float-rotate");
+    if (rotateBtn) {
+      rotateBtn.classList.toggle("hidden", rot === 0);
+    }
+
     if (!this.latestBitmap) return;
 
     const dpr = window.devicePixelRatio || 1;
-    const cssW = stage.clientWidth;
-    const cssH = stage.clientHeight;
-    if (cssW <= 0 || cssH <= 0) return;
-
-    const targetW = Math.round(cssW * dpr);
-    const targetH = Math.round(cssH * dpr);
+    const targetW = Math.round(physW * dpr);
+    const targetH = Math.round(physH * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -464,19 +540,38 @@ class LanControlApp {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#06080c";
-    ctx.fillRect(0, 0, cssW, cssH);
+    ctx.fillRect(0, 0, physW, physH);
 
+    ctx.save();
+    if (rot === 90) {
+      ctx.translate(physW, 0);
+      ctx.rotate(Math.PI / 2);
+    } else if (rot === 270) {
+      ctx.translate(0, physH);
+      ctx.rotate(-Math.PI / 2);
+    }
+
+    const logicalSize = toLogicalViewportSize(physW, physH, rot);
     const rect = this.screenTransform.computeImageRect(
-      cssW,
-      cssH,
+      logicalSize.width,
+      logicalSize.height,
       this.latestFrameW,
       this.latestFrameH,
     );
     ctx.drawImage(this.latestBitmap, rect.left, rect.top, rect.width, rect.height);
+    ctx.restore();
 
+    const zoomed = this.screenTransform.zoom > 1.03;
+    const zoomText = `${Math.round(this.screenTransform.zoom * 100)}%`;
     const resetBtn = document.getElementById("btn-screen-reset-zoom")!;
-    resetBtn.classList.toggle("hidden", this.screenTransform.zoom <= 1.03);
-    resetBtn.textContent = `${Math.round(this.screenTransform.zoom * 100)}%`;
+    resetBtn.classList.toggle("hidden", !zoomed);
+    resetBtn.textContent = zoomText;
+
+    const floatZoomBtn = document.getElementById("btn-float-zoom-reset");
+    if (floatZoomBtn) {
+      floatZoomBtn.classList.toggle("hidden", !zoomed);
+      floatZoomBtn.textContent = zoomText;
+    }
   }
 
   private bindScreenViewer(): void {
@@ -487,20 +582,79 @@ class LanControlApp {
     const displayBtn = document.getElementById("btn-screen-display")!;
     const resetZoomBtn = document.getElementById("btn-screen-reset-zoom")!;
     const kbToggleBtn = document.getElementById("btn-screen-kb-toggle")!;
+    const fullscreenBtn = document.getElementById("btn-screen-fullscreen")!;
+    const floatMenuToggle = document.getElementById("btn-float-menu-toggle")!;
+    const floatMenu = document.getElementById("screen-float-menu")!;
+    const floatModeBtn = document.getElementById("btn-float-mode")!;
+    const floatKbBtn = document.getElementById("btn-float-kb")!;
+    const floatRotateBtn = document.getElementById("btn-float-rotate")!;
+    const floatZoomResetBtn = document.getElementById("btn-float-zoom-reset")!;
+    const exitFullscreenBtn = document.getElementById("btn-exit-fullscreen")!;
     const miniKb = document.getElementById("screen-mini-kb")!;
     const quickInput = document.getElementById("screen-quick-input") as HTMLInputElement;
 
-    window.addEventListener("resize", () => {
-      if (this.activePanelId === "screen") this.redrawScreenCanvas();
+    const syncTouchModeUi = () => {
+      for (const b of modeGroup.querySelectorAll<HTMLButtonElement>(".seg-btn")) {
+        b.classList.toggle("active", b.dataset.touchMode === this.screenTouchMode);
+      }
+      floatModeBtn.textContent = this.screenTouchMode === "direct" ? "👆 直点" : "🖱️ 指针";
+    };
+
+    const handleViewportChange = () => {
+      if (this.activePanelId !== "screen") return;
+      const isOsLandscape = window.innerWidth > window.innerHeight * 1.15;
+      if (isOsLandscape && !this.screenImmersive) {
+        // Rotating an unlocked phone horizontally on the Screen tab auto-enters full-screen!
+        this.setScreenImmersive(true, true);
+      } else if (!isOsLandscape && this.screenImmersive && this.screenAutoImmersive) {
+        // Rotating back upright exits auto-immersive cleanly
+        this.setScreenImmersive(false);
+      } else {
+        this.redrawScreenCanvas();
+      }
+    };
+
+    window.addEventListener("resize", handleViewportChange);
+    window.addEventListener("orientationchange", () => {
+      window.setTimeout(handleViewportChange, 80);
+    });
+    document.addEventListener("fullscreenchange", () => {
+      if (!document.fullscreenElement && this.screenImmersive && window.innerWidth >= window.innerHeight) {
+        this.setScreenImmersive(false);
+      }
+    });
+
+    fullscreenBtn.addEventListener("click", () => {
+      this.setScreenImmersive(true, false);
+    });
+    exitFullscreenBtn.addEventListener("click", () => {
+      this.setScreenImmersive(false, false);
+    });
+    floatMenuToggle.addEventListener("click", () => {
+      floatMenu.classList.toggle("hidden");
+    });
+    floatModeBtn.addEventListener("click", () => {
+      this.screenTouchMode = this.screenTouchMode === "direct" ? "trackpad" : "direct";
+      syncTouchModeUi();
+    });
+    floatRotateBtn.addEventListener("click", () => {
+      this.preferredPortraitRot = this.preferredPortraitRot === 90 ? 270 : 90;
+      this.redrawScreenCanvas();
+    });
+    floatZoomResetBtn.addEventListener("click", () => {
+      this.screenTransform.reset();
+      this.redrawScreenCanvas();
+    });
+    floatKbBtn.addEventListener("click", () => {
+      const hidden = miniKb.classList.toggle("hidden");
+      if (!hidden) quickInput.focus();
     });
 
     modeGroup.addEventListener("click", (ev) => {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-touch-mode]");
       if (!btn || !btn.dataset.touchMode) return;
       this.screenTouchMode = btn.dataset.touchMode as ScreenTouchMode;
-      for (const b of modeGroup.querySelectorAll(".seg-btn")) {
-        b.classList.toggle("active", b === btn);
-      }
+      syncTouchModeUi();
     });
 
     const qualityOrder: { key: ScreenQualityName; label: string }[] = [
@@ -602,26 +756,41 @@ class LanControlApp {
       }
     };
 
+    const toLogicalPoint = (clientX: number, clientY: number) => {
+      const bounds = stage.getBoundingClientRect();
+      const rot = this.currentScreenRotation(bounds.width, bounds.height);
+      return physicalPointToLogical(
+        clientX - bounds.left,
+        clientY - bounds.top,
+        bounds.width,
+        bounds.height,
+        rot,
+      );
+    };
+
     const toNorm = (clientX: number, clientY: number) => {
       if (!this.latestFrameW || !this.latestFrameH) return null;
       const bounds = stage.getBoundingClientRect();
-      return this.screenTransform.clientToNormalized(
+      const rot = this.currentScreenRotation(bounds.width, bounds.height);
+      return this.screenTransform.physicalClientToNormalized(
         clientX - bounds.left,
         clientY - bounds.top,
         bounds.width,
         bounds.height,
         this.latestFrameW,
         this.latestFrameH,
+        rot,
       );
     };
 
     canvas.addEventListener("pointerdown", (ev) => {
       canvas.setPointerCapture(ev.pointerId);
       if (this.screenTouchMode === "trackpad") {
+        const lpt = toLogicalPoint(ev.clientX, ev.clientY);
         const outs = overlayTrackpad.onPointerDown(
           ev.pointerId,
-          ev.clientX,
-          ev.clientY,
+          lpt.x,
+          lpt.y,
           performance.now(),
         );
         this.emitTouchpadOutputs(outs);
@@ -669,10 +838,11 @@ class LanControlApp {
 
     canvas.addEventListener("pointermove", (ev) => {
       if (this.screenTouchMode === "trackpad") {
+        const lpt = toLogicalPoint(ev.clientX, ev.clientY);
         const outs = overlayTrackpad.onPointerMove(
           ev.pointerId,
-          ev.clientX,
-          ev.clientY,
+          lpt.x,
+          lpt.y,
           performance.now(),
         );
         this.emitTouchpadOutputs(outs);
@@ -690,17 +860,21 @@ class LanControlApp {
         clearLongPress();
       }
 
+      const rot = this.currentScreenRotation(stage.clientWidth, stage.clientHeight);
+      const logicalSize = toLogicalViewportSize(stage.clientWidth, stage.clientHeight, rot);
+
       if (pointers.size === 2 && this.latestFrameW > 0) {
         const pts = Array.from(pointers.values());
         const dist = Math.max(12, Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y));
         const mid = { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
         const scaleFactor = prevPinchDist > 0 ? dist / prevPinchDist : 1;
+        const lPan = physicalDeltaToLogical(mid.x - prevPinchMid.x, mid.y - prevPinchMid.y, rot);
         this.screenTransform.applyPinchAndPan(
           scaleFactor,
-          mid.x - prevPinchMid.x,
-          mid.y - prevPinchMid.y,
-          stage.clientWidth,
-          stage.clientHeight,
+          lPan.dx,
+          lPan.dy,
+          logicalSize.width,
+          logicalSize.height,
           this.latestFrameW,
           this.latestFrameH,
         );
@@ -713,12 +887,13 @@ class LanControlApp {
       if (pointers.size === 1 && maxTouches === 1 && !longPressFired && totalTravel > 10) {
         if (this.screenTransform.zoom > 1.05) {
           // When zoomed in, 1-finger drag smoothly pans the zoomed viewport
+          const lPan = physicalDeltaToLogical(dx, dy, rot);
           this.screenTransform.applyPinchAndPan(
             1,
-            dx,
-            dy,
-            stage.clientWidth,
-            stage.clientHeight,
+            lPan.dx,
+            lPan.dy,
+            logicalSize.width,
+            logicalSize.height,
             this.latestFrameW,
             this.latestFrameH,
           );
@@ -1087,9 +1262,14 @@ class LanControlApp {
 
     window.addEventListener("keydown", (ev) => {
       if (ev.isComposing || this.isImeComposing || ev.keyCode === 229) return;
-      if (ev.key === "Escape" && !overlay.classList.contains("hidden")) {
-        ev.preventDefault();
-        closePresenter();
+      if (ev.key === "Escape") {
+        if (!overlay.classList.contains("hidden")) {
+          ev.preventDefault();
+          closePresenter();
+        } else if (this.screenImmersive) {
+          ev.preventDefault();
+          this.setScreenImmersive(false, false);
+        }
       }
     });
   }

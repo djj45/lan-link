@@ -5,6 +5,7 @@ export const SCREEN_FRAME_HEADER_BYTES = 12;
 
 export type ScreenQualityName = "eco" | "balanced" | "hd";
 export type ScreenTouchMode = "direct" | "trackpad";
+export type ScreenRotationDeg = 0 | 90 | 270;
 
 export interface DecodedScreenFrame {
   displayIndex: number;
@@ -81,9 +82,71 @@ export function buildNormDragCommand(
 }
 
 /**
+ * Determines effective canvas rotation:
+ * - Outside immersive fullscreen, or when the OS viewport is already landscape (`physW >= physH`),
+ *   use `0` degrees so natural OS rotation renders without double-rotating.
+ * - In immersive fullscreen while OS viewport remains portrait (e.g. iPhone Portrait Orientation Lock ON),
+ *   project the desktop rotated `90` (notch-left) or `270` (notch-right) degrees to fill the whole screen!
+ */
+export function resolveEffectiveRotation(
+  immersive: boolean,
+  physW: number,
+  physH: number,
+  preferredPortraitRotation: 90 | 270 = 90,
+): ScreenRotationDeg {
+  if (!immersive || physW >= physH) {
+    return 0;
+  }
+  return preferredPortraitRotation;
+}
+
+export function toLogicalViewportSize(
+  physW: number,
+  physH: number,
+  rotation: ScreenRotationDeg,
+): { width: number; height: number } {
+  if (rotation === 90 || rotation === 270) {
+    return { width: physH, height: physW };
+  }
+  return { width: physW, height: physH };
+}
+
+export function physicalPointToLogical(
+  px: number,
+  py: number,
+  physW: number,
+  physH: number,
+  rotation: ScreenRotationDeg,
+): { x: number; y: number } {
+  if (rotation === 90) {
+    // Notch on left, charging port on right
+    return { x: py, y: physW - px };
+  }
+  if (rotation === 270) {
+    // Notch on right, charging port on left
+    return { x: physH - py, y: px };
+  }
+  return { x: px, y: py };
+}
+
+export function physicalDeltaToLogical(
+  pdx: number,
+  pdy: number,
+  rotation: ScreenRotationDeg,
+): { dx: number; dy: number } {
+  if (rotation === 90) {
+    return { dx: pdy || 0, dy: -pdx || 0 };
+  }
+  if (rotation === 270) {
+    return { dx: -pdy || 0, dy: pdx || 0 };
+  }
+  return { dx: pdx || 0, dy: pdy || 0 };
+}
+
+/**
  * Manages aspect-ratio-preserving desktop viewport fitting, pinch-to-zoom (1x..4x),
- * pan clamping, and exact inverse mapping from mobile client coordinates to
- * normalized [0..1] Mac desktop coordinates.
+ * pan clamping, and exact inverse mapping from mobile client coordinates (including
+ * 90/270-deg portrait-locked landscape projection) to normalized [0..1] Mac desktop coordinates.
  */
 export class ScreenViewportTransform {
   zoom = 1;
@@ -97,26 +160,26 @@ export class ScreenViewportTransform {
   }
 
   computeImageRect(
-    containerW: number,
-    containerH: number,
+    logicalW: number,
+    logicalH: number,
     imageW: number,
     imageH: number,
   ): ContainedRect {
-    if (containerW <= 0 || containerH <= 0 || imageW <= 0 || imageH <= 0) {
+    if (logicalW <= 0 || logicalH <= 0 || imageW <= 0 || imageH <= 0) {
       return { left: 0, top: 0, width: 0, height: 0 };
     }
-    const baseScale = Math.min(containerW / imageW, containerH / imageH);
+    const baseScale = Math.min(logicalW / imageW, logicalH / imageH);
     const width = imageW * baseScale * this.zoom;
     const height = imageH * baseScale * this.zoom;
 
-    const maxPanX = Math.max(0, (width - containerW) / 2);
-    const maxPanY = Math.max(0, (height - containerH) / 2);
+    const maxPanX = Math.max(0, (width - logicalW) / 2);
+    const maxPanY = Math.max(0, (height - logicalH) / 2);
     this.panX = Math.max(-maxPanX, Math.min(maxPanX, this.panX));
     this.panY = Math.max(-maxPanY, Math.min(maxPanY, this.panY));
 
     return {
-      left: (containerW - width) / 2 + this.panX,
-      top: (containerH - height) / 2 + this.panY,
+      left: (logicalW - width) / 2 + this.panX,
+      top: (logicalH - height) / 2 + this.panY,
       width,
       height,
     };
@@ -124,35 +187,35 @@ export class ScreenViewportTransform {
 
   applyPinchAndPan(
     scaleFactor: number,
-    deltaPanX: number,
-    deltaPanY: number,
-    containerW: number,
-    containerH: number,
+    logicalDeltaPanX: number,
+    logicalDeltaPanY: number,
+    logicalW: number,
+    logicalH: number,
     imageW: number,
     imageH: number,
   ): void {
     const nextZoom = Math.max(1, Math.min(4, this.zoom * scaleFactor));
     const ratio = nextZoom / this.zoom;
     this.zoom = nextZoom;
-    this.panX = this.panX * ratio + deltaPanX;
-    this.panY = this.panY * ratio + deltaPanY;
-    this.computeImageRect(containerW, containerH, imageW, imageH);
+    this.panX = this.panX * ratio + logicalDeltaPanX;
+    this.panY = this.panY * ratio + logicalDeltaPanY;
+    this.computeImageRect(logicalW, logicalH, imageW, imageH);
   }
 
   clientToNormalized(
-    localX: number,
-    localY: number,
-    containerW: number,
-    containerH: number,
+    logicalX: number,
+    logicalY: number,
+    logicalW: number,
+    logicalH: number,
     imageW: number,
     imageH: number,
   ): { x: number; y: number } | null {
-    const rect = this.computeImageRect(containerW, containerH, imageW, imageH);
+    const rect = this.computeImageRect(logicalW, logicalH, imageW, imageH);
     if (rect.width <= 0 || rect.height <= 0) {
       return null;
     }
-    const relX = (localX - rect.left) / rect.width;
-    const relY = (localY - rect.top) / rect.height;
+    const relX = (logicalX - rect.left) / rect.width;
+    const relY = (logicalY - rect.top) / rect.height;
     if (relX < -0.02 || relX > 1.02 || relY < -0.02 || relY > 1.02) {
       return null;
     }
@@ -160,5 +223,26 @@ export class ScreenViewportTransform {
       x: Math.max(0, Math.min(1, relX)),
       y: Math.max(0, Math.min(1, relY)),
     };
+  }
+
+  physicalClientToNormalized(
+    physX: number,
+    physY: number,
+    physW: number,
+    physH: number,
+    imageW: number,
+    imageH: number,
+    rotation: ScreenRotationDeg = 0,
+  ): { x: number; y: number } | null {
+    const logicalSize = toLogicalViewportSize(physW, physH, rotation);
+    const logicalPt = physicalPointToLogical(physX, physY, physW, physH, rotation);
+    return this.clientToNormalized(
+      logicalPt.x,
+      logicalPt.y,
+      logicalSize.width,
+      logicalSize.height,
+      imageW,
+      imageH,
+    );
   }
 }

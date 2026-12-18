@@ -487,6 +487,121 @@ body {
   border-radius: 999px;
 }
 
+/* Immersive Landscape Fullscreen Takeover */
+body.screen-immersive .topbar,
+body.screen-immersive .tabbar,
+body.screen-immersive .screen-toolbar,
+body.screen-immersive #pairing-banner {
+  display: none !important;
+}
+
+body.screen-immersive .shell,
+body.screen-immersive .stage,
+body.screen-immersive #panel-screen {
+  padding: 0 !important;
+  margin: 0 !important;
+  gap: 0 !important;
+  width: 100vw;
+  height: 100dvh;
+}
+
+body.screen-immersive .screen-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  border: none;
+  border-radius: 0;
+  width: 100vw;
+  height: 100dvh;
+}
+
+body.screen-immersive .screen-mini-kb {
+  position: fixed;
+  left: max(12px, env(safe-area-inset-left, 12px));
+  right: max(12px, env(safe-area-inset-right, 12px));
+  bottom: max(10px, env(safe-area-inset-bottom, 10px));
+  z-index: 75;
+  background: rgba(23, 28, 38, 0.94);
+  padding: 8px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+}
+
+.screen-float-dock {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top, 10px));
+  right: max(10px, env(safe-area-inset-right, 10px));
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* When portrait-locked on iPhone, rotate floating dock to match the user's horizontal eyes */
+.screen-stage[data-rot="90"] .screen-float-dock {
+  top: auto;
+  bottom: max(14px, env(safe-area-inset-bottom, 14px));
+  right: max(10px, env(safe-area-inset-right, 10px));
+  transform-origin: bottom right;
+  transform: rotate(90deg) translateX(100%);
+}
+
+.screen-stage[data-rot="270"] .screen-float-dock {
+  top: max(14px, env(safe-area-inset-top, 14px));
+  right: auto;
+  left: max(10px, env(safe-area-inset-left, 10px));
+  transform-origin: top left;
+  transform: rotate(-90deg) translateX(-100%);
+}
+
+.screen-stage[data-rot="90"] .screen-hud,
+.screen-stage[data-rot="270"] .screen-hud {
+  display: none;
+}
+
+.float-trigger {
+  appearance: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 20, 30, 0.62);
+  color: #f8fafc;
+  font-size: 16px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.float-menu {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(15, 20, 30, 0.88);
+  border: 1px solid var(--border);
+  padding: 5px 7px;
+  border-radius: 999px;
+}
+
+.float-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.float-chip.danger-chip {
+  background: #3b1318;
+  border-color: #7f1d1d;
+  color: #fecaca;
+}
+
 .screen-perm-card {
   position: absolute;
   inset: 16px;

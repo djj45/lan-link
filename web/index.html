@@ -53,20 +53,35 @@
         <section class="panel" id="panel-screen" aria-label="电脑实时画面">
           <div class="screen-toolbar">
             <div class="segmented" id="screen-touch-mode">
-              <button type="button" class="seg-btn active" data-touch-mode="direct">👆 触屏直点</button>
-              <button type="button" class="seg-btn" data-touch-mode="trackpad">🖱️ 触控指针</button>
+              <button type="button" class="seg-btn active" data-touch-mode="direct">👆 直点</button>
+              <button type="button" class="seg-btn" data-touch-mode="trackpad">🖱️ 指针</button>
             </div>
             <div class="screen-toolbar-right">
               <button type="button" class="chip-toggle hidden" id="btn-screen-display">屏幕 1</button>
               <button type="button" class="chip-toggle" id="btn-screen-quality">流畅</button>
               <button type="button" class="chip-toggle hidden" id="btn-screen-reset-zoom">100%</button>
-              <button type="button" class="chip-toggle" id="btn-screen-kb-toggle">⌨️ 打字</button>
+              <button type="button" class="chip-toggle" id="btn-screen-kb-toggle">⌨️</button>
+              <button type="button" class="chip-toggle active" id="btn-screen-fullscreen">⛶ 横屏全屏</button>
             </div>
           </div>
 
-          <div class="screen-stage" id="screen-stage">
+          <div class="screen-stage" id="screen-stage" data-rot="0">
             <canvas id="screen-canvas"></canvas>
             <div class="screen-hud" id="screen-hud">等待电脑画面…</div>
+
+            <div class="screen-float-dock hidden" id="screen-float-dock">
+              <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="全屏控制菜单">
+                ☰
+              </button>
+              <div class="float-menu hidden" id="screen-float-menu">
+                <button type="button" class="float-chip" id="btn-float-mode">👆 直点</button>
+                <button type="button" class="float-chip" id="btn-float-kb">⌨️ 键盘</button>
+                <button type="button" class="float-chip hidden" id="btn-float-rotate">↻ 翻转</button>
+                <button type="button" class="float-chip hidden" id="btn-float-zoom-reset">100%</button>
+                <button type="button" class="float-chip danger-chip" id="btn-exit-fullscreen">✕ 退出全屏</button>
+              </div>
+            </div>
+
             <div class="screen-perm-card hidden" id="screen-perm-card">
               <p class="hint-primary">需开启电脑「录屏与系统录音」权限</p>
               <p class="hint-sub">

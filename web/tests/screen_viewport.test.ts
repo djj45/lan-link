@@ -5,6 +5,8 @@ import {
   buildNormDragCommand,
   buildNormTapCommand,
   decodeScreenFrame,
+  physicalDeltaToLogical,
+  resolveEffectiveRotation,
   SCREEN_FRAME_OPCODE,
   ScreenViewportTransform,
 } from "../src/capabilities/screen.ts";
@@ -70,4 +72,32 @@ test("maps letterboxed and zoomed touches accurately to normalized [0..1] deskto
     action: "drag_norm",
     args: { phase: "start", x: "0.1000", y: "0.2000" },
   });
+});
+
+test("projects portrait-locked iPhone fullscreen into 90/270-deg landscape and avoids double-rotating OS landscape", () => {
+  // Unlocked phone already in OS landscape (800x400) -> 0 deg
+  assert.equal(resolveEffectiveRotation(true, 800, 400, 90), 0);
+  // Portrait-locked phone in immersive fullscreen (400x800) -> 90 or 270 deg
+  assert.equal(resolveEffectiveRotation(true, 400, 800, 90), 90);
+  assert.equal(resolveEffectiveRotation(true, 400, 800, 270), 270);
+  // Normal non-immersive mode -> 0 deg
+  assert.equal(resolveEffectiveRotation(false, 400, 800, 90), 0);
+
+  const transform = new ScreenViewportTransform();
+  // Portrait container 400x800 rotated 90 deg -> logical landscape 800x400!
+  // Desktop 1600x800 (2:1) fits 100% edge-to-edge inside 800x400 with ZERO black bars!
+  // In 90-deg (notch-left): landscape top-left is physical (px=400, py=0), bottom-right is physical (px=0, py=800)
+  const topLeft90 = transform.physicalClientToNormalized(400, 0, 400, 800, 1600, 800, 90);
+  const bottomRight90 = transform.physicalClientToNormalized(0, 800, 400, 800, 1600, 800, 90);
+  assert.deepEqual(topLeft90, { x: 0, y: 0 });
+  assert.deepEqual(bottomRight90, { x: 1, y: 1 });
+
+  // In 270-deg (notch-right): landscape top-left is physical (px=0, py=800), bottom-right is physical (px=400, py=0)
+  const topLeft270 = transform.physicalClientToNormalized(0, 800, 400, 800, 1600, 800, 270);
+  const bottomRight270 = transform.physicalClientToNormalized(400, 0, 400, 800, 1600, 800, 270);
+  assert.deepEqual(topLeft270, { x: 0, y: 0 });
+  assert.deepEqual(bottomRight270, { x: 1, y: 1 });
+
+  // Trackpad movement toward charging port in 90-deg (pdy = +20) maps to desktop rightward dx = +20
+  assert.deepEqual(physicalDeltaToLogical(0, 20, 90), { dx: 20, dy: 0 });
 });
