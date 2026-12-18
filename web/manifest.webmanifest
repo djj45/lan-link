@@ -1,0 +1,9 @@
+{
+  "name": "LAN Control Remote",
+  "short_name": "LAN Control",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0f1115",
+  "theme_color": "#0f1115",
+  "start_url": "./index.html"
+}

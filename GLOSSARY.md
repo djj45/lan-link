@@ -1,0 +1,49 @@
+# LAN Control
+
+A zero-cloud local network remote control system where a smartphone browser pairs with and controls a desktop computer over shared Wi-Fi.
+
+## Language
+
+### Pairing & Trust
+
+**Host**:
+The desktop computer running the background control service and receiving input or system actions over the local network.
+_Avoid_: Server, agent, daemon, target PC
+
+**Remote**:
+The mobile browser or installed PWA instance used by a person to control a **Host**.
+_Avoid_: Client, controller, handset, mobile app
+
+**Pairing Ticket**:
+A short-lived, single-use credential presented by a **Host** (typically via QR code) that authorizes a **Remote** to establish trust.
+_Avoid_: Invite link, OTP, QR token, room code
+
+**Trusted Device**:
+A paired **Remote** recognized by the **Host** across reconnects until explicitly revoked by the desktop user.
+_Avoid_: Peer, paired client, authorized device
+
+**Control Session**:
+An active, authenticated live connection between one **Trusted Device** and the **Host**.
+_Avoid_: Socket, channel, room
+
+### Control & Extension Seams
+
+**Capability**:
+A self-contained control domain exposed by the **Host** to a **Remote**, such as pointer motion, keyboard entry, media playback, or shortcut triggers.
+_Avoid_: Plugin, feature module, handler, service
+
+**Command**:
+A discrete, structured control intent sent within a **Control Session** to invoke an action on a **Capability**.
+_Avoid_: Packet, request, message, event
+
+**Pointer Frame**:
+A compact binary motion sample carrying high-frequency relative cursor movement or scroll deltas from a **Remote** to the **Host**.
+_Avoid_: Mouse packet, touch sample, raw event
+
+**Deck**:
+A customizable grid of **Macro Tile** triggers displayed on a **Remote** for one-tap execution of **Host** shortcuts or system actions.
+_Avoid_: Dashboard, macro pad, button panel, stream deck
+
+**Macro Tile**:
+A single triggerable button on a **Deck** bound to a **Command** and an optional live state indicator.
+_Avoid_: Widget, hotkey button, shortcut card

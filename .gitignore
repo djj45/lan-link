@@ -1,0 +1,20 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Secrets & Local State
+.env
+.env.*
+*.pem
+*.key
+.lan-control-state.json
+
+# Rust
+/target/
+
+# Node / Web PWA
+node_modules/
+web/dist/
+npm-debug.log*

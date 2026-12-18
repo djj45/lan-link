@@ -1,0 +1,7 @@
+[package]
+name = "lan-control-host"
+version = "0.1.0"
+edition = "2021"
+description = "LAN Control desktop host service and capability dispatch core"
+
+[dependencies]

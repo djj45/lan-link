@@ -1,0 +1,10 @@
+{
+  "name": "lan-control",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-install LAN phone-to-PC remote control (TypeScript PWA + Rust Host)",
+  "scripts": {
+    "test": "node --test web/tests/*.test.ts"
+  }
+}

@@ -1,0 +1,124 @@
+use std::collections::BTreeMap;
+
+use lan_control_host::capabilities::{
+    CapabilityRegistry, Command, InputSink, MouseButton, PointerFrame, PointerOp, SystemAction,
+};
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct RecordingSink {
+    events: Vec<String>,
+}
+
+impl InputSink for RecordingSink {
+    fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
+        self.events.push(format!("move:{dx},{dy}"));
+    }
+
+    fn scroll_rel(&mut self, dx: i32, dy: i32) {
+        self.events.push(format!("scroll:{dx},{dy}"));
+    }
+
+    fn mouse_click(&mut self, button: MouseButton) {
+        self.events.push(format!("click:{button:?}"));
+    }
+
+    fn set_mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        self.events.push(format!("button:{button:?}:{pressed}"));
+    }
+
+    fn insert_unicode_text(&mut self, text: &str) {
+        self.events.push(format!("ime:{text}"));
+    }
+
+    fn press_key_combo(&mut self, modifiers: &[String], key: &str) {
+        self.events
+            .push(format!("combo:[{}]+{key}", modifiers.join("+")));
+    }
+
+    fn trigger_system_action(&mut self, action: SystemAction) {
+        self.events.push(format!("sys:{action:?}"));
+    }
+}
+
+#[test]
+fn decodes_binary_pointer_frames_and_dispatches_to_sink() {
+    let registry = CapabilityRegistry::with_defaults();
+    let mut sink = RecordingSink::default();
+
+    let encoded = PointerFrame {
+        op: PointerOp::Move,
+        dx: -18,
+        dy: 42,
+        dt_ms: 8,
+    }
+    .encode();
+
+    let decoded = registry
+        .handle_pointer_bytes(&encoded, &mut sink)
+        .expect("9-byte frame should decode");
+
+    assert_eq!(decoded.dx, -18);
+    assert_eq!(decoded.dy, 42);
+    assert_eq!(sink.events, vec!["move:-18,42"]);
+}
+
+#[test]
+fn routes_commands_across_registered_capability_seams() {
+    let registry = CapabilityRegistry::with_defaults();
+    let mut sink = RecordingSink::default();
+
+    assert_eq!(
+        registry.registered_names(),
+        vec!["deck", "keyboard", "media", "pointer"]
+    );
+
+    let mut ime_args = BTreeMap::new();
+    ime_args.insert("text".to_string(), "你好，局域网控制".to_string());
+    registry
+        .dispatch(
+            &Command {
+                id: "cmd_1".to_string(),
+                cap: "keyboard".to_string(),
+                action: "ime_commit".to_string(),
+                args: ime_args,
+            },
+            &mut sink,
+        )
+        .expect("IME commit should succeed");
+
+    let mut shortcut_args = BTreeMap::new();
+    shortcut_args.insert("modifiers".to_string(), "meta,shift".to_string());
+    shortcut_args.insert("key".to_string(), "4".to_string());
+    registry
+        .dispatch(
+            &Command {
+                id: "cmd_2".to_string(),
+                cap: "keyboard".to_string(),
+                action: "shortcut".to_string(),
+                args: shortcut_args,
+            },
+            &mut sink,
+        )
+        .expect("Shortcut should succeed");
+
+    registry
+        .dispatch(
+            &Command {
+                id: "cmd_3".to_string(),
+                cap: "deck".to_string(),
+                action: "lock_screen".to_string(),
+                args: BTreeMap::new(),
+            },
+            &mut sink,
+        )
+        .expect("Deck lock_screen should succeed");
+
+    assert_eq!(
+        sink.events,
+        vec![
+            "ime:你好，局域网控制",
+            "combo:[meta+shift]+4",
+            "sys:LockScreen"
+        ]
+    );
+}

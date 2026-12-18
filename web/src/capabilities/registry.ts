@@ -1,0 +1,25 @@
+export interface RemoteCapabilityDescriptor {
+  id: string;
+  title: string;
+}
+
+export class RemoteCapabilityRegistry {
+  private readonly items = new Map<string, RemoteCapabilityDescriptor>();
+
+  register(descriptor: RemoteCapabilityDescriptor): void {
+    this.items.set(descriptor.id, descriptor);
+  }
+
+  listIds(): string[] {
+    return Array.from(this.items.keys());
+  }
+}
+
+export function createDefaultRemoteRegistry(): RemoteCapabilityRegistry {
+  const registry = new RemoteCapabilityRegistry();
+  registry.register({ id: "pointer", title: "触控板" });
+  registry.register({ id: "keyboard", title: "双模键盘" });
+  registry.register({ id: "media", title: "媒体音量" });
+  registry.register({ id: "deck", title: "快捷宏面板" });
+  return registry;
+}
