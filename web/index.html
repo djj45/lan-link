@@ -52,26 +52,33 @@
 
         <section class="panel" id="panel-keyboard" aria-label="双模键盘">
           <div class="card">
-            <label class="card-label" for="ime-input">中文 / 语音 / 多字直传输入</label>
+            <div class="card-header-row">
+              <label class="card-label" for="ime-input">中文拼音 / 语音输入</label>
+              <div class="segmented" id="kb-mode-toggle">
+                <button type="button" class="seg-btn active" data-mode="live">实时直传</button>
+                <button type="button" class="seg-btn" data-mode="batch">整段草稿</button>
+              </div>
+            </div>
             <div class="ime-row">
               <textarea
                 id="ime-input"
                 rows="3"
-                placeholder="在此用手机拼音或语音输入，自动同步到电脑光标处…"
+                placeholder="实时模式：手机选词/语音上屏即刻同步到电脑…"
                 autocomplete="off"
                 autocorrect="off"
                 spellcheck="false"
               ></textarea>
             </div>
             <div class="ime-actions">
-              <button type="button" class="action-btn primary" id="btn-send-ime">发送文本到电脑</button>
+              <button type="button" class="action-btn primary hidden" id="btn-send-ime">发送草稿</button>
               <button type="button" class="action-btn" id="btn-key-backspace">退格 ⌫</button>
+              <button type="button" class="action-btn" id="btn-key-space">空格</button>
               <button type="button" class="action-btn" id="btn-key-enter">回车 ↵</button>
             </div>
           </div>
 
           <div class="card">
-            <span class="card-label">修饰键与快捷按键（点击修饰键可粘滞组合）</span>
+            <span class="card-label">粘滞修饰键（点亮后再按手机键盘字母或下方按键即可组合）</span>
             <div class="key-grid" id="modifier-bar">
               <button type="button" class="key-chip mod-chip" data-mod="meta">Cmd ⌘</button>
               <button type="button" class="key-chip mod-chip" data-mod="ctrl">Ctrl</button>
@@ -81,19 +88,72 @@
             <div class="key-grid" id="special-keys">
               <button type="button" class="key-chip" data-key="Escape">Esc</button>
               <button type="button" class="key-chip" data-key="Tab">Tab</button>
-              <button type="button" class="key-chip" data-key="Space">Space</button>
               <button type="button" class="key-chip" data-key="ArrowUp">↑</button>
+              <button type="button" class="key-chip" data-key="ForwardDelete">Del ⌦</button>
               <button type="button" class="key-chip" data-key="ArrowLeft">←</button>
               <button type="button" class="key-chip" data-key="ArrowDown">↓</button>
               <button type="button" class="key-chip" data-key="ArrowRight">→</button>
+              <button type="button" class="key-chip" data-key="Return">Enter</button>
             </div>
+          </div>
+
+          <div class="card">
+            <span class="card-label">高频办公快捷键</span>
+            <div class="key-grid" id="quick-shortcuts"></div>
           </div>
         </section>
 
         <section class="panel" id="panel-deck" aria-label="快捷宏面板">
-          <div class="deck-grid" id="deck-grid"></div>
+          <div class="deck-scroll">
+            <div class="card">
+              <div class="card-header-row">
+                <span class="card-label">影音与系统音量</span>
+                <span class="vol-badge" id="vol-label">50%</span>
+              </div>
+              <div class="vol-row">
+                <button type="button" class="key-chip" data-media="mute_toggle">静音</button>
+                <input type="range" id="volume-slider" min="0" max="100" step="2" value="50" />
+              </div>
+              <div class="media-grid">
+                <button type="button" class="key-chip" data-media="prev_track">⏮ 上一曲</button>
+                <button type="button" class="key-chip primary-chip" data-media="play_pause">⏯ 播放/暂停</button>
+                <button type="button" class="key-chip" data-media="next_track">⏭ 下一曲</button>
+                <button type="button" class="key-chip" data-media="seek_backward">⏪ 后退</button>
+                <button type="button" class="key-chip" data-media="fullscreen_video">⛶ 视频全屏</button>
+                <button type="button" class="key-chip" data-media="seek_forward">快进 ⏩</button>
+              </div>
+            </div>
+
+            <button type="button" class="presenter-launch-btn" id="btn-open-presenter">
+              🎤 进入全屏 PPT / Keynote 演讲翻页器
+            </button>
+
+            <div class="card">
+              <span class="card-label">桌面窗口与系统控制</span>
+              <div class="deck-grid" id="deck-grid"></div>
+            </div>
+          </div>
         </section>
       </main>
+
+      <div class="presenter-overlay hidden" id="presenter-overlay" role="dialog" aria-label="PPT 演讲翻页器">
+        <div class="presenter-topbar">
+          <button type="button" class="chip-toggle" id="btn-close-presenter">← 返回面板</button>
+          <span class="presenter-timer" id="presenter-timer">00:00</span>
+          <button type="button" class="chip-toggle" id="btn-reset-timer">重置计时</button>
+        </div>
+        <div class="presenter-body">
+          <button type="button" class="presenter-next-btn" data-deck="present_next">
+            下一页 ▶
+            <span class="presenter-sub">大面积盲操区 · 轻点翻页</span>
+          </button>
+          <div class="presenter-secondary">
+            <button type="button" class="mouse-btn" data-deck="present_prev">◀ 上一页</button>
+            <button type="button" class="mouse-btn" data-deck="present_blackout">黑屏 (B)</button>
+            <button type="button" class="mouse-btn" data-deck="present_exit">退出放映</button>
+          </div>
+        </div>
+      </div>
 
       <nav class="tabbar" id="tabbar">
         <button type="button" class="tab-btn active" data-panel="pointer">触控板</button>

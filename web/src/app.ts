@@ -15,8 +15,15 @@ import {
   type TouchpadGestureOutput,
   type TouchpadPreferences,
 } from "./capabilities/touchpad.ts";
-import { buildImeCommitCommand, StickyModifierBar, type ModifierKey } from "./capabilities/keyboard.ts";
-import { DEFAULT_DECK_TILES } from "./capabilities/deck.ts";
+import {
+  buildImeCommitCommand,
+  QUICK_SHORTCUT_PRESETS,
+  resolveLiveInputCommit,
+  StickyModifierBar,
+  type KeyboardInputMode,
+  type ModifierKey,
+} from "./capabilities/keyboard.ts";
+import { DEFAULT_DECK_TILES, formatElapsedTimer } from "./capabilities/deck.ts";
 
 const STORAGE_KEY = "lan_control_session_v1";
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
@@ -84,6 +91,9 @@ class LanControlApp {
   private reqSeq = 0;
   private dragLocked = false;
   private isImeComposing = false;
+  private kbMode: KeyboardInputMode = "live";
+  private presenterTimerId: number | null = null;
+  private presenterStartSec = 0;
   private readonly modifierBar = new StickyModifierBar();
 
   private readonly connDot = document.getElementById("conn-dot")!;
@@ -364,11 +374,53 @@ class LanControlApp {
 
   private bindKeyboard(): void {
     const imeInput = document.getElementById("ime-input") as HTMLTextAreaElement;
-    const flushImeText = () => {
+    const sendBtn = document.getElementById("btn-send-ime")!;
+    const modeToggle = document.getElementById("kb-mode-toggle")!;
+    const modBar = document.getElementById("modifier-bar")!;
+
+    const syncModifierUi = () => {
+      const activeSet = new Set(this.modifierBar.activeList());
+      for (const m of modBar.querySelectorAll<HTMLButtonElement>(".mod-chip")) {
+        m.classList.toggle("active", activeSet.has(m.dataset.mod as ModifierKey));
+      }
+    };
+
+    modeToggle.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".seg-btn");
+      if (!btn || !btn.dataset.mode) return;
+      this.kbMode = btn.dataset.mode as KeyboardInputMode;
+      for (const b of modeToggle.querySelectorAll(".seg-btn")) {
+        b.classList.toggle("active", b === btn);
+      }
+      const isBatch = this.kbMode === "batch";
+      sendBtn.classList.toggle("hidden", !isBatch);
+      imeInput.placeholder = isBatch
+        ? "草稿模式：可自由编辑多行文字，点击下方「发送草稿」一次性上屏…"
+        : "实时模式：手机选词/语音上屏即刻同步到电脑…";
+    });
+
+    const flushBatchText = () => {
       const cmd = buildImeCommitCommand(this.nextReqId(), imeInput.value);
       if (cmd) {
         this.sendCommand(cmd);
         imeInput.value = "";
+      }
+    };
+
+    const tryFlushLiveInput = () => {
+      if (this.kbMode !== "live") return;
+      const resolved = resolveLiveInputCommit(
+        this.nextReqId(),
+        imeInput.value,
+        this.isImeComposing,
+        this.modifierBar,
+      );
+      if (resolved) {
+        this.sendCommand(resolved.command);
+        imeInput.value = "";
+        if (resolved.consumedModifiers) {
+          syncModifierUi();
+        }
       }
     };
 
@@ -377,50 +429,86 @@ class LanControlApp {
     });
     imeInput.addEventListener("compositionend", () => {
       this.isImeComposing = false;
+      // Defer clearing until after mobile Safari finishes committing composition state
+      queueMicrotask(tryFlushLiveInput);
+    });
+    imeInput.addEventListener("input", () => {
+      if (!this.isImeComposing) {
+        tryFlushLiveInput();
+      }
     });
     imeInput.addEventListener("keydown", (ev) => {
       if (ev.isComposing || this.isImeComposing || ev.keyCode === 229) {
         return;
       }
-      if (ev.key === "Enter" && !ev.shiftKey) {
+      if (this.kbMode === "live" && ev.key === "Enter" && !ev.shiftKey) {
         ev.preventDefault();
         if (imeInput.value.length > 0) {
-          flushImeText();
+          tryFlushLiveInput();
         } else {
-          this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
+          this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Return"));
+          syncModifierUi();
         }
       } else if (ev.key === "Backspace" && imeInput.value.length === 0) {
         ev.preventDefault();
-        this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Backspace" }));
+        this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Backspace"));
+        syncModifierUi();
       }
     });
 
-    document.getElementById("btn-send-ime")!.addEventListener("click", flushImeText);
+    sendBtn.addEventListener("click", flushBatchText);
     document.getElementById("btn-key-backspace")!.addEventListener("click", () => {
-      this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Backspace" }));
+      this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Backspace"));
+      syncModifierUi();
+    });
+    document.getElementById("btn-key-space")!.addEventListener("click", () => {
+      this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Space"));
+      syncModifierUi();
     });
     document.getElementById("btn-key-enter")!.addEventListener("click", () => {
-      flushImeText();
-      this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
+      if (this.kbMode === "batch" && imeInput.value.length > 0) {
+        flushBatchText();
+      } else {
+        this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Return"));
+        syncModifierUi();
+      }
     });
 
-    const modBar = document.getElementById("modifier-bar")!;
     modBar.addEventListener("click", (ev) => {
       const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>(".mod-chip");
       if (!chip) return;
       const mod = chip.dataset.mod as ModifierKey;
-      const active = this.modifierBar.toggle(mod);
-      chip.classList.toggle("active", active);
+      this.modifierBar.toggle(mod);
+      syncModifierUi();
     });
 
     document.getElementById("special-keys")!.addEventListener("click", (ev) => {
       const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
       if (!chip || !chip.dataset.key) return;
       const cmd = this.modifierBar.consumeForShortcut(this.nextReqId(), chip.dataset.key);
-      for (const m of modBar.querySelectorAll(".mod-chip")) {
-        m.classList.remove("active");
-      }
+      syncModifierUi();
       this.sendCommand(cmd);
+    });
+
+    const quickContainer = document.getElementById("quick-shortcuts")!;
+    for (const preset of QUICK_SHORTCUT_PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "key-chip";
+      btn.textContent = preset.label;
+      btn.dataset.modifiers = preset.modifiers.join(",");
+      btn.dataset.key = preset.key;
+      quickContainer.appendChild(btn);
+    }
+    quickContainer.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
+      if (!btn || !btn.dataset.key) return;
+      this.sendCommand(
+        createCommand(this.nextReqId(), "keyboard", "shortcut", {
+          modifiers: btn.dataset.modifiers ?? "",
+          key: btn.dataset.key,
+        }),
+      );
     });
   }
 
@@ -440,6 +528,72 @@ class LanControlApp {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".deck-tile");
       if (!btn || !btn.dataset.cap || !btn.dataset.action) return;
       this.sendCommand(createCommand(this.nextReqId(), btn.dataset.cap, btn.dataset.action));
+    });
+
+    // Media & precise volume slider
+    const panelDeck = document.getElementById("panel-deck")!;
+    panelDeck.addEventListener("click", (ev) => {
+      const mediaBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-media]");
+      if (!mediaBtn || !mediaBtn.dataset.media) return;
+      this.sendCommand(createCommand(this.nextReqId(), "media", mediaBtn.dataset.media));
+    });
+
+    const volSlider = document.getElementById("volume-slider") as HTMLInputElement;
+    const volLabel = document.getElementById("vol-label")!;
+    let volDebounce: number | null = null;
+    volSlider.addEventListener("input", () => {
+      volLabel.textContent = `${volSlider.value}%`;
+      if (volDebounce !== null) window.clearTimeout(volDebounce);
+      volDebounce = window.setTimeout(() => {
+        this.sendCommand(
+          createCommand(this.nextReqId(), "media", "volume_set", { level: volSlider.value }),
+        );
+      }, 90);
+    });
+
+    // Fullscreen PPT / Keynote Presenter overlay with layered Esc unwind
+    const overlay = document.getElementById("presenter-overlay")!;
+    const timerEl = document.getElementById("presenter-timer")!;
+
+    const updateTimer = () => {
+      const elapsed = Math.floor(Date.now() / 1000) - this.presenterStartSec;
+      timerEl.textContent = formatElapsedTimer(elapsed);
+    };
+
+    const closePresenter = () => {
+      overlay.classList.add("hidden");
+      if (this.presenterTimerId !== null) {
+        window.clearInterval(this.presenterTimerId);
+        this.presenterTimerId = null;
+      }
+    };
+
+    document.getElementById("btn-open-presenter")!.addEventListener("click", () => {
+      overlay.classList.remove("hidden");
+      this.presenterStartSec = Math.floor(Date.now() / 1000);
+      updateTimer();
+      if (this.presenterTimerId !== null) window.clearInterval(this.presenterTimerId);
+      this.presenterTimerId = window.setInterval(updateTimer, 1000);
+    });
+
+    document.getElementById("btn-close-presenter")!.addEventListener("click", closePresenter);
+    document.getElementById("btn-reset-timer")!.addEventListener("click", () => {
+      this.presenterStartSec = Math.floor(Date.now() / 1000);
+      updateTimer();
+    });
+
+    overlay.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-deck]");
+      if (!btn || !btn.dataset.deck) return;
+      this.sendCommand(createCommand(this.nextReqId(), "deck", btn.dataset.deck));
+    });
+
+    window.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || this.isImeComposing || ev.keyCode === 229) return;
+      if (ev.key === "Escape" && !overlay.classList.contains("hidden")) {
+        ev.preventDefault();
+        closePresenter();
+      }
     });
   }
 }

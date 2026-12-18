@@ -122,3 +122,60 @@ fn routes_commands_across_registered_capability_seams() {
         ]
     );
 }
+
+#[test]
+fn splits_multiline_ime_text_with_return_keys_and_handles_volume_set_and_presenter() {
+    let registry = CapabilityRegistry::with_defaults();
+    let mut sink = RecordingSink::default();
+
+    let mut multiline_args = BTreeMap::new();
+    multiline_args.insert("text".to_string(), "第一行\r\n第二行".to_string());
+    registry
+        .dispatch(
+            &Command {
+                id: "m1".to_string(),
+                cap: "keyboard".to_string(),
+                action: "ime_commit".to_string(),
+                args: multiline_args,
+            },
+            &mut sink,
+        )
+        .expect("multiline IME should succeed");
+
+    let mut vol_args = BTreeMap::new();
+    vol_args.insert("level".to_string(), "72".to_string());
+    registry
+        .dispatch(
+            &Command {
+                id: "m2".to_string(),
+                cap: "media".to_string(),
+                action: "volume_set".to_string(),
+                args: vol_args,
+            },
+            &mut sink,
+        )
+        .expect("volume_set should succeed");
+
+    registry
+        .dispatch(
+            &Command {
+                id: "m3".to_string(),
+                cap: "deck".to_string(),
+                action: "present_blackout".to_string(),
+                args: BTreeMap::new(),
+            },
+            &mut sink,
+        )
+        .expect("present_blackout should succeed");
+
+    assert_eq!(
+        sink.events,
+        vec![
+            "ime:第一行",
+            "combo:[]+Return",
+            "ime:第二行",
+            "sys:VolumeSet(72)",
+            "combo:[]+b",
+        ]
+    );
+}

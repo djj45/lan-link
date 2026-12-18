@@ -8,9 +8,11 @@ import {
 } from "../src/capabilities/touchpad.ts";
 import {
   buildImeCommitCommand,
+  QUICK_SHORTCUT_PRESETS,
+  resolveLiveInputCommit,
   StickyModifierBar,
 } from "../src/capabilities/keyboard.ts";
-import { DEFAULT_DECK_TILES } from "../src/capabilities/deck.ts";
+import { DEFAULT_DECK_TILES, formatElapsedTimer } from "../src/capabilities/deck.ts";
 
 test("registers default Remote capabilities and Deck Macro Tiles", () => {
   const registry = createDefaultRemoteRegistry();
@@ -95,4 +97,39 @@ test("separates Chinese IME text commit from sticky modifier shortcuts", () => {
     action: "shortcut",
     args: { modifiers: "meta,shift", key: "4" },
   });
+});
+
+test("suppresses live IME flush while composing Pinyin and converts armed Cmd+letter into shortcut", () => {
+  const bar = new StickyModifierBar();
+
+  // Mid-composition Pinyin syllables must never flush prematurely
+  assert.equal(resolveLiveInputCommit("req_3", "ni'hao", true, bar), null);
+
+  // Finished Chinese composition flushes full Unicode text
+  const committed = resolveLiveInputCommit("req_4", "你好世界", false, bar);
+  assert.deepEqual(committed, {
+    command: {
+      id: "req_4",
+      cap: "keyboard",
+      action: "ime_commit",
+      args: { text: "你好世界" },
+    },
+    consumedModifiers: false,
+  });
+
+  // Armed Cmd + typing "f" on mobile soft keyboard triggers Cmd+F shortcut
+  bar.toggle("meta");
+  const findCombo = resolveLiveInputCommit("req_5", "F", false, bar);
+  assert.deepEqual(findCombo, {
+    command: {
+      id: "req_5",
+      cap: "keyboard",
+      action: "shortcut",
+      args: { modifiers: "meta", key: "f" },
+    },
+    consumedModifiers: true,
+  });
+  assert.equal(bar.hasActiveModifiers(), false);
+  assert.ok(QUICK_SHORTCUT_PRESETS.length >= 6);
+  assert.equal(formatElapsedTimer(125), "02:05");
 });

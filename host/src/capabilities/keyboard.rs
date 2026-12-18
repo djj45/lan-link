@@ -15,11 +15,23 @@ impl Capability for KeyboardCapability {
     ) -> Result<(), CapabilityError> {
         match action {
             "ime_commit" => {
-                let text = args
+                let raw_text = args
                     .get("text")
                     .ok_or(CapabilityError::InvalidArgument("missing text"))?;
-                if !text.is_empty() {
-                    sink.insert_unicode_text(text);
+                if raw_text.is_empty() {
+                    return Ok(());
+                }
+                // Normalize CRLF -> LF and emit explicit Return key presses between lines
+                // so macOS/Windows editors, terminals, and chat boxes handle multi-line pastes cleanly.
+                let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+                let lines: Vec<&str> = normalized.split('\n').collect();
+                for (idx, line) in lines.iter().enumerate() {
+                    if !line.is_empty() {
+                        sink.insert_unicode_text(line);
+                    }
+                    if idx + 1 < lines.len() {
+                        sink.press_key_combo(&[], "Return");
+                    }
                 }
                 Ok(())
             }

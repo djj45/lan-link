@@ -419,6 +419,10 @@ mod macos {
             SystemAction::VolumeDown => run_osascript(
                 "set volume output volume (max(0, (output volume of (get volume settings)) - 8)) --",
             ),
+            SystemAction::VolumeSet(level) => {
+                let capped = level.min(100);
+                run_osascript(&format!("set volume output volume {capped}"));
+            }
             SystemAction::VolumeMuteToggle => run_osascript(
                 "set volume output muted (not (output muted of (get volume settings)))",
             ),
@@ -434,6 +438,9 @@ mod macos {
             SystemAction::LockScreen => {
                 // macOS standard Lock Screen shortcut: Ctrl + Cmd + Q
                 press_combo(&["ctrl".to_string(), "meta".to_string()], "q");
+            }
+            SystemAction::SleepDisplay => {
+                let _ = Command::new("pmset").arg("displaysleepnow").spawn();
             }
         }
     }

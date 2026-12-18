@@ -73,8 +73,10 @@ pub enum SystemAction {
     MediaPrevTrack,
     VolumeUp,
     VolumeDown,
+    VolumeSet(u8),
     VolumeMuteToggle,
     LockScreen,
+    SleepDisplay,
 }
 
 /// Thin OS input injection seam (implemented by Enigo/CGEvent/SendInput in production,
