@@ -176,13 +176,20 @@ async fn pairs_via_ticket_and_streams_dual_channel_ws_control_until_revoked() {
         .await
         .expect("send json command");
 
-    let ack_msg = ws.next().await.expect("ack frame").expect("ws ok");
-    let WsMessage::Text(ack_text) = ack_msg else {
-        panic!("expected text ack");
-    };
-    let ack: serde_json::Value = serde_json::from_str(&ack_text).expect("ack json");
-    assert_eq!(ack["id"], "c1");
-    assert_eq!(ack["ok"], true);
+    // Connection open pushes initial online peers roster, followed by CommandAck for c1
+    let mut got_ack = false;
+    for _ in 0..3 {
+        let msg = ws.next().await.expect("ws frame").expect("ws ok");
+        if let WsMessage::Text(txt) = msg {
+            let v: serde_json::Value = serde_json::from_str(&txt).expect("json");
+            if v["id"] == "c1" {
+                assert_eq!(v["ok"], true);
+                got_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(got_ack, "expected ack for c1");
 
     assert_eq!(
         recorder.snapshot(),

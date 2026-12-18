@@ -39,7 +39,11 @@ test("formats file sizes and encodes UTF-8 upload/download URLs", () => {
 
   assert.equal(
     buildFileUploadUrl("白板拍照.jpg"),
-    `/api/files/upload?name=${encodeURIComponent("白板拍照.jpg")}`,
+    `/api/files/upload?name=${encodeURIComponent("白板拍照.jpg")}&target=all`,
+  );
+  assert.equal(
+    buildFileUploadUrl("私发照片.jpg", "rem_9b2d"),
+    `/api/files/upload?name=${encodeURIComponent("私发照片.jpg")}&target=rem_9b2d`,
   );
   assert.equal(
     buildFileDownloadUrl("白板拍照.jpg", "tok_123"),

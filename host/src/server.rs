@@ -21,6 +21,7 @@ use crate::file_transfer::{
 use crate::net_discovery::discover_system_lan_candidates;
 use crate::os_input::{check_input_permissions, PermissionStatus};
 use crate::pairing::{unix_now_sec, PairingStore};
+use crate::peer_hub::{FileShareOrigin, OnlinePeerInfo, PeerBusEvent, PeerHub};
 use crate::qr::render_svg_qr;
 use crate::screen_stream::{
     check_screen_capture_permission, request_screen_capture_permission, LogicalDisplayRect,
@@ -43,6 +44,7 @@ const ASSET_DECK_JS: &str = include_str!("../../web/dist/assets/capabilities/dec
 const ASSET_CLIPBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/clipboard.js");
 const ASSET_SCREEN_JS: &str = include_str!("../../web/dist/assets/capabilities/screen.js");
 const ASSET_FILES_JS: &str = include_str!("../../web/dist/assets/capabilities/files.js");
+const ASSET_PEERS_JS: &str = include_str!("../../web/dist/assets/capabilities/peers.js");
 
 pub struct AppState {
     pub pairing: Mutex<PairingStore>,
@@ -50,6 +52,7 @@ pub struct AppState {
     pub sink: Mutex<Box<dyn InputSink + Send>>,
     pub screen: Arc<ScreenStreamManager>,
     pub files: FileTransferStore,
+    pub peers: PeerHub,
     pub active_sessions: Mutex<HashMap<String, usize>>,
     pub port: u16,
 }
@@ -108,9 +111,36 @@ impl AppState {
             sink: Mutex::new(sink),
             screen,
             files,
+            peers: PeerHub::new(),
             active_sessions: Mutex::new(HashMap::new()),
             port,
         })
+    }
+
+    pub fn collect_online_peers(&self) -> Vec<OnlinePeerInfo> {
+        let online_ids: Vec<String> = {
+            let active = self.active_sessions.lock().expect("active_sessions lock");
+            active
+                .iter()
+                .filter(|(_, &count)| count > 0)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let store = self.pairing.lock().expect("pairing lock");
+        let mut peers: Vec<OnlinePeerInfo> = online_ids
+            .into_iter()
+            .map(|id| {
+                let label = store
+                    .device_label(&id)
+                    .unwrap_or_else(|| id.clone());
+                OnlinePeerInfo {
+                    device_id: id,
+                    device_label: label,
+                }
+            })
+            .collect();
+        peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        peers
     }
 
     pub fn new_live(
@@ -139,6 +169,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/pair", post(api_pair))
         .route("/api/session/verify", get(api_verify_session))
+        .route("/api/peers", get(api_peers_list))
+        .route("/api/peers/text", post(api_peers_send_text))
+        .route("/api/device/rename", post(api_device_rename))
         .route("/api/files/list", get(api_files_list))
         .route(
             "/api/files/upload",
@@ -199,6 +232,7 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
         "capabilities/files.js" => Some(ASSET_FILES_JS),
+        "capabilities/peers.js" => Some(ASSET_PEERS_JS),
         _ => None,
     };
 
@@ -378,6 +412,9 @@ async fn api_host_revoke_device(
         let mut store = state.pairing.lock().expect("pairing lock");
         store.revoke_device(&req.device_id);
     }
+    state
+        .peers
+        .notify_peers_updated(state.collect_online_peers());
     Json(build_host_status_payload(&state, false).await).into_response()
 }
 
@@ -392,11 +429,22 @@ async fn api_host_files_upload(
     }
     let raw_name = params.get("name").cloned().unwrap_or_default();
     match state.files.save_stream(&raw_name, body.into_data_stream()).await {
-        Ok(entry) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "file": entry })),
-        )
-            .into_response(),
+        Ok(entry) => {
+            state.peers.record_and_announce_file(
+                entry.clone(),
+                FileShareOrigin {
+                    from_device_id: "host".to_string(),
+                    from_label: "💻 电脑端".to_string(),
+                    target_device_id: None,
+                    target_label: None,
+                },
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "file": entry })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": err.as_code() })),
@@ -429,31 +477,108 @@ async fn api_host_files_reveal(
     Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })).into_response()
 }
 
-fn is_bearer_or_query_authorized(
+fn resolve_authorized_device(
     state: &AppState,
     headers: &HeaderMap,
     query_token: Option<&str>,
-) -> bool {
+) -> Option<(String, String)> {
     let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     let token = bearer.or(query_token).unwrap_or("");
     if token.is_empty() {
-        return false;
+        return None;
     }
     let store = state.pairing.lock().expect("pairing lock");
-    store.verify_session(token).is_ok()
+    store
+        .verify_session(token)
+        .ok()
+        .map(|d| (d.device_id.clone(), d.device_label.clone()))
+}
+
+async fn api_peers_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some((self_id, self_label)) = resolve_authorized_device(&state, &headers, None) else {
+        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    };
+    let peers = state.collect_online_peers();
+    Json(serde_json::json!({
+        "ok": true,
+        "selfId": self_id,
+        "selfLabel": self_label,
+        "peers": peers,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct RenameDeviceRequest {
+    label: String,
+}
+
+async fn api_device_rename(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RenameDeviceRequest>,
+) -> Response {
+    let Some((self_id, _)) = resolve_authorized_device(&state, &headers, None) else {
+        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    };
+    let updated = {
+        let mut store = state.pairing.lock().expect("pairing lock");
+        store.rename_device(&self_id, &req.label)
+    };
+    let Some(new_label) = updated else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "invalid_label" })),
+        )
+            .into_response();
+    };
+    state
+        .peers
+        .notify_peers_updated(state.collect_online_peers());
+    Json(serde_json::json!({ "ok": true, "deviceId": self_id, "deviceLabel": new_label }))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct SendPeerTextRequest {
+    #[serde(default)]
+    target: Option<String>,
+    text: String,
+}
+
+async fn api_peers_send_text(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SendPeerTextRequest>,
+) -> Response {
+    let Some((from_id, from_label)) = resolve_authorized_device(&state, &headers, None) else {
+        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    };
+    if req.text.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "empty_text" })),
+        )
+            .into_response();
+    }
+    state
+        .peers
+        .send_peer_text(from_id, from_label, req.target, req.text);
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 async fn api_files_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_bearer_or_query_authorized(&state, &headers, None) {
+    let Some((viewer_id, _)) = resolve_authorized_device(&state, &headers, None) else {
         return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
-    }
-    let files = state.files.list_files().await.unwrap_or_default();
+    };
+    let raw_files = state.files.list_files().await.unwrap_or_default();
+    let files = state.peers.annotate_files_for_device(raw_files, &viewer_id);
     Json(serde_json::json!({ "ok": true, "files": files })).into_response()
 }
 
@@ -463,16 +588,42 @@ async fn api_files_upload(
     Query(params): Query<HashMap<String, String>>,
     body: Body,
 ) -> Response {
-    if !is_bearer_or_query_authorized(&state, &headers, params.get("token").map(String::as_str)) {
+    let Some((from_id, from_label)) =
+        resolve_authorized_device(&state, &headers, params.get("token").map(String::as_str))
+    else {
         return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
-    }
+    };
     let raw_name = params.get("name").cloned().unwrap_or_default();
+    let target_param = params
+        .get("target")
+        .cloned()
+        .filter(|t| !t.is_empty() && t != "all");
+    let target_label = target_param.as_deref().and_then(|tid| {
+        if tid == "host" {
+            Some("💻 电脑端".to_string())
+        } else {
+            let store = state.pairing.lock().expect("pairing lock");
+            store.device_label(tid)
+        }
+    });
+
     match state.files.save_stream(&raw_name, body.into_data_stream()).await {
-        Ok(entry) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "file": entry })),
-        )
-            .into_response(),
+        Ok(entry) => {
+            state.peers.record_and_announce_file(
+                entry.clone(),
+                FileShareOrigin {
+                    from_device_id: from_id,
+                    from_label,
+                    target_device_id: target_param,
+                    target_label,
+                },
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "file": entry })),
+            )
+                .into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": err.as_code() })),
@@ -487,13 +638,18 @@ async fn api_files_download(
     Path(name): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if !is_bearer_or_query_authorized(&state, &headers, params.get("token").map(String::as_str)) {
+    let Some((viewer_id, _)) =
+        resolve_authorized_device(&state, &headers, params.get("token").map(String::as_str))
+    else {
         return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
-    }
+    };
     let (safe_name, file_len, file) = match state.files.open_for_download(&name).await {
         Ok(v) => v,
         Err(err) => return (StatusCode::NOT_FOUND, err.as_code()).into_response(),
     };
+    if !state.peers.can_device_access_file(&safe_name, &viewer_id) {
+        return (StatusCode::FORBIDDEN, "access_denied_for_device").into_response();
+    }
 
     let reader_stream = futures_util::stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; 64 * 1024];
@@ -557,6 +713,8 @@ struct PairResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    device_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     session_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     capabilities: Option<Vec<&'static str>>,
@@ -571,7 +729,12 @@ async fn api_pair(
     let now = unix_now_sec();
     let result = {
         let mut store = state.pairing.lock().expect("pairing lock");
-        store.redeem_ticket(&req.ticket, req.device_id, req.device_label, now)
+        let res = store.redeem_ticket(&req.ticket, req.device_id, req.device_label, now);
+        if res.is_ok() {
+            // Immediately pre-issue a fresh ticket so Phone #2 / #3 can scan right away
+            let _ = store.current_or_issue_ticket(now, 1800);
+        }
+        res
     };
 
     match result {
@@ -580,6 +743,7 @@ async fn api_pair(
             Json(PairResponse {
                 ok: true,
                 device_id: Some(trusted.device_id),
+                device_label: Some(trusted.device_label),
                 session_token: Some(trusted.session_token),
                 capabilities: Some(state.capabilities.registered_names()),
                 error: None,
@@ -590,6 +754,7 @@ async fn api_pair(
             Json(PairResponse {
                 ok: false,
                 device_id: None,
+                device_label: None,
                 session_token: None,
                 capabilities: None,
                 error: Some(err.as_code()),
@@ -699,23 +864,31 @@ impl ActiveSessionGuard {
             let mut active = state.active_sessions.lock().expect("active_sessions lock");
             *active.entry(device_id.clone()).or_insert(0) += 1;
         }
+        state
+            .peers
+            .notify_peers_updated(state.collect_online_peers());
         Self { state, device_id }
     }
 }
 
 impl Drop for ActiveSessionGuard {
     fn drop(&mut self) {
-        let mut active = self
-            .state
-            .active_sessions
-            .lock()
-            .expect("active_sessions lock");
-        if let Some(count) = active.get_mut(&self.device_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                active.remove(&self.device_id);
+        {
+            let mut active = self
+                .state
+                .active_sessions
+                .lock()
+                .expect("active_sessions lock");
+            if let Some(count) = active.get_mut(&self.device_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    active.remove(&self.device_id);
+                }
             }
         }
+        self.state
+            .peers
+            .notify_peers_updated(self.state.collect_online_peers());
     }
 }
 
@@ -799,9 +972,17 @@ async fn handle_control_session(
     device_id: String,
     state: Arc<AppState>,
 ) {
-    let _session_guard = ActiveSessionGuard::new(state.clone(), device_id);
+    let mut peer_rx = state.peers.subscribe();
+    let _session_guard = ActiveSessionGuard::new(state.clone(), device_id.clone());
     let mut screen_guard = ScreenSubGuard::new(state.screen.clone());
     let mut screen_rx: Option<watch::Receiver<Option<Arc<ScreenFrame>>>> = None;
+
+    // Push initial online peer roster right on connection open
+    if let Ok(init_peers) = serde_json::to_string(&PeerBusEvent::PeersUpdated {
+        peers: state.collect_online_peers(),
+    }) {
+        let _ = socket.send(Message::Text(init_peers.into())).await;
+    }
 
     loop {
         tokio::select! {
@@ -921,6 +1102,15 @@ async fn handle_control_session(
                     .is_err()
                 {
                     break;
+                }
+            }
+            Ok(peer_ev) = peer_rx.recv() => {
+                if peer_ev.should_deliver_to(&device_id) {
+                    if let Ok(json) = serde_json::to_string(&peer_ev) {
+                        if socket.send(Message::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }

@@ -203,6 +203,31 @@ impl PairingStore {
         removed
     }
 
+    pub fn rename_device(&mut self, device_id: &str, new_label: &str) -> Option<String> {
+        let trimmed = new_label.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let clean_label: String = trimmed
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(36)
+            .collect();
+        if clean_label.is_empty() {
+            return None;
+        }
+        let dev = self.trusted_devices.get_mut(device_id)?;
+        dev.device_label = clean_label.clone();
+        self.save_if_configured();
+        Some(clean_label)
+    }
+
+    pub fn device_label(&self, device_id: &str) -> Option<String> {
+        self.trusted_devices
+            .get(device_id)
+            .map(|d| d.device_label.clone())
+    }
+
     pub fn list_devices(&self) -> Vec<TrustedDeviceSummary> {
         let mut list: Vec<TrustedDeviceSummary> = self
             .trusted_devices

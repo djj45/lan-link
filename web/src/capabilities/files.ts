@@ -2,6 +2,10 @@ export interface SharedFileItem {
   name: string;
   sizeBytes: number;
   modifiedSec: number;
+  fromDeviceId?: string;
+  fromLabel?: string;
+  targetDeviceId?: string;
+  targetLabel?: string;
 }
 
 const GENERIC_CAMERA_NAME_RE = /^(image|photo|capture|img|temp|camera)(\.[a-z0-9]{2,5})?$/i;
@@ -51,8 +55,9 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function buildFileUploadUrl(fileName: string): string {
-  return `/api/files/upload?name=${encodeURIComponent(fileName)}`;
+export function buildFileUploadUrl(fileName: string, target = "all"): string {
+  const cleanTarget = target && target.trim().length > 0 ? target.trim() : "all";
+  return `/api/files/upload?name=${encodeURIComponent(fileName)}&target=${encodeURIComponent(cleanTarget)}`;
 }
 
 export function buildFileDownloadUrl(fileName: string, sessionToken: string): string {

@@ -26,6 +26,16 @@
 
       <div class="banner hidden" id="pairing-banner"></div>
 
+      <div class="peer-drop-toast hidden" id="peer-drop-toast" role="alert">
+        <div class="peer-toast-header">
+          <span class="peer-toast-sender" id="peer-toast-sender">📲 收到新传件</span>
+          <button type="button" class="chip-toggle" id="btn-close-peer-toast">✕</button>
+        </div>
+        <img class="peer-toast-thumb hidden" id="peer-toast-thumb" alt="收到的图片预览" />
+        <div class="peer-toast-body" id="peer-toast-body"></div>
+        <div class="peer-toast-actions" id="peer-toast-actions"></div>
+      </div>
+
       <main class="stage">
         <section class="panel active" id="panel-pointer" aria-label="无线触控板">
           <div class="touchpad-toolbar">
@@ -202,10 +212,28 @@
           </div>
         </section>
 
-        <section class="panel" id="panel-clipboard" aria-label="文件与剪贴板互传">
+        <section class="panel" id="panel-clipboard" aria-label="文件与手机间互传">
           <div class="transfer-scroll">
             <div class="card">
-              <span class="card-label">手机 → 电脑（存入 Mac 的 Downloads/LAN Control）</span>
+              <div class="card-header-row">
+                <span class="card-label">本机：<strong id="self-device-name">手机</strong></span>
+                <button type="button" class="chip-toggle" id="btn-rename-device">✎ 改昵称</button>
+              </div>
+              <div class="rename-inline hidden" id="rename-inline-box">
+                <input
+                  type="text"
+                  id="rename-device-input"
+                  maxlength="32"
+                  placeholder="输入本手机昵称（如：小米15 / iPhone）"
+                />
+                <button type="button" class="chip-toggle active" id="btn-save-device-name">保存</button>
+              </div>
+              <span class="card-label">发送目标（另一台手机扫电脑控制台二维码即可加入互传）：</span>
+              <div class="target-pills" id="transfer-target-pills"></div>
+            </div>
+
+            <div class="card">
+              <span class="card-label" id="upload-target-hint">拍照或选文件 → 发送至全部设备</span>
               <div class="capture-hero-grid">
                 <label class="capture-hero-btn camera-hero" for="input-camera-capture">
                   <span class="hero-icon">📷</span>
@@ -246,33 +274,33 @@
 
             <div class="card">
               <div class="card-header-row">
-                <span class="card-label">电脑 → 手机（共享目录文件列表）</span>
+                <span class="card-label">收件箱与共享文件列表</span>
                 <button type="button" class="chip-toggle" id="btn-refresh-files">🔄 刷新列表</button>
               </div>
               <div class="shared-files-list" id="shared-files-list">
-                <span class="card-label">点击刷新加载电脑共享文件…</span>
+                <span class="card-label">点击刷新加载共享文件…</span>
               </div>
             </div>
 
             <div class="card">
               <div class="card-header-row">
-                <label class="card-label" for="clipboard-text">手机 ⇄ 电脑双向剪贴板</label>
+                <label class="card-label" for="clipboard-text">文字 / 链接快传 & 电脑双向剪贴板</label>
                 <span class="card-label" id="clipboard-status"></span>
               </div>
               <textarea
                 id="clipboard-text"
                 rows="4"
-                placeholder="在此粘贴链接、代码或文本推送到电脑；也可一键拉取电脑当前剪贴板内容…"
+                placeholder="输入文字或链接，可一键发给其他在线手机，或同步到电脑剪贴板…"
                 autocomplete="off"
                 autocorrect="off"
                 spellcheck="false"
               ></textarea>
               <div class="clipboard-actions">
-                <button type="button" class="action-btn primary" id="btn-clip-push-paste">
-                  推送并在电脑粘贴
+                <button type="button" class="action-btn primary" id="btn-peer-send-text">
+                  📲 发文字给在线手机
                 </button>
-                <button type="button" class="action-btn" id="btn-clip-push">
-                  仅写入电脑剪贴板
+                <button type="button" class="action-btn primary" id="btn-clip-push-paste">
+                  💻 推送并在电脑粘贴
                 </button>
                 <button type="button" class="action-btn" id="btn-clip-pull">
                   从电脑拉取剪贴板

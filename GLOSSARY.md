@@ -48,6 +48,10 @@ _Avoid_: Mouse packet, touch sample, raw event
 A binary display snapshot pushed from the **Host** to subscribed **Remote** sessions carrying compressed desktop pixels and display geometry metadata.
 _Avoid_: Video chunk, screenshot packet, mirror buffer
 
+**Peer Drop**:
+A real-time transfer of a file, camera photo, or text snippet from one **Trusted Device** to another specific **Trusted Device** (or all online peers) routed through the **Host** over shared Wi-Fi.
+_Avoid_: Chat message, P2P packet, relay payload
+
 **Deck**:
 A customizable grid of **Macro Tile** triggers displayed on a **Remote** for one-tap execution of **Host** shortcuts or system actions.
 _Avoid_: Dashboard, macro pad, button panel, stream deck
