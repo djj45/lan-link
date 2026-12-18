@@ -99,7 +99,7 @@ pub fn check_input_permissions() -> PermissionStatus {
             None
         } else {
             Some(
-                "请在 macOS「系统设置 → 隐私与安全性 → 辅助功能」中勾选当前终端或 lan-control-host，以允许鼠标与键盘控制。"
+                "请在 macOS「系统设置 → 隐私与安全 → 设备控制和数据访问（旧版称辅助功能）」中开启当前终端或 Antigravity 的开关。"
                     .to_string(),
             )
         };
@@ -190,7 +190,7 @@ mod macos {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
-        fn AXIsProcessTrusted() -> bool;
+        fn AXIsProcessTrusted() -> u8;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -240,7 +240,7 @@ mod macos {
     }
 
     pub fn is_accessibility_trusted() -> bool {
-        unsafe { AXIsProcessTrusted() }
+        unsafe { AXIsProcessTrusted() != 0 }
     }
 
     fn current_cursor_location() -> CGPoint {

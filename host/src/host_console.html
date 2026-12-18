@@ -172,11 +172,11 @@
         const permGuide = document.getElementById("perm-guide");
         if (data.permissions.accessibilityGranted) {
           permBadge.className = "badge ok";
-          permBadge.textContent = "辅助功能权限已就绪";
+          permBadge.textContent = "设备控制权限已就绪";
           permGuide.classList.add("hidden");
         } else {
           permBadge.className = "badge warn";
-          permBadge.textContent = "需开启辅助功能权限";
+          permBadge.textContent = "需开启设备控制权限";
           permGuide.textContent = data.permissions.guidance || "";
           permGuide.classList.remove("hidden");
         }
