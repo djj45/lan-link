@@ -444,6 +444,31 @@ mod macos {
             }
         }
     }
+
+    pub fn read_clipboard_utf8() -> String {
+        Command::new("pbpaste")
+            .env("LANG", "en_US.UTF-8")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn write_clipboard_utf8(text: &str) {
+        use std::io::Write;
+        use std::process::Stdio;
+        if let Ok(mut child) = Command::new("pbcopy")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
 }
 
 impl InputSink for OsInputSink {
@@ -493,5 +518,23 @@ impl InputSink for OsInputSink {
         macos::run_system_action(action);
         #[cfg(not(target_os = "macos"))]
         let _ = action;
+    }
+
+    fn read_clipboard(&mut self) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            macos::read_clipboard_utf8()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            String::new()
+        }
+    }
+
+    fn write_clipboard(&mut self, text: &str) {
+        #[cfg(target_os = "macos")]
+        macos::write_clipboard_utf8(text);
+        #[cfg(not(target_os = "macos"))]
+        let _ = text;
     }
 }

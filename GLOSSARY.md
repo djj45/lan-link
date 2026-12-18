@@ -26,6 +26,10 @@ _Avoid_: Peer, paired client, authorized device
 An active, authenticated live connection between one **Trusted Device** and the **Host**.
 _Avoid_: Socket, channel, room
 
+**Host Console**:
+The loopback-only management view on the **Host** for displaying **Pairing Ticket** QR codes, checking OS permissions, and revoking **Trusted Device** access.
+_Avoid_: Admin panel, backend dashboard, control center
+
 ### Control & Extension Seams
 
 **Capability**:

@@ -12,14 +12,14 @@ impl Capability for KeyboardCapability {
         action: &str,
         args: &CommandArgs,
         sink: &mut dyn InputSink,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<Option<String>, CapabilityError> {
         match action {
             "ime_commit" => {
                 let raw_text = args
                     .get("text")
                     .ok_or(CapabilityError::InvalidArgument("missing text"))?;
                 if raw_text.is_empty() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 // Normalize CRLF -> LF and emit explicit Return key presses between lines
                 // so macOS/Windows editors, terminals, and chat boxes handle multi-line pastes cleanly.
@@ -33,7 +33,7 @@ impl Capability for KeyboardCapability {
                         sink.press_key_combo(&[], "Return");
                     }
                 }
-                Ok(())
+                Ok(None)
             }
             "shortcut" => {
                 let key = args
@@ -50,7 +50,7 @@ impl Capability for KeyboardCapability {
                     })
                     .unwrap_or_default();
                 sink.press_key_combo(&modifiers, key);
-                Ok(())
+                Ok(None)
             }
             other => Err(CapabilityError::UnknownAction {
                 cap: self.name().to_string(),

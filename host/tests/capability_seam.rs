@@ -7,6 +7,7 @@ use lan_control_host::capabilities::{
 #[derive(Default, Debug, PartialEq, Eq)]
 struct RecordingSink {
     events: Vec<String>,
+    clipboard: String,
 }
 
 impl InputSink for RecordingSink {
@@ -37,6 +38,15 @@ impl InputSink for RecordingSink {
 
     fn trigger_system_action(&mut self, action: SystemAction) {
         self.events.push(format!("sys:{action:?}"));
+    }
+
+    fn read_clipboard(&mut self) -> String {
+        self.clipboard.clone()
+    }
+
+    fn write_clipboard(&mut self, text: &str) {
+        self.clipboard = text.to_string();
+        self.events.push(format!("clip_write:{text}"));
     }
 }
 
@@ -69,7 +79,7 @@ fn routes_commands_across_registered_capability_seams() {
 
     assert_eq!(
         registry.registered_names(),
-        vec!["deck", "keyboard", "media", "pointer"]
+        vec!["clipboard", "deck", "keyboard", "media", "pointer"]
     );
 
     let mut ime_args = BTreeMap::new();
@@ -178,4 +188,38 @@ fn splits_multiline_ime_text_with_return_keys_and_handles_volume_set_and_present
             "combo:[]+b",
         ]
     );
+}
+
+#[test]
+fn supports_bidirectional_clipboard_push_paste_and_pull() {
+    let registry = CapabilityRegistry::with_defaults();
+    let mut sink = RecordingSink::default();
+
+    let mut push_args = BTreeMap::new();
+    push_args.insert("text".to_string(), "局域网剪贴板同步内容".to_string());
+    let push_out = registry
+        .dispatch(
+            &Command {
+                id: "clip_1".to_string(),
+                cap: "clipboard".to_string(),
+                action: "push_and_paste".to_string(),
+                args: push_args,
+            },
+            &mut sink,
+        )
+        .expect("push_and_paste should succeed");
+    assert_eq!(push_out, None);
+
+    let pulled = registry
+        .dispatch(
+            &Command {
+                id: "clip_2".to_string(),
+                cap: "clipboard".to_string(),
+                action: "pull".to_string(),
+                args: BTreeMap::new(),
+            },
+            &mut sink,
+        )
+        .expect("pull should succeed");
+    assert_eq!(pulled.as_deref(), Some("局域网剪贴板同步内容"));
 }

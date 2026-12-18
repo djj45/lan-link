@@ -14,9 +14,20 @@ import {
 } from "../src/capabilities/keyboard.ts";
 import { DEFAULT_DECK_TILES, formatElapsedTimer } from "../src/capabilities/deck.ts";
 
+import {
+  buildClipboardPullCommand,
+  buildClipboardPushCommand,
+} from "../src/capabilities/clipboard.ts";
+
 test("registers default Remote capabilities and Deck Macro Tiles", () => {
   const registry = createDefaultRemoteRegistry();
-  assert.deepEqual(registry.listIds(), ["pointer", "keyboard", "media", "deck"]);
+  assert.deepEqual(registry.listIds(), [
+    "pointer",
+    "keyboard",
+    "media",
+    "deck",
+    "clipboard",
+  ]);
   assert.ok(DEFAULT_DECK_TILES.length >= 6);
 });
 
@@ -132,4 +143,26 @@ test("suppresses live IME flush while composing Pinyin and converts armed Cmd+le
   assert.equal(bar.hasActiveModifiers(), false);
   assert.ok(QUICK_SHORTCUT_PRESETS.length >= 6);
   assert.equal(formatElapsedTimer(125), "02:05");
+});
+
+test("builds bidirectional clipboard push, push-and-paste, and pull commands", () => {
+  assert.equal(buildClipboardPushCommand("c1", ""), null);
+  assert.deepEqual(buildClipboardPushCommand("c2", "https://example.com", false), {
+    id: "c2",
+    cap: "clipboard",
+    action: "push",
+    args: { text: "https://example.com" },
+  });
+  assert.deepEqual(buildClipboardPushCommand("c3", "验证码 884210", true), {
+    id: "c3",
+    cap: "clipboard",
+    action: "push_and_paste",
+    args: { text: "验证码 884210" },
+  });
+  assert.deepEqual(buildClipboardPullCommand("c4"), {
+    id: "c4",
+    cap: "clipboard",
+    action: "pull",
+    args: {},
+  });
 });

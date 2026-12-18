@@ -94,10 +94,22 @@ async fn pairs_via_ticket_and_streams_dual_channel_ws_control_until_revoked() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
     tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("serve");
     });
 
-    // 1. Serves embedded zero-install PWA index & compiled JS assets
+    // 1. Serves embedded zero-install PWA index, compiled JS assets, and loopback /host console
+    let (host_status, host_html) = raw_http_request(
+        addr,
+        "GET /host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(host_status, 200);
+    assert!(host_html.contains("LAN Control 电脑端控制台"));
     let (index_status, index_html) = raw_http_request(
         addr,
         "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",

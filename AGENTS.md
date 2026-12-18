@@ -8,6 +8,7 @@ Domain vocabulary lives in [GLOSSARY.md](./GLOSSARY.md); architecture & open-sou
 - Run all Web/PWA tests: `npm test`
 - Run all Rust Host tests: `cargo test`
 - Start Host in dev mode: `cargo run -p lan-control-host`
+- Start Host and open local **Host Console**: `cargo run -p lan-control-host -- --open`
 
 ## Module Seams & Test Placement
 
@@ -21,3 +22,4 @@ Domain vocabulary lives in [GLOSSARY.md](./GLOSSARY.md); architecture & open-sou
 - **Dual-channel wire protocol**: Route high-frequency **Pointer Frames** through the 9-byte binary fast path (`[opcode:u8, dx:i16be, dy:i16be, dt_ms:u32be]`) and discrete **Commands** through JSON envelopes `{ id, cap, action, payload }`.
 - **Smart NIC selection**: Filter out loopback, link-local (`169.254.0.0/16`), proxy fake-IP (`198.18.0.0/15`), and virtual tunnel interfaces (`utun`, `docker`, `veth`, `vmnet`) before generating QR pairing URLs.
 - **Dual-mode mobile keyboard**: Route IME/Chinese text through `compositionend`/`input` Unicode text injection, keeping modifier combos (`Cmd`/`Ctrl`/`Alt`/`Esc`) on a separate key bar.
+- **Loopback-only Host Console**: Restrict `/host` and `/api/host/*` strictly to loopback TCP peers (`127.0.0.1` / `::1`) and persist paired device state with `0600` file permissions.

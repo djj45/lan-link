@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LAN Control — 电脑端控制台</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b0e14;
+        --card: #151a24;
+        --border: #273042;
+        --text: #f3f5f9;
+        --muted: #94a3b8;
+        --accent: #3b82f6;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --danger: #ef4444;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 28px 18px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      }
+      .wrap {
+        max-width: 820px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      h1 { margin: 0; font-size: 22px; }
+      .badge {
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 13px;
+        font-weight: 600;
+        border: 1px solid var(--border);
+      }
+      .badge.ok { background: #0d2818; color: #86efac; border-color: #166534; }
+      .badge.warn { background: #2c1d0c; color: #fde68a; border-color: #854d0e; }
+      .grid {
+        display: grid;
+        grid-template-columns: 300px 1fr;
+        gap: 18px;
+      }
+      @media (max-width: 720px) {
+        .grid { grid-template-columns: 1fr; }
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .card h2 { margin: 0; font-size: 16px; }
+      .qr-box {
+        background: #ffffff;
+        border-radius: 14px;
+        padding: 12px;
+        display: grid;
+        place-items: center;
+        min-height: 240px;
+      }
+      .qr-box svg { width: 220px; height: 220px; }
+      .nic-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+      .btn {
+        appearance: none;
+        border: 1px solid var(--border);
+        background: #1f2737;
+        color: var(--text);
+        border-radius: 10px;
+        padding: 8px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .btn.danger { background: #311518; border-color: #7f1d1d; color: #fca5a5; }
+      .url-box {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        word-break: break-all;
+        background: #0d1017;
+        padding: 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .device-list { display: flex; flex-direction: column; gap: 10px; }
+      .device-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px;
+        background: #0f141e;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+      }
+      .device-meta { display: flex; flex-direction: column; gap: 4px; }
+      .device-name { font-weight: 600; font-size: 14px; }
+      .device-sub { font-size: 12px; color: var(--muted); }
+      .online-dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        margin-right: 6px;
+        background: var(--muted);
+      }
+      .online-dot.live { background: var(--ok); }
+      .guide {
+        padding: 12px;
+        border-radius: 12px;
+        background: #2b1d12;
+        border: 1px solid #7c4a15;
+        color: #fde68a;
+        font-size: 13px;
+      }
+      .hidden { display: none; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>LAN Control 电脑端控制台</h1>
+        <span class="badge" id="perm-badge">正在检测系统权限…</span>
+      </header>
+
+      <div class="guide hidden" id="perm-guide"></div>
+
+      <div class="grid">
+        <section class="card">
+          <h2>手机相机扫码配对</h2>
+          <div class="nic-tabs" id="nic-tabs"></div>
+          <div class="qr-box" id="qr-box">加载中…</div>
+          <div class="url-box" id="pairing-url"></div>
+          <button type="button" class="btn primary" id="btn-refresh-qr">刷新一次性配对码</button>
+        </section>
+
+        <section class="card">
+          <h2>已授权信任设备（Trusted Devices）</h2>
+          <p class="device-sub" style="margin: 0">
+            配对一次后手机即可免扫码自动重连；点击「解除授权」会立即切断控制会话。
+          </p>
+          <div class="device-list" id="device-list"></div>
+        </section>
+      </div>
+    </div>
+
+    <script>
+      let selectedNicIdx = 0;
+      let latestState = null;
+
+      function render(data) {
+        latestState = data;
+        const permBadge = document.getElementById("perm-badge");
+        const permGuide = document.getElementById("perm-guide");
+        if (data.permissions.accessibilityGranted) {
+          permBadge.className = "badge ok";
+          permBadge.textContent = "辅助功能权限已就绪";
+          permGuide.classList.add("hidden");
+        } else {
+          permBadge.className = "badge warn";
+          permBadge.textContent = "需开启辅助功能权限";
+          permGuide.textContent = data.permissions.guidance || "";
+          permGuide.classList.remove("hidden");
+        }
+
+        const nicTabs = document.getElementById("nic-tabs");
+        nicTabs.innerHTML = "";
+        if (selectedNicIdx >= data.nics.length) selectedNicIdx = 0;
+        data.nics.forEach((nic, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn" + (idx === selectedNicIdx ? " primary" : "");
+          btn.textContent = `${nic.interfaceName} (${nic.ip})`;
+          btn.addEventListener("click", () => {
+            selectedNicIdx = idx;
+            render(latestState);
+          });
+          nicTabs.appendChild(btn);
+        });
+
+        const activeNic = data.nics[selectedNicIdx];
+        if (activeNic) {
+          document.getElementById("qr-box").innerHTML = activeNic.qrSvg;
+          document.getElementById("pairing-url").textContent = activeNic.pairingUrl;
+        }
+
+        const list = document.getElementById("device-list");
+        list.innerHTML = "";
+        if (data.devices.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "device-sub";
+          empty.textContent = "暂无已配对手机，请将手机连入同一 Wi-Fi 后扫描左侧二维码。";
+          list.appendChild(empty);
+        } else {
+          for (const dev of data.devices) {
+            const row = document.createElement("div");
+            row.className = "device-row";
+
+            const meta = document.createElement("div");
+            meta.className = "device-meta";
+
+            const name = document.createElement("div");
+            name.className = "device-name";
+            const dot = document.createElement("span");
+            dot.className = "online-dot" + (dev.online ? " live" : "");
+            name.appendChild(dot);
+            name.appendChild(document.createTextNode(`${dev.deviceLabel} (${dev.deviceId})`));
+
+            const sub = document.createElement("div");
+            sub.className = "device-sub";
+            sub.textContent = dev.online
+              ? `在线控制中（活跃连接: ${dev.activeConnections}）`
+              : "当前离线（重开网页可自动重连）";
+
+            meta.appendChild(name);
+            meta.appendChild(sub);
+
+            const revokeBtn = document.createElement("button");
+            revokeBtn.type = "button";
+            revokeBtn.className = "btn danger";
+            revokeBtn.textContent = "解除授权";
+            revokeBtn.addEventListener("click", async () => {
+              const resp = await fetch("/api/host/revoke", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ deviceId: dev.deviceId }),
+              });
+              if (resp.ok) render(await resp.json());
+            });
+
+            row.appendChild(meta);
+            row.appendChild(revokeBtn);
+            list.appendChild(row);
+          }
+        }
+      }
+
+      async function pollStatus() {
+        try {
+          const resp = await fetch("/api/host/status");
+          if (resp.ok) render(await resp.json());
+        } catch {}
+      }
+
+      document.getElementById("btn-refresh-qr").addEventListener("click", async () => {
+        const resp = await fetch("/api/host/ticket", { method: "POST" });
+        if (resp.ok) render(await resp.json());
+      });
+
+      pollStatus();
+      setInterval(pollStatus, 3000);
+    </script>
+  </body>
+</html>

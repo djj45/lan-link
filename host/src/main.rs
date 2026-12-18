@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::process::Command;
 
 use lan_control_host::capabilities::CapabilityRegistry;
 use lan_control_host::net_discovery::discover_system_lan_candidates;
@@ -9,16 +10,19 @@ use lan_control_host::server::{build_router, AppState};
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let should_open_console = args.iter().any(|a| a == "--open");
+
     let port: u16 = std::env::var("LAN_CONTROL_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(9845);
 
     let perms = check_input_permissions();
-    let mut pairing = PairingStore::new();
-    let ticket = pairing.issue_random_ticket(unix_now_sec(), 1800);
+    let mut pairing = PairingStore::load_with_persistence(".lan-control-state.json");
+    let ticket = pairing.current_or_issue_ticket(unix_now_sec(), 1800);
     let registry = CapabilityRegistry::with_defaults();
-    let state = AppState::new(pairing, registry, Box::new(OsInputSink::new()));
+    let state = AppState::with_port(pairing, registry, Box::new(OsInputSink::new()), port);
     let app = build_router(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -26,9 +30,11 @@ async fn main() {
         .await
         .expect("failed to bind LAN Control port");
 
+    let console_url = format!("http://127.0.0.1:{port}/host");
     let candidates = discover_system_lan_candidates();
     println!("====================================================");
     println!("  LAN Control Host listening on 0.0.0.0:{port}");
+    println!("  Local Host Console: {console_url}");
     println!("====================================================");
     if perms.accessibility_granted {
         println!("[OK] Input injection permission: GRANTED ({})", perms.platform);
@@ -64,5 +70,17 @@ async fn main() {
         );
     }
 
-    axum::serve(listener, app).await.expect("server error");
+    if should_open_console {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = Command::new("open").arg(&console_url).spawn();
+        }
+    }
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .expect("server error");
 }

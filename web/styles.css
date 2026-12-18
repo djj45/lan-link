@@ -244,7 +244,8 @@ body {
   color: var(--muted);
 }
 
-#ime-input {
+#ime-input,
+#clipboard-text {
   width: 100%;
   border-radius: 10px;
   border: 1px solid var(--border);
@@ -255,6 +256,12 @@ body {
   resize: none;
   user-select: text;
   -webkit-user-select: text;
+}
+
+.clipboard-actions {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
 }
 
 #panel-keyboard,
@@ -436,9 +443,9 @@ body {
 
 .tabbar {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  padding: 10px 12px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 10px 10px;
   border-top: 1px solid var(--border);
   background: var(--surface);
 }

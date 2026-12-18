@@ -1,10 +1,13 @@
+pub mod clipboard;
 pub mod deck;
 pub mod keyboard;
 pub mod media;
 pub mod pointer;
 
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 
+use self::clipboard::ClipboardCapability;
 use self::deck::DeckCapability;
 use self::keyboard::KeyboardCapability;
 use self::media::MediaCapability;
@@ -89,9 +92,11 @@ pub trait InputSink {
     fn insert_unicode_text(&mut self, text: &str);
     fn press_key_combo(&mut self, modifiers: &[String], key: &str);
     fn trigger_system_action(&mut self, action: SystemAction);
+    fn read_clipboard(&mut self) -> String {
+        String::new()
+    }
+    fn write_clipboard(&mut self, _text: &str) {}
 }
-
-use serde::{Deserialize, Serialize};
 
 pub type CommandArgs = BTreeMap<String, String>;
 
@@ -119,7 +124,7 @@ pub trait Capability: Send + Sync {
         action: &str,
         args: &CommandArgs,
         sink: &mut dyn InputSink,
-    ) -> Result<(), CapabilityError>;
+    ) -> Result<Option<String>, CapabilityError>;
 }
 
 #[derive(Default)]
@@ -138,6 +143,7 @@ impl CapabilityRegistry {
         registry.register(Box::new(KeyboardCapability));
         registry.register(Box::new(MediaCapability));
         registry.register(Box::new(DeckCapability));
+        registry.register(Box::new(ClipboardCapability));
         registry
     }
 
@@ -153,7 +159,7 @@ impl CapabilityRegistry {
         &self,
         command: &Command,
         sink: &mut dyn InputSink,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<Option<String>, CapabilityError> {
         let cap = self
             .capabilities
             .get(command.cap.as_str())

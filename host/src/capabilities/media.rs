@@ -12,7 +12,7 @@ impl Capability for MediaCapability {
         action: &str,
         args: &CommandArgs,
         sink: &mut dyn InputSink,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<Option<String>, CapabilityError> {
         match action {
             "play_pause" => sink.trigger_system_action(SystemAction::MediaPlayPause),
             "next_track" => sink.trigger_system_action(SystemAction::MediaNextTrack),
@@ -40,6 +40,6 @@ impl Capability for MediaCapability {
                 })
             }
         }
-        Ok(())
+        Ok(None)
     }
 }

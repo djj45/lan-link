@@ -12,7 +12,7 @@ impl Capability for DeckCapability {
         action: &str,
         _args: &CommandArgs,
         sink: &mut dyn InputSink,
-    ) -> Result<(), CapabilityError> {
+    ) -> Result<Option<String>, CapabilityError> {
         match action {
             "lock_screen" => sink.trigger_system_action(SystemAction::LockScreen),
             "sleep_display" => sink.trigger_system_action(SystemAction::SleepDisplay),
@@ -37,6 +37,6 @@ impl Capability for DeckCapability {
                 })
             }
         }
-        Ok(())
+        Ok(None)
     }
 }

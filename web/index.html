@@ -134,6 +134,37 @@
             </div>
           </div>
         </section>
+
+        <section class="panel" id="panel-clipboard" aria-label="双向剪贴板">
+          <div class="card">
+            <div class="card-header-row">
+              <label class="card-label" for="clipboard-text">手机 ⇄ 电脑双向剪贴板</label>
+              <span class="card-label" id="clipboard-status"></span>
+            </div>
+            <textarea
+              id="clipboard-text"
+              rows="6"
+              placeholder="在此粘贴链接、代码或文本推送到电脑；也可一键拉取电脑当前剪贴板内容…"
+              autocomplete="off"
+              autocorrect="off"
+              spellcheck="false"
+            ></textarea>
+            <div class="clipboard-actions">
+              <button type="button" class="action-btn primary" id="btn-clip-push-paste">
+                推送并在电脑粘贴
+              </button>
+              <button type="button" class="action-btn" id="btn-clip-push">
+                仅写入电脑剪贴板
+              </button>
+              <button type="button" class="action-btn" id="btn-clip-pull">
+                从电脑拉取剪贴板
+              </button>
+              <button type="button" class="action-btn" id="btn-clip-copy-phone">
+                复制到本手机
+              </button>
+            </div>
+          </div>
+        </section>
       </main>
 
       <div class="presenter-overlay hidden" id="presenter-overlay" role="dialog" aria-label="PPT 演讲翻页器">
@@ -157,8 +188,9 @@
 
       <nav class="tabbar" id="tabbar">
         <button type="button" class="tab-btn active" data-panel="pointer">触控板</button>
-        <button type="button" class="tab-btn" data-panel="keyboard">双模键盘</button>
+        <button type="button" class="tab-btn" data-panel="keyboard">键盘</button>
         <button type="button" class="tab-btn" data-panel="deck">快捷面板</button>
+        <button type="button" class="tab-btn" data-panel="clipboard">剪贴板</button>
       </nav>
     </div>
 

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairingTicket {
@@ -9,7 +11,7 @@ pub struct PairingTicket {
     pub expires_at_sec: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
     pub device_id: String,
     pub device_label: String,
@@ -70,11 +72,56 @@ pub struct PairingStore {
     tickets: HashMap<String, PairingTicket>,
     trusted_devices: HashMap<String, TrustedDevice>,
     next_token_seq: u64,
+    active_ticket: Option<PairingTicket>,
+    persistence_path: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistedPairingData {
+    devices: Vec<TrustedDevice>,
+    next_token_seq: u64,
 }
 
 impl PairingStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn load_with_persistence(path: impl AsRef<Path>) -> Self {
+        let path_buf = path.as_ref().to_path_buf();
+        let mut store = Self {
+            persistence_path: Some(path_buf.clone()),
+            ..Self::default()
+        };
+        if let Ok(raw) = fs::read_to_string(&path_buf) {
+            if let Ok(parsed) = serde_json::from_str::<PersistedPairingData>(&raw) {
+                store.next_token_seq = parsed.next_token_seq;
+                for dev in parsed.devices {
+                    store.trusted_devices.insert(dev.device_id.clone(), dev);
+                }
+            }
+        }
+        store
+    }
+
+    fn save_if_configured(&self) {
+        let Some(path) = &self.persistence_path else {
+            return;
+        };
+        let payload = PersistedPairingData {
+            devices: self.trusted_devices.values().cloned().collect(),
+            next_token_seq: self.next_token_seq,
+        };
+        let Ok(serialized) = serde_json::to_string_pretty(&payload) else {
+            return;
+        };
+        if fs::write(path, serialized).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
+        }
     }
 
     pub fn issue_ticket(
@@ -89,7 +136,17 @@ impl PairingStore {
             expires_at_sec: now_sec.saturating_add(ttl_sec),
         };
         self.tickets.insert(code_str, ticket.clone());
+        self.active_ticket = Some(ticket.clone());
         ticket
+    }
+
+    pub fn current_or_issue_ticket(&mut self, now_sec: u64, ttl_sec: u64) -> PairingTicket {
+        if let Some(existing) = &self.active_ticket {
+            if self.tickets.contains_key(&existing.code) && now_sec < existing.expires_at_sec {
+                return existing.clone();
+            }
+        }
+        self.issue_random_ticket(now_sec, ttl_sec)
     }
 
     pub fn issue_random_ticket(&mut self, now_sec: u64, ttl_sec: u64) -> PairingTicket {
@@ -108,6 +165,9 @@ impl PairingStore {
             .tickets
             .remove(code)
             .ok_or(PairingError::InvalidOrUsedTicket)?;
+        if self.active_ticket.as_ref().map(|t| t.code.as_str()) == Some(code) {
+            self.active_ticket = None;
+        }
 
         if now_sec > ticket.expires_at_sec {
             return Err(PairingError::ExpiredTicket);
@@ -124,6 +184,7 @@ impl PairingStore {
         };
         self.trusted_devices
             .insert(device_id_str, trusted.clone());
+        self.save_if_configured();
         Ok(trusted)
     }
 
@@ -135,7 +196,11 @@ impl PairingStore {
     }
 
     pub fn revoke_device(&mut self, device_id: &str) -> bool {
-        self.trusted_devices.remove(device_id).is_some()
+        let removed = self.trusted_devices.remove(device_id).is_some();
+        if removed {
+            self.save_if_configured();
+        }
+        removed
     }
 
     pub fn list_devices(&self) -> Vec<TrustedDeviceSummary> {

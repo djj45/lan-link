@@ -24,6 +24,10 @@ import {
   type ModifierKey,
 } from "./capabilities/keyboard.ts";
 import { DEFAULT_DECK_TILES, formatElapsedTimer } from "./capabilities/deck.ts";
+import {
+  buildClipboardPullCommand,
+  buildClipboardPushCommand,
+} from "./capabilities/clipboard.ts";
 
 const STORAGE_KEY = "lan_control_session_v1";
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
@@ -95,6 +99,7 @@ class LanControlApp {
   private presenterTimerId: number | null = null;
   private presenterStartSec = 0;
   private readonly modifierBar = new StickyModifierBar();
+  private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
 
   private readonly connDot = document.getElementById("conn-dot")!;
   private readonly connLabel = document.getElementById("conn-label")!;
@@ -106,6 +111,7 @@ class LanControlApp {
     this.bindTouchpad();
     this.bindKeyboard();
     this.renderDeck();
+    this.bindClipboard();
 
     const ticket = extractTicketFromHash(window.location.hash);
     if (ticket) {
@@ -218,10 +224,20 @@ class LanControlApp {
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data === "string") {
         try {
-          const msg = JSON.parse(ev.data) as { type?: string; ts?: number };
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            ts?: number;
+            id?: string;
+            ok?: boolean;
+            data?: string;
+          };
           if (msg.type === "pong" && typeof msg.ts === "number") {
             const rtt = Math.max(1, Date.now() - msg.ts);
             this.latencyPill.textContent = `${rtt} ms`;
+          } else if (msg.id && this.pendingReplies.has(msg.id)) {
+            const resolver = this.pendingReplies.get(msg.id)!;
+            this.pendingReplies.delete(msg.id);
+            resolver(msg.data, Boolean(msg.ok));
           }
         } catch {
           // Ignore non-JSON frames
@@ -594,6 +610,63 @@ class LanControlApp {
         ev.preventDefault();
         closePresenter();
       }
+    });
+  }
+
+  private bindClipboard(): void {
+    const clipArea = document.getElementById("clipboard-text") as HTMLTextAreaElement;
+    const statusEl = document.getElementById("clipboard-status")!;
+
+    const flashStatus = (msg: string) => {
+      statusEl.textContent = msg;
+      window.setTimeout(() => {
+        if (statusEl.textContent === msg) statusEl.textContent = "";
+      }, 2200);
+    };
+
+    const pushClip = (pasteImmediately: boolean) => {
+      const cmd = buildClipboardPushCommand(this.nextReqId(), clipArea.value, pasteImmediately);
+      if (!cmd) {
+        flashStatus("内容为空");
+        return;
+      }
+      this.pendingReplies.set(cmd.id, (_data, ok) => {
+        flashStatus(ok ? (pasteImmediately ? "已粘贴到电脑" : "已写入电脑剪贴板") : "发送失败");
+      });
+      this.sendCommand(cmd);
+    };
+
+    document.getElementById("btn-clip-push-paste")!.addEventListener("click", () => pushClip(true));
+    document.getElementById("btn-clip-push")!.addEventListener("click", () => pushClip(false));
+
+    document.getElementById("btn-clip-pull")!.addEventListener("click", () => {
+      const cmd = buildClipboardPullCommand(this.nextReqId());
+      this.pendingReplies.set(cmd.id, (data, ok) => {
+        if (ok) {
+          clipArea.value = data ?? "";
+          flashStatus("已从电脑拉取");
+        } else {
+          flashStatus("拉取失败");
+        }
+      });
+      this.sendCommand(cmd);
+    });
+
+    document.getElementById("btn-clip-copy-phone")!.addEventListener("click", async () => {
+      if (!clipArea.value) return;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(clipArea.value);
+          flashStatus("已复制到手机");
+          return;
+        }
+      } catch {
+        // Fallback below for plain HTTP LAN context
+      }
+      clipArea.focus();
+      clipArea.select();
+      const copied = document.execCommand("copy");
+      flashStatus(copied ? "已复制到手机" : "请长按文本框复制");
     });
   }
 }
