@@ -39,7 +39,10 @@ uint8_t lan_sc_request_permission(void) {
             kCIContextUseSoftwareRenderer: @NO,
             kCIContextCacheIntermediates: @NO
         }];
-        _colorSpace = CGColorSpaceCreateDeviceRGB();
+        _colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!_colorSpace) {
+            _colorSpace = CGColorSpaceCreateDeviceRGB();
+        }
         _stopped = NO;
     }
     return self;
@@ -123,10 +126,13 @@ void *lan_sc_stream_start(
     LanScreenStreamCapture *capturer = [[LanScreenStreamCapture alloc] init];
     capturer.userData = user_data;
     capturer.callback = callback;
-    capturer.jpegQuality = (jpeg_quality < 0.2f) ? 0.2f : ((jpeg_quality > 0.92f) ? 0.92f : jpeg_quality);
+    capturer.jpegQuality = (jpeg_quality < 0.2f) ? 0.2f : ((jpeg_quality > 0.96f) ? 0.96f : jpeg_quality);
 
-    uint32_t clampedFps = (target_fps < 1) ? 1 : ((target_fps > 30) ? 30 : target_fps);
-    uint32_t clampedMaxW = (max_width < 480) ? 480 : ((max_width > 2560) ? 2560 : max_width);
+    uint32_t clampedFps = (target_fps < 1) ? 1 : ((target_fps > 60) ? 60 : target_fps);
+    // max_width == 0 denotes full 1:1 native Retina physical resolution (capped safely at 4096px)
+    uint32_t clampedMaxW = (max_width == 0)
+        ? 4096
+        : ((max_width < 480) ? 480 : ((max_width > 4096) ? 4096 : max_width));
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
@@ -143,10 +149,21 @@ void *lan_sc_stream_start(
         capturer.displayCount = (uint8_t)(total > 255 ? 255 : total);
         capturer.logicalFrame = display.frame;
 
+        // Query true physical Retina pixel dimensions (e.g. 3024x1964 instead of 1512x982 logical points)
         double srcW = (double)display.width;
         double srcH = (double)display.height;
-        if (srcW < 1.0) srcW = 1280.0;
-        if (srcH < 1.0) srcH = 800.0;
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
+        if (mode) {
+            size_t pixelW = CGDisplayModeGetPixelWidth(mode);
+            size_t pixelH = CGDisplayModeGetPixelHeight(mode);
+            if (pixelW >= (size_t)display.width && pixelH >= (size_t)display.height) {
+                srcW = (double)pixelW;
+                srcH = (double)pixelH;
+            }
+            CGDisplayModeRelease(mode);
+        }
+        if (srcW < 1.0) srcW = 1920.0;
+        if (srcH < 1.0) srcH = 1080.0;
 
         double scale = ((double)clampedMaxW < srcW) ? ((double)clampedMaxW / srcW) : 1.0;
         // ScreenCaptureKit requires even pixel dimensions
@@ -162,6 +179,7 @@ void *lan_sc_stream_start(
         config.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
         config.pixelFormat = kCVPixelFormatType_32BGRA;
         config.showsCursor = YES;
+        config.scalesToFit = YES;
         config.queueDepth = 3;
 
         NSError *addErr = nil;

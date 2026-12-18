@@ -462,7 +462,9 @@ async fn ws_upgrade(
         return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
     };
 
-    ws.on_upgrade(move |socket| handle_control_session(socket, token, device_id, state))
+    ws.max_message_size(32 * 1024 * 1024)
+        .max_frame_size(32 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_control_session(socket, token, device_id, state))
 }
 
 #[derive(Deserialize)]
@@ -573,7 +575,7 @@ fn parse_screen_config(args: &std::collections::BTreeMap<String, String>) -> Scr
     let preset = args
         .get("preset")
         .map(|s| ScreenQualityPreset::from_name(s))
-        .unwrap_or(ScreenQualityPreset::Balanced);
+        .unwrap_or(ScreenQualityPreset::Native);
     ScreenStreamConfig {
         display_index,
         preset,

@@ -30,22 +30,26 @@ pub enum ScreenQualityPreset {
     Eco,
     Balanced,
     Hd,
+    Native,
 }
 
 impl ScreenQualityPreset {
     pub fn from_name(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
             "eco" | "low" => Self::Eco,
+            "balanced" | "medium" => Self::Balanced,
             "hd" | "high" => Self::Hd,
-            _ => Self::Balanced,
+            _ => Self::Native,
         }
     }
 
+    /// Returns `(max_width, target_fps, jpeg_quality)`. `max_width == 0` captures 1:1 native Retina pixels.
     pub fn params(self) -> (u32, u32, f32) {
         match self {
-            Self::Eco => (960, 8, 0.48),
-            Self::Balanced => (1360, 18, 0.60),
-            Self::Hd => (1920, 15, 0.74),
+            Self::Eco => (1280, 12, 0.58),
+            Self::Balanced => (1920, 24, 0.76),
+            Self::Hd => (2560, 30, 0.86),
+            Self::Native => (0, 30, 0.92),
         }
     }
 }
@@ -60,7 +64,7 @@ impl Default for ScreenStreamConfig {
     fn default() -> Self {
         Self {
             display_index: 0,
-            preset: ScreenQualityPreset::Balanced,
+            preset: ScreenQualityPreset::Native,
         }
     }
 }

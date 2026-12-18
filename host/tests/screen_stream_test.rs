@@ -13,8 +13,9 @@ fn encodes_binary_screen_frames_and_manages_refcounted_subscriptions() {
 
     let mut rx1 = mgr.subscribe(ScreenStreamConfig {
         display_index: 0,
-        preset: ScreenQualityPreset::Balanced,
+        preset: ScreenQualityPreset::Native,
     });
+    assert_eq!(ScreenQualityPreset::Native.params(), (0, 30, 0.92));
     let _rx2 = mgr.subscribe(ScreenStreamConfig {
         display_index: 0,
         preset: ScreenQualityPreset::Hd,

@@ -3,7 +3,7 @@ import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
 export const SCREEN_FRAME_OPCODE = 0x10;
 export const SCREEN_FRAME_HEADER_BYTES = 12;
 
-export type ScreenQualityName = "eco" | "balanced" | "hd";
+export type ScreenQualityName = "native" | "hd" | "balanced" | "eco";
 export type ScreenTouchMode = "direct" | "trackpad";
 export type ScreenRotationDeg = 0 | 90 | 270;
 
@@ -40,7 +40,7 @@ export function decodeScreenFrame(bytes: Uint8Array): DecodedScreenFrame | null 
 
 export function buildScreenSubscribeCommand(
   reqId: string,
-  preset: ScreenQualityName = "balanced",
+  preset: ScreenQualityName = "native",
   displayIndex = 0,
 ): CommandEnvelope {
   return createCommand(reqId, "screen", "subscribe", {

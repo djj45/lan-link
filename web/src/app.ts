@@ -119,7 +119,7 @@ class LanControlApp {
   private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
 
   private activePanelId = "pointer";
-  private screenQuality: ScreenQualityName = "balanced";
+  private screenQuality: ScreenQualityName = "native";
   private screenDisplayIdx = 0;
   private screenDisplayCount = 1;
   private screenTouchMode: ScreenTouchMode = "direct";
@@ -579,6 +579,8 @@ class LanControlApp {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.fillStyle = "#06080c";
     ctx.fillRect(0, 0, physW, physH);
 
@@ -626,6 +628,7 @@ class LanControlApp {
     const floatMenuToggle = document.getElementById("btn-float-menu-toggle")!;
     const floatMenu = document.getElementById("screen-float-menu")!;
     const floatModeBtn = document.getElementById("btn-float-mode")!;
+    const floatQualityBtn = document.getElementById("btn-float-quality")!;
     const floatKbBtn = document.getElementById("btn-float-kb")!;
     const floatRotateBtn = document.getElementById("btn-float-rotate")!;
     const floatZoomResetBtn = document.getElementById("btn-float-zoom-reset")!;
@@ -716,17 +719,21 @@ class LanControlApp {
     });
 
     const qualityOrder: { key: ScreenQualityName; label: string }[] = [
-      { key: "balanced", label: "流畅" },
-      { key: "hd", label: "高清" },
-      { key: "eco", label: "省电" },
+      { key: "native", label: "原生超清" },
+      { key: "hd", label: "高清 2.5K" },
+      { key: "balanced", label: "流畅 1080P" },
+      { key: "eco", label: "省流 720P" },
     ];
-    qualityBtn.addEventListener("click", () => {
+    const cycleQuality = () => {
       const idx = qualityOrder.findIndex((q) => q.key === this.screenQuality);
       const next = qualityOrder[(idx + 1) % qualityOrder.length]!;
       this.screenQuality = next.key;
       qualityBtn.textContent = next.label;
+      floatQualityBtn.textContent = next.label;
       this.syncScreenSubscription(true);
-    });
+    };
+    qualityBtn.addEventListener("click", cycleQuality);
+    floatQualityBtn.addEventListener("click", cycleQuality);
 
     displayBtn.addEventListener("click", () => {
       this.screenDisplayIdx = (this.screenDisplayIdx + 1) % Math.max(1, this.screenDisplayCount);
