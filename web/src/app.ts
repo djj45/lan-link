@@ -34,6 +34,7 @@ import {
   buildScreenSubscribeCommand,
   buildScreenUnsubscribeCommand,
   decodeScreenFrame,
+  FullscreenStateController,
   physicalDeltaToLogical,
   physicalPointToLogical,
   resolveEffectiveRotation,
@@ -131,8 +132,8 @@ class LanControlApp {
   private measuredFps = 0;
   private decodingFrame = false;
   private queuedScreenPacket: Uint8Array | null = null;
-  private screenImmersive = false;
-  private screenAutoImmersive = false;
+  private readonly fsCtrl = new FullscreenStateController();
+  private pushedFullscreenHistory = false;
   private preferredPortraitRot: 90 | 270 = 90;
 
   private readonly connDot = document.getElementById("conn-dot")!;
@@ -453,26 +454,52 @@ class LanControlApp {
 
   private currentScreenRotation(physW: number, physH: number): ScreenRotationDeg {
     return resolveEffectiveRotation(
-      this.screenImmersive,
+      this.fsCtrl.immersive,
       physW,
       physH,
       this.preferredPortraitRot,
     );
   }
 
-  private setScreenImmersive(active: boolean, fromAutoRotate = false): void {
-    this.screenImmersive = active;
-    this.screenAutoImmersive = active && fromAutoRotate;
-    document.body.classList.toggle("screen-immersive", active);
+  private isDeviceOrientationLandscape(): boolean {
+    if (screen.orientation && typeof screen.orientation.type === "string") {
+      return screen.orientation.type.startsWith("landscape");
+    }
+    if (typeof window.matchMedia === "function") {
+      return (
+        window.matchMedia("(orientation: landscape)").matches &&
+        window.screen.width >= window.screen.height
+      );
+    }
+    return window.innerWidth > window.innerHeight;
+  }
 
+  private syncImmersiveDom(active: boolean): void {
+    document.body.classList.toggle("screen-immersive", active);
     const floatDock = document.getElementById("screen-float-dock")!;
     const floatMenu = document.getElementById("screen-float-menu")!;
     floatDock.classList.toggle("hidden", !active);
     if (!active) {
       floatMenu.classList.add("hidden");
     }
+  }
 
-    if (active && !fromAutoRotate) {
+  private enterScreenFullscreen(requestNativeApi: boolean): void {
+    if (requestNativeApi) {
+      this.fsCtrl.enterManual();
+    }
+    this.syncImmersiveDom(true);
+
+    if (!this.pushedFullscreenHistory) {
+      this.pushedFullscreenHistory = true;
+      try {
+        history.pushState({ lanFullscreen: true }, "");
+      } catch {
+        // Ignore
+      }
+    }
+
+    if (requestNativeApi) {
       const rootEl = document.documentElement as HTMLElement & {
         webkitRequestFullscreen?: () => Promise<void> | void;
       };
@@ -489,22 +516,35 @@ class LanControlApp {
           void orient.lock("landscape").catch(() => {});
         }
       } catch {
-        // Fallback: CSS fixed 100vw x 100dvh + 90-deg canvas projection works on all iPhones!
+        // Fallback: CSS fixed 100vw x 100dvh + 90-deg canvas projection
       }
-    } else if (!active) {
-      try {
-        if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
-          void document.exitFullscreen().catch(() => {});
-        }
-        const orient = screen.orientation as ScreenOrientation & {
-          unlock?: () => void;
-        };
-        if (orient && typeof orient.unlock === "function") {
-          orient.unlock();
-        }
-      } catch {
-        // Ignore
+    }
+
+    window.setTimeout(() => this.redrawScreenCanvas(), 30);
+  }
+
+  private exitScreenFullscreen(): void {
+    this.fsCtrl.exitManual();
+    this.syncImmersiveDom(false);
+
+    const docAny = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      const orient = screen.orientation as ScreenOrientation & {
+        unlock?: () => void;
+      };
+      if (orient && typeof orient.unlock === "function") {
+        orient.unlock();
       }
+      if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
+        void document.exitFullscreen().catch(() => {});
+      } else if (docAny.webkitFullscreenElement && typeof docAny.webkitExitFullscreen === "function") {
+        docAny.webkitExitFullscreen();
+      }
+    } catch {
+      // Ignore
     }
 
     window.setTimeout(() => this.redrawScreenCanvas(), 30);
@@ -602,16 +642,21 @@ class LanControlApp {
 
     const handleViewportChange = () => {
       if (this.activePanelId !== "screen") return;
-      const isOsLandscape = window.innerWidth > window.innerHeight * 1.15;
-      if (isOsLandscape && !this.screenImmersive) {
-        // Rotating an unlocked phone horizontally on the Screen tab auto-enters full-screen!
-        this.setScreenImmersive(true, true);
-      } else if (!isOsLandscape && this.screenImmersive && this.screenAutoImmersive) {
-        // Rotating back upright exits auto-immersive cleanly
-        this.setScreenImmersive(false);
-      } else {
-        this.redrawScreenCanvas();
+      const wasImmersive = this.fsCtrl.immersive;
+      const nextImmersive = this.fsCtrl.onViewportResize(
+        window.innerWidth,
+        window.innerHeight,
+        this.isDeviceOrientationLandscape(),
+      );
+      if (nextImmersive !== wasImmersive) {
+        if (nextImmersive) {
+          this.enterScreenFullscreen(false);
+        } else {
+          this.syncImmersiveDom(false);
+          this.pushedFullscreenHistory = false;
+        }
       }
+      this.redrawScreenCanvas();
     };
 
     window.addEventListener("resize", handleViewportChange);
@@ -619,16 +664,29 @@ class LanControlApp {
       window.setTimeout(handleViewportChange, 80);
     });
     document.addEventListener("fullscreenchange", () => {
-      if (!document.fullscreenElement && this.screenImmersive && window.innerWidth >= window.innerHeight) {
-        this.setScreenImmersive(false);
+      if (!document.fullscreenElement && this.fsCtrl.immersive) {
+        // Android system swipe exited native fullscreen: disarm auto-reentry immediately!
+        this.exitScreenFullscreen();
+      }
+    });
+    window.addEventListener("popstate", () => {
+      this.pushedFullscreenHistory = false;
+      if (this.fsCtrl.immersive) {
+        this.exitScreenFullscreen();
       }
     });
 
-    fullscreenBtn.addEventListener("click", () => {
-      this.setScreenImmersive(true, false);
+    // Prevent floating dock touches from leaking onto underlying canvas pointer capture
+    document.getElementById("screen-float-dock")!.addEventListener("pointerdown", (ev) => {
+      ev.stopPropagation();
     });
-    exitFullscreenBtn.addEventListener("click", () => {
-      this.setScreenImmersive(false, false);
+
+    fullscreenBtn.addEventListener("click", () => {
+      this.enterScreenFullscreen(true);
+    });
+    exitFullscreenBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.exitScreenFullscreen();
     });
     floatMenuToggle.addEventListener("click", () => {
       floatMenu.classList.toggle("hidden");
@@ -1266,9 +1324,9 @@ class LanControlApp {
         if (!overlay.classList.contains("hidden")) {
           ev.preventDefault();
           closePresenter();
-        } else if (this.screenImmersive) {
+        } else if (this.fsCtrl.immersive) {
           ev.preventDefault();
-          this.setScreenImmersive(false, false);
+          this.exitScreenFullscreen();
         }
       }
     });

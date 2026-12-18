@@ -143,6 +143,43 @@ export function physicalDeltaToLogical(
   return { dx: pdx || 0, dy: pdy || 0 };
 }
 
+export class FullscreenStateController {
+  immersive = false;
+  autoImmersive = false;
+  private suppressedUntilPortrait = false;
+
+  enterManual(): void {
+    this.immersive = true;
+    this.autoImmersive = false;
+    this.suppressedUntilPortrait = false;
+  }
+
+  exitManual(): void {
+    this.immersive = false;
+    this.autoImmersive = false;
+    // Prevent subsequent landscape resize events (fired by exitFullscreen) from trapping Android back in fullscreen
+    this.suppressedUntilPortrait = true;
+  }
+
+  onViewportResize(innerW: number, innerH: number, isDeviceLandscape = innerW > innerH): boolean {
+    const genuineLandscape = isDeviceLandscape && innerW > innerH * 1.15;
+    if (!genuineLandscape) {
+      this.suppressedUntilPortrait = false;
+      if (this.immersive && this.autoImmersive) {
+        this.immersive = false;
+        this.autoImmersive = false;
+      }
+      return this.immersive;
+    }
+
+    if (!this.immersive && !this.suppressedUntilPortrait) {
+      this.immersive = true;
+      this.autoImmersive = true;
+    }
+    return this.immersive;
+  }
+}
+
 /**
  * Manages aspect-ratio-preserving desktop viewport fitting, pinch-to-zoom (1x..4x),
  * pan clamping, and exact inverse mapping from mobile client coordinates (including

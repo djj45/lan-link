@@ -70,16 +70,18 @@
             <div class="screen-hud" id="screen-hud">等待电脑画面…</div>
 
             <div class="screen-float-dock hidden" id="screen-float-dock">
-              <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="全屏控制菜单">
-                ☰
-              </button>
               <div class="float-menu hidden" id="screen-float-menu">
                 <button type="button" class="float-chip" id="btn-float-mode">👆 直点</button>
                 <button type="button" class="float-chip" id="btn-float-kb">⌨️ 键盘</button>
                 <button type="button" class="float-chip hidden" id="btn-float-rotate">↻ 翻转</button>
                 <button type="button" class="float-chip hidden" id="btn-float-zoom-reset">100%</button>
-                <button type="button" class="float-chip danger-chip" id="btn-exit-fullscreen">✕ 退出全屏</button>
               </div>
+              <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="更多工具">
+                ☰
+              </button>
+              <button type="button" class="float-exit-btn" id="btn-exit-fullscreen">
+                ✕ 退出全屏
+              </button>
             </div>
 
             <div class="screen-perm-card hidden" id="screen-perm-card">

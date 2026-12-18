@@ -10,17 +10,31 @@ fn find_node_binary() -> &'static str {
     "node"
 }
 
+fn emit_rerun_recursive(dir: &std::path::Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                emit_rerun_recursive(&path);
+            } else {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=../web/index.html");
     println!("cargo:rerun-if-changed=../web/styles.css");
     println!("cargo:rerun-if-changed=../web/manifest.webmanifest");
-    println!("cargo:rerun-if-changed=../web/src");
     println!("cargo:rerun-if-changed=../scripts/build-web.mjs");
     println!("cargo:rerun-if-changed=native/macos_screen_capture.h");
     println!("cargo:rerun-if-changed=native/macos_screen_capture.m");
 
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    emit_rerun_recursive(&manifest_dir.join("../web/src"));
     let script_path = manifest_dir.join("../scripts/build-web.mjs");
 
     let status = Command::new(find_node_binary())

@@ -5,6 +5,7 @@ import {
   buildNormDragCommand,
   buildNormTapCommand,
   decodeScreenFrame,
+  FullscreenStateController,
   physicalDeltaToLogical,
   resolveEffectiveRotation,
   SCREEN_FRAME_OPCODE,
@@ -100,4 +101,33 @@ test("projects portrait-locked iPhone fullscreen into 90/270-deg landscape and a
 
   // Trackpad movement toward charging port in 90-deg (pdy = +20) maps to desktop rightward dx = +20
   assert.deepEqual(physicalDeltaToLogical(0, 20, 90), { dx: 20, dy: 0 });
+});
+
+test("Android regression: exiting fullscreen while holding phone in landscape must NOT bounce back into fullscreen on resize", () => {
+  const ctrl = new FullscreenStateController();
+
+  // 1. User taps ⛶ 横屏全屏 on Android -> phone locks to landscape (852x393)
+  ctrl.enterManual();
+  assert.equal(ctrl.immersive, true);
+  ctrl.onViewportResize(852, 393, true);
+  assert.equal(ctrl.immersive, true);
+
+  // 2. User taps ✕ 退出全屏 while still holding Android phone horizontally:
+  //    document.exitFullscreen() restores Chrome address bar -> fires window resize (852x325, still landscape!)
+  ctrl.exitManual();
+  assert.equal(ctrl.immersive, false);
+  const afterExitResize = ctrl.onViewportResize(852, 325, true);
+  assert.equal(
+    afterExitResize,
+    false,
+    "resize after manual exit in landscape must NOT trap user back in fullscreen",
+  );
+
+  // 3. Opening Android soft keyboard in portrait shrinks innerHeight (393x310) while device orientation is still portrait (false)
+  const ctrl2 = new FullscreenStateController();
+  assert.equal(
+    ctrl2.onViewportResize(393, 310, false),
+    false,
+    "soft keyboard shrinking portrait height must NOT trigger false landscape fullscreen",
+  );
 });
