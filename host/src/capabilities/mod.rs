@@ -89,13 +89,16 @@ pub trait InputSink {
     fn trigger_system_action(&mut self, action: SystemAction);
 }
 
+use serde::{Deserialize, Serialize};
+
 pub type CommandArgs = BTreeMap<String, String>;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
     pub id: String,
     pub cap: String,
     pub action: String,
+    #[serde(default)]
     pub args: CommandArgs,
 }
 

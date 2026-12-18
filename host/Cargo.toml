@@ -5,3 +5,14 @@ edition = "2021"
 description = "LAN Control desktop host service and capability dispatch core"
 
 [dependencies]
+axum = { version = "0.8", features = ["ws"] }
+getrandom = "0.2"
+if-addrs = "0.13"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.26"

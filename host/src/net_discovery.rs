@@ -28,6 +28,9 @@ const VIRTUAL_INTERFACE_PREFIXES: &[&str] = &[
     "tailscale",
     "wg",
     "zt",
+    "awdl",
+    "llw",
+    "bridge",
 ];
 
 pub fn is_usable_lan_candidate(interface_name: &str, ip: Ipv4Addr) -> bool {
@@ -39,12 +42,17 @@ pub fn is_usable_lan_candidate(interface_name: &str, ip: Ipv4Addr) -> bool {
         return false;
     }
 
-    if ip.is_loopback() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() || ip.is_unspecified() {
+    if ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+    {
         return false;
     }
 
     let octets = ip.octets();
-    // Reject RFC 2544 / common TUN fake-IP range 198.18.0.0/15 and CGNAT/Tailscale 100.64.0.0/10
+    // Reject RFC 2544 / common proxy TUN fake-IP range 198.18.0.0/15 and CGNAT/Tailscale 100.64.0.0/10
     if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
         return false;
     }
@@ -71,5 +79,20 @@ pub fn rank_lan_candidates(candidates: &[NicCandidate]) -> Vec<NicCandidate> {
         .cloned()
         .collect();
     usable.sort_by_key(|c| subnet_priority(c.ip));
+    usable.dedup_by(|a, b| a.ip == b.ip);
     usable
+}
+
+pub fn discover_system_lan_candidates() -> Vec<NicCandidate> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let raw: Vec<NicCandidate> = interfaces
+        .into_iter()
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) => Some(NicCandidate::new(iface.name, v4.ip)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect();
+    rank_lan_candidates(&raw)
 }

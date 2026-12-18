@@ -1,0 +1,262 @@
+:root {
+  color-scheme: dark;
+  --bg: #0d1017;
+  --surface: #171c26;
+  --surface-elevated: #202736;
+  --border: #2c3548;
+  --text: #f3f5f9;
+  --muted: #939db2;
+  --accent: #3b82f6;
+  --accent-active: #2563eb;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+  --err: #ef4444;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--err);
+}
+
+.status-dot.connected {
+  background: var(--ok);
+}
+
+.status-dot.connecting {
+  background: var(--warn);
+}
+
+.latency-pill {
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface-elevated);
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+
+.banner {
+  margin: 8px 12px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #2b1d12;
+  border: 1px solid #7c4a15;
+  color: #fde68a;
+  font-size: 13px;
+}
+
+.banner.hidden {
+  display: none;
+}
+
+.stage {
+  flex: 1;
+  min-height: 0;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+.panel {
+  display: none;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.panel.active {
+  display: flex;
+}
+
+.touchpad-surface {
+  flex: 1;
+  min-height: 220px;
+  touch-action: none;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  text-align: center;
+}
+
+.touchpad-hint {
+  pointer-events: none;
+}
+
+.hint-primary {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.hint-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.mouse-buttons {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 8px;
+}
+
+.mouse-btn,
+.action-btn,
+.key-chip,
+.deck-tile,
+.tab-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 14px 10px;
+  cursor: pointer;
+}
+
+.mouse-btn:active,
+.action-btn:active,
+.key-chip:active,
+.deck-tile:active {
+  background: var(--accent-active);
+  border-color: var(--accent);
+}
+
+.mouse-btn-drag[aria-pressed="true"],
+.mod-chip.active,
+.action-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+#ime-input {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  padding: 10px;
+  font-size: 16px;
+  resize: none;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.ime-actions {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr;
+  gap: 8px;
+}
+
+.key-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+
+.deck-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.deck-tile {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 15px;
+}
+
+.tabbar {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.tab-btn {
+  padding: 11px 8px;
+  font-size: 13px;
+  background: transparent;
+}
+
+.tab-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
