@@ -36,7 +36,7 @@ use crate::peer_hub::{FileShareOrigin, OnlinePeerInfo, PeerBusEvent, PeerHub};
 use crate::transport::Mode;
 use crate::screen_stream::{
     check_screen_capture_permission, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
-    ScreenStreamConfig, ScreenStreamManager,
+    ScreenStreamConfig, ScreenStreamManager, TargetViewport,
 };
 
 macro_rules! web_asset {
@@ -1128,14 +1128,15 @@ impl ScreenSubGuard {
     fn subscribe_or_update(
         &mut self,
         cfg: ScreenStreamConfig,
+        viewport: Option<TargetViewport>,
         rx_slot: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
     ) {
         if !self.subscribed {
-            let rx = self.screen.subscribe(cfg);
+            let rx = self.screen.subscribe_with_viewport(cfg, viewport);
             *rx_slot = Some(rx);
             self.subscribed = true;
         } else {
-            self.screen.reconfigure(cfg);
+            self.screen.reconfigure_with_viewport(cfg, viewport);
         }
     }
 
@@ -1223,27 +1224,6 @@ impl ScreenFlowControl {
             self.pending.drain(..=pos);
         }
     }
-}
-
-fn parse_screen_config(
-    args: &std::collections::BTreeMap<String, String>,
-) -> (ScreenStreamConfig, bool) {
-    let display_index = args
-        .get("display")
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let preset = args
-        .get("preset")
-        .map(|s| ScreenQualityPreset::from_name(s))
-        .unwrap_or(ScreenQualityPreset::Native);
-    let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
-    (
-        ScreenStreamConfig {
-            display_index,
-            preset,
-        },
-        flow_ack,
-    )
 }
 
 async fn wait_for_next_screen_frame(
@@ -1377,11 +1357,14 @@ async fn handle_control_session(
                                     if cmd.cap == "screen" && (cmd.action == "subscribe" || cmd.action == "unsubscribe") {
                                         let mut initial_frame: Option<Arc<ScreenFrame>> = None;
                                         if cmd.action == "subscribe" {
-                                            let (cfg, flow_ack) = parse_screen_config(&cmd.args);
+                                            let was_subscribed = screen_guard.subscribed;
+                                            let (cfg, vp, flow_ack) = ScreenStreamConfig::from_subscribe_args(&cmd.args);
                                             screen_flow.reset(flow_ack, cfg.preset);
-                                            screen_guard.subscribe_or_update(cfg, &mut screen_rx);
-                                            if let Some(rx) = &mut screen_rx {
-                                                initial_frame = rx.borrow_and_update().clone();
+                                            screen_guard.subscribe_or_update(cfg, vp, &mut screen_rx);
+                                            if !was_subscribed {
+                                                if let Some(rx) = &mut screen_rx {
+                                                    initial_frame = rx.borrow_and_update().clone();
+                                                }
                                             }
                                         } else {
                                             screen_flow.reset(false, ScreenQualityPreset::Native);

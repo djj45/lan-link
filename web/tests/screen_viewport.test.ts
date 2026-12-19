@@ -177,6 +177,19 @@ test("screen subscribe enables ack flow control and decoder acks active frames o
     action: "subscribe",
     args: { preset: "native", display: "1", flow: "ack" },
   });
+  assert.deepEqual(
+    buildScreenSubscribeCommand("s2", "native", 0, {
+      width: 2800,
+      height: 1840,
+      stretch: true,
+    }),
+    {
+      id: "s2",
+      cap: "screen",
+      action: "subscribe",
+      args: { preset: "native", display: "0", flow: "ack", vw: "2800", vh: "1840", fit: "stretch" },
+    },
+  );
 
   const { ScreenDecoder } = await import("../src/capabilities/screen.ts");
   const acked: number[] = [];
@@ -332,6 +345,12 @@ test("auto-reveals bottom input bar on desktop caret and pans viewport immediate
   assert.equal(vv.update(1120, 736, 0, 0, 1120, 736, false, 0).keyboardOpen, false);
   // Desktop window resized vertically without focused input -> NOT a soft keyboard
   assert.equal(vv.update(1120, 600, 0, 0, 1120, 600, false, 100).keyboardOpen, false);
+  // Regression: entering fullscreen (1244x818) then exiting fullscreen (1244x708, -110px from Edge tab/URL bar)
+  // must NEVER mistake browser chrome restoration for a soft keyboard or hide `.tabbar`!
+  vv.resetBaseline();
+  assert.equal(vv.update(1244, 818, 0, 0, 1244, 818, false, 150).keyboardOpen, false);
+  assert.equal(vv.update(1244, 708, 0, 0, 1244, 708, false, 180).keyboardOpen, false);
+  vv.resetBaseline();
   // Restore full tablet height, then user taps input and soft keyboard opens in Fullscreen (layoutH=736, vvHeight=360)
   vv.update(1120, 736, 0, 0, 1120, 736, false, 200);
   assert.equal(vv.update(1120, 736, 0, 0, 1120, 360, true, 260).keyboardOpen, true);

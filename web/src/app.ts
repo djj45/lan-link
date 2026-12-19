@@ -76,6 +76,7 @@ import {
   type ScreenInputController,
   type ScreenQualityName,
   type ScreenRotationDeg,
+  type ScreenTargetViewport,
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
 
@@ -151,7 +152,10 @@ class LanControlApp {
   private readonly screenPermCard = document.getElementById("screen-perm-card")!;
   private readonly screenDispBtn = document.getElementById("btn-screen-display")!;
   private readonly screenView = new ScreenCanvasView(() => {
-    if (this.activePanelId === "screen") this.scheduleScreenRedraw();
+    if (this.activePanelId === "screen") {
+      this.scheduleScreenRedraw();
+      this.syncLiveScreenViewport(false);
+    }
   });
   private readonly screenDecoder = new ScreenDecoder(
     (frame, image) => this.showScreenFrame(frame, image),
@@ -160,6 +164,8 @@ class LanControlApp {
   );
   private readonly fsCtrl = new FullscreenStateController();
   private screenInputCtrl: ScreenInputController | null = null;
+  private viewportSubTimer: number | null = null;
+  private lastSubSignature = "";
   private pushedFullscreenHistory = false;
   private preferredPortraitRot: 90 | 270 = 90;
 
@@ -412,6 +418,11 @@ class LanControlApp {
       this.ws = null;
       this.wsCipher = null;
       this.currentSession = null;
+      this.lastSubSignature = "";
+      if (this.viewportSubTimer !== null) {
+        window.clearTimeout(this.viewportSubTimer);
+        this.viewportSubTimer = null;
+      }
       this.clearScreenFrame();
       this.pendingReplies.clear();
       this.dragLocked = false;
@@ -547,7 +558,53 @@ class LanControlApp {
     });
   }
 
+  private currentTargetViewport(): ScreenTargetViewport | undefined {
+    return this.screenView.getTargetViewport(
+      this.screenQuality,
+      this.screenTransform,
+      (w, h) => this.currentScreenRotation(w, h),
+    );
+  }
+
+  private formatSubSignature(vp?: ScreenTargetViewport): string {
+    return `${this.screenDisplayIdx}:${this.screenQuality}:${
+      vp ? `${vp.width}x${vp.height}:${vp.stretch ? 1 : 0}` : "full"
+    }`;
+  }
+
+  private syncLiveScreenViewport(immediate = false): void {
+    if (this.viewportSubTimer !== null) {
+      window.clearTimeout(this.viewportSubTimer);
+      this.viewportSubTimer = null;
+    }
+    if (this.activePanelId !== "screen" || this.currentSession?.access !== "control") {
+      return;
+    }
+    const run = () => {
+      this.viewportSubTimer = null;
+      if (this.activePanelId !== "screen" || this.currentSession?.access !== "control") return;
+      const vp = this.currentTargetViewport();
+      const sig = this.formatSubSignature(vp);
+      if (sig === this.lastSubSignature) return;
+      this.lastSubSignature = sig;
+      this.sendCommand(
+        buildScreenSubscribeCommand(
+          this.nextReqId(),
+          this.screenQuality,
+          this.screenDisplayIdx,
+          vp,
+        ),
+      );
+    };
+    if (immediate) run();
+    else this.viewportSubTimer = window.setTimeout(run, 140);
+  }
+
   private syncScreenSubscription(subscribe: boolean): void {
+    if (this.viewportSubTimer !== null) {
+      window.clearTimeout(this.viewportSubTimer);
+      this.viewportSubTimer = null;
+    }
     this.clearScreenFrame();
     this.frameCounter = 0;
     this.measuredFps = 0;
@@ -556,14 +613,19 @@ class LanControlApp {
     const permCard = this.screenPermCard;
     const hud = this.screenHud;
     if (!subscribe) {
+      this.lastSubSignature = "";
       this.sendCommand(buildScreenUnsubscribeCommand(this.nextReqId()));
       return;
     }
     hud.textContent = "正在连接加密桌面画面流…";
+    this.screenView.refreshSize();
+    const vp = this.currentTargetViewport();
+    this.lastSubSignature = this.formatSubSignature(vp);
     const cmd = buildScreenSubscribeCommand(
       this.nextReqId(),
       this.screenQuality,
       this.screenDisplayIdx,
+      vp,
     );
     this.pendingReplies.set(cmd.id, (data, ok) => {
       if (!ok || !data) return;
@@ -711,8 +773,10 @@ class LanControlApp {
     }
 
     window.setTimeout(() => {
+      this.screenInputCtrl?.onFullscreenTransition();
       this.screenView.refreshSize();
       this.redrawScreenCanvas();
+      this.syncLiveScreenViewport(false);
     }, 30);
   }
 
@@ -740,10 +804,13 @@ class LanControlApp {
       // Ignore
     }
 
+    this.screenInputCtrl?.onFullscreenTransition();
     window.setTimeout(() => {
+      this.screenInputCtrl?.onFullscreenTransition();
       this.screenView.refreshSize();
       this.redrawScreenCanvas();
-    }, 30);
+      this.syncLiveScreenViewport(false);
+    }, 60);
   }
 
   private redrawScreenCanvas(): void {
@@ -799,6 +866,7 @@ class LanControlApp {
         }
       }
       this.redrawScreenCanvas();
+      this.syncLiveScreenViewport(false);
     };
 
     this.screenInputCtrl = bindScreenInputViewport({
@@ -820,6 +888,7 @@ class LanControlApp {
       window.setTimeout(() => this.screenInputCtrl?.syncViewport(), 80);
     });
     document.addEventListener("fullscreenchange", () => {
+      this.screenInputCtrl?.onFullscreenTransition();
       if (!document.fullscreenElement && this.fsCtrl.immersive) {
         this.exitScreenFullscreen();
       }
@@ -859,6 +928,7 @@ class LanControlApp {
       this.screenView.syncScaleButton(this.screenTransform);
       this.updateScreenHudText();
       this.redrawScreenCanvas();
+      this.syncLiveScreenViewport(true);
     };
 
     this.screenView.syncScaleButton(this.screenTransform);
@@ -968,7 +1038,7 @@ class LanControlApp {
       renderQualityOptions();
       closeQualityPopover();
       if (changed) {
-        this.syncScreenSubscription(true);
+        this.syncLiveScreenViewport(true);
       }
     });
     document.addEventListener("pointerdown", (ev) => {
@@ -1070,6 +1140,7 @@ class LanControlApp {
           );
           this.updateScreenHudText();
           this.redrawScreenCanvas();
+          this.syncLiveScreenViewport(false);
         }
       }
     };

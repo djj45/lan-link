@@ -22,26 +22,26 @@ use windows_sys::Win32::{
 
 use self::dxgi::{DxgiCapture, DxgiError, DxgiStep};
 use super::{
-    LogicalDisplayRect, ScreenFrame, ScreenQualityPreset, ScreenStreamConfig, SharedCaptureContext,
+    CapturePlan, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset, SharedCaptureContext,
 };
 use crate::windows_desktop::interactive;
 
-const LARGE_FRAME_PIXELS: usize = 3_700_000; // > 2560x1440 (e.g. 4K)
+const LARGE_FRAME_PIXELS: usize = 5_000_000; // > ~2880x1700 (e.g. full 4K 3840x2160)
 const MEDIUM_FRAME_PIXELS: usize = 2_500_000; // > 1920x1080 (e.g. 2.5K)
+const NATIVE_SETTLED_JPEG_QUALITY: u8 = 97;
 const SETTLE_DELAY: Duration = Duration::from_millis(150);
 const DXGI_RETRY_BACKOFF: Duration = Duration::from_secs(3);
 const ENCODE_WORKERS: usize = 2;
 const MAX_RECYCLED_BUFFERS: usize = 3;
 
-/// Target capture frame rate on Windows DXGI. Lower resolutions unlock full
-/// 60 fps instead of the conservative macOS defaults while WebSocket ack
-/// backpressure adapts smoothly to the phone and Wi-Fi link.
+/// Target capture frame rate on Windows DXGI. All presets unlock up to 60 fps
+/// while WebSocket ack backpressure adapts smoothly to the client and Wi-Fi link.
 pub(crate) fn windows_target_fps(preset: ScreenQualityPreset) -> u32 {
     match preset {
-        ScreenQualityPreset::Eco => 60,
-        ScreenQualityPreset::Balanced => 60,
-        ScreenQualityPreset::Hd => 60,
-        ScreenQualityPreset::Native => 45,
+        ScreenQualityPreset::Eco
+        | ScreenQualityPreset::Balanced
+        | ScreenQualityPreset::Hd
+        | ScreenQualityPreset::Native => 60,
     }
 }
 
@@ -80,7 +80,9 @@ pub(crate) fn windows_jpeg_params(
     let pixels = usize::from(size.0) * usize::from(size.1);
     match preset {
         ScreenQualityPreset::Native => match motion {
-            FrameMotion::Settled | FrameMotion::Minor => (base, SamplingFactor::R_4_4_4),
+            FrameMotion::Settled | FrameMotion::Minor => {
+                (NATIVE_SETTLED_JPEG_QUALITY, SamplingFactor::R_4_4_4)
+            }
             FrameMotion::Major => {
                 let q = if pixels > LARGE_FRAME_PIXELS {
                     base.min(84)
@@ -289,7 +291,8 @@ impl Surface {
             if surface.previous.is_null() {
                 return None;
             }
-            SetStretchBltMode(dc, COLORONCOLOR);
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
             Some(surface)
         }
     }
@@ -619,15 +622,22 @@ fn publish_frame(ctx: &SharedCaptureContext, frame: ScreenFrame) {
 }
 
 pub(super) struct Worker {
+    plan: Arc<Mutex<CapturePlan>>,
     stop: mpsc::Sender<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Worker {
-    pub(super) fn start(config: ScreenStreamConfig, ctx: SharedCaptureContext) -> Option<Self> {
+    pub(super) fn update_plan(&self, next: CapturePlan) {
+        if let Ok(mut guard) = self.plan.lock() {
+            *guard = next;
+        }
+    }
+
+    pub(super) fn start(initial_plan: CapturePlan, ctx: SharedCaptureContext) -> Option<Self> {
         let (stop, cancelled) = mpsc::channel();
-        let fps = windows_target_fps(config.preset);
-        let pace_interval = pace_interval_for(fps);
+        let plan = Arc::new(Mutex::new(initial_plan));
+        let worker_plan = plan.clone();
         let ctx = Arc::new(ctx);
         let thread = thread::Builder::new()
             .name("windows-screen".into())
@@ -640,6 +650,7 @@ impl Worker {
 
                 let mut active_rect: Option<SysRect> = None;
                 let mut active_size: Option<(u16, u16)> = None;
+                let mut active_preset: Option<ScreenQualityPreset> = None;
                 let mut sent_initial_fallback = false;
                 let mut next_capture_at: Option<Instant> = None;
                 let mut pending_settle_at: Option<Instant> = None;
@@ -649,6 +660,10 @@ impl Worker {
                     if cancelled.try_recv().is_ok() {
                         break;
                     }
+                    let current_plan = *worker_plan.lock().expect("capture plan lock");
+                    let config = current_plan.config;
+                    let pace_interval = pace_interval_for(windows_target_fps(config.preset));
+
                     let target = if interactive() {
                         let all = monitors();
                         if all.is_empty() {
@@ -658,7 +673,12 @@ impl Worker {
                             let r = all[idx].rcMonitor;
                             config
                                 .preset
-                                .output_size(r.right - r.left, r.bottom - r.top)
+                                .output_size_for_viewport(
+                                    r.right - r.left,
+                                    r.bottom - r.top,
+                                    current_plan.viewport,
+                                    current_plan.subscribers,
+                                )
                                 .map(|size| (idx as u8, all.len() as u8, r, size))
                         }
                     } else {
@@ -674,6 +694,7 @@ impl Worker {
                         last_gdi_hash = None;
                         active_rect = None;
                         active_size = None;
+                        active_preset = None;
                         sent_initial_fallback = false;
                         next_capture_at = None;
                         pending_settle_at = None;
@@ -690,9 +711,12 @@ impl Worker {
                         continue;
                     };
 
-                    let topology_changed = active_rect.is_none_or(|prev| !rect_eq(prev, r))
-                        || active_size != Some(size);
-                    if topology_changed {
+                    let rect_changed = active_rect.is_none_or(|prev| !rect_eq(prev, r));
+                    let size_changed = active_size != Some(size);
+                    let preset_changed = active_preset != Some(config.preset);
+                    let logical_rect = logical_rect_from(r);
+
+                    if rect_changed {
                         pool.invalidate();
                         dxgi = None;
                         gdi = None;
@@ -702,6 +726,48 @@ impl Worker {
                         pending_settle_at = None;
                         active_rect = Some(r);
                         active_size = Some(size);
+                        active_preset = Some(config.preset);
+                    } else if size_changed || preset_changed {
+                        pool.invalidate();
+                        gdi = None;
+                        last_gdi_hash = None;
+                        next_capture_at = None;
+                        pending_settle_at = None;
+                        active_size = Some(size);
+                        active_preset = Some(config.preset);
+
+                        if let Some(cap) = dxgi.as_mut() {
+                            let rescaled = if size_changed {
+                                cap.retarget_size(size)
+                            } else {
+                                Ok(cap.has_desktop())
+                            };
+                            match rescaled {
+                                Ok(true) => {
+                                    let params = windows_jpeg_params(
+                                        config.preset,
+                                        size,
+                                        FrameMotion::Settled,
+                                    );
+                                    pool.submit(
+                                        (disp_idx, disp_count),
+                                        logical_rect,
+                                        size,
+                                        params,
+                                        cap.pixels(),
+                                    );
+                                }
+                                Ok(false) => {
+                                    sent_initial_fallback = false;
+                                }
+                                Err(_) => {
+                                    dxgi = None;
+                                    sent_initial_fallback = false;
+                                }
+                            }
+                        } else {
+                            sent_initial_fallback = false;
+                        }
                     }
 
                     if dxgi.is_none() && Instant::now() >= dxgi_retry_after {
@@ -722,8 +788,6 @@ impl Worker {
                             }
                         }
                     }
-
-                    let logical_rect = logical_rect_from(r);
 
                     if let Some(cap) = dxgi.as_mut() {
                         if let Some(at) = next_capture_at {
@@ -881,6 +945,7 @@ impl Worker {
             })
             .ok()?;
         Some(Self {
+            plan,
             stop,
             thread: Some(thread),
         })
@@ -908,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             windows_jpeg_params(ScreenQualityPreset::Native, (3840, 2160), FrameMotion::Minor),
-            (92, SamplingFactor::R_4_4_4)
+            (97, SamplingFactor::R_4_4_4)
         );
         assert_eq!(
             windows_jpeg_params(
@@ -916,7 +981,11 @@ mod tests {
                 (3840, 2160),
                 FrameMotion::Settled
             ),
-            (92, SamplingFactor::R_4_4_4)
+            (97, SamplingFactor::R_4_4_4)
+        );
+        assert_eq!(
+            windows_jpeg_params(ScreenQualityPreset::Native, (2800, 1575), FrameMotion::Major),
+            (88, SamplingFactor::F_2_1)
         );
         assert!(needs_settle_after(
             ScreenQualityPreset::Native,

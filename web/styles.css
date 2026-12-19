@@ -39,10 +39,7 @@ body {
 
 .shell {
   position: fixed;
-  top: var(--vv-top, 0px);
-  left: var(--vv-left, 0px);
-  width: var(--vv-width, 100%);
-  height: var(--vv-height, 100dvh);
+  inset: 0;
   display: flex;
   flex-direction: column;
   padding-top: env(safe-area-inset-top, 0px);
@@ -50,6 +47,11 @@ body {
 }
 
 body.kb-open .shell {
+  inset: auto;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-width, 100%);
+  height: var(--vv-height, 100dvh);
   padding-bottom: 0;
 }
 
@@ -882,15 +884,20 @@ body.screen-immersive .stage {
 
 body.screen-immersive #panel-screen {
   position: fixed;
-  top: var(--vv-top, 0px);
-  left: var(--vv-left, 0px);
-  width: var(--vv-width, 100vw);
-  height: var(--vv-height, 100dvh);
+  inset: 0;
   z-index: 60;
   padding: 0 !important;
   margin: 0 !important;
   gap: 0 !important;
   background: #06080c;
+}
+
+body.screen-immersive.kb-open #panel-screen {
+  inset: auto;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-width, 100vw);
+  height: var(--vv-height, 100dvh);
 }
 
 body.screen-immersive .screen-stage {

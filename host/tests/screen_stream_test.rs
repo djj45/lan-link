@@ -75,6 +75,36 @@ fn scales_windows_displays_without_upscaling_or_overflow() {
     assert_eq!(Native.output_size(4320, 7680), Some((2304, 4096)));
     assert_eq!(Native.output_size(0, 1080), None);
     assert_eq!(Native.output_size(1920, -1), None);
+
+    // Exact 1:1 physical viewport delivery for 2800x1840 tablet viewing a 3840x2160 4K desktop:
+    use lan_control_host::screen_stream::TargetViewport;
+    let fit_vp = Some(TargetViewport {
+        width: 2800,
+        height: 1840,
+        stretch: false,
+    });
+    assert_eq!(
+        Native.output_size_for_viewport(3840, 2160, fit_vp, 1),
+        Some((2800, 1575))
+    );
+    let stretch_vp = Some(TargetViewport {
+        width: 2800,
+        height: 1840,
+        stretch: true,
+    });
+    assert_eq!(
+        Native.output_size_for_viewport(3840, 2160, stretch_vp, 1),
+        Some((2800, 1840))
+    );
+    // Multi-subscriber sessions or smaller 1080p monitors never upscale or distort:
+    assert_eq!(
+        Native.output_size_for_viewport(3840, 2160, stretch_vp, 2),
+        Some((3840, 2160))
+    );
+    assert_eq!(
+        Native.output_size_for_viewport(1920, 1080, stretch_vp, 1),
+        Some((1920, 1080))
+    );
 }
 
 #[cfg(windows)]

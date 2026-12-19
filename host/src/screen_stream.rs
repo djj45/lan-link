@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod windows;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,6 +37,13 @@ pub enum ScreenQualityPreset {
     Native,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetViewport {
+    pub width: u16,
+    pub height: u16,
+    pub stretch: bool,
+}
+
 impl ScreenQualityPreset {
     pub fn from_name(name: &str) -> Self {
         match name.to_ascii_lowercase().as_str() {
@@ -63,6 +71,41 @@ impl ScreenQualityPreset {
         ))
     }
 
+    /// Computes exact target pixel dimensions for single-subscriber high-DPI tablets/phones
+    /// so the Host GPU Catmull-Rom + CAS shader outputs 1:1 device pixels without browser blur,
+    /// while never upscaling beyond the native monitor resolution.
+    pub fn output_size_for_viewport(
+        self,
+        width: i32,
+        height: i32,
+        viewport: Option<TargetViewport>,
+        subscribers: usize,
+    ) -> Option<(u16, u16)> {
+        let base = self.output_size(width, height)?;
+        if self != Self::Native || subscribers > 1 {
+            return Some(base);
+        }
+        let Some(vp) = viewport else {
+            return Some(base);
+        };
+        if vp.width < 320 || vp.height < 240 {
+            return Some(base);
+        }
+        if vp.stretch {
+            if vp.width <= base.0 && vp.height <= base.1 {
+                return Some((vp.width, vp.height));
+            }
+            return Some(base);
+        }
+        let scale = 1.0_f64
+            .min(f64::from(vp.width) / f64::from(base.0))
+            .min(f64::from(vp.height) / f64::from(base.1));
+        Some((
+            (f64::from(base.0) * scale).round().max(1.0) as u16,
+            (f64::from(base.1) * scale).round().max(1.0) as u16,
+        ))
+    }
+
     /// Returns `(max_width, target_fps, jpeg_quality)`. `max_width == 0` captures 1:1 native Retina pixels.
     pub fn params(self) -> (u32, u32, f32) {
         match self {
@@ -87,6 +130,55 @@ impl Default for ScreenStreamConfig {
             preset: ScreenQualityPreset::Native,
         }
     }
+}
+
+impl ScreenStreamConfig {
+    pub fn from_subscribe_args(
+        args: &BTreeMap<String, String>,
+    ) -> (Self, Option<TargetViewport>, bool) {
+        let display_index = args
+            .get("display")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let preset = args
+            .get("preset")
+            .map(|s| ScreenQualityPreset::from_name(s))
+            .unwrap_or(ScreenQualityPreset::Native);
+        let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
+        let vw = args
+            .get("vw")
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&v| (320..=4096).contains(&v));
+        let vh = args
+            .get("vh")
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&v| (240..=4096).contains(&v));
+        let stretch = args.get("fit").is_some_and(|v| v == "stretch");
+        let viewport = match (vw, vh) {
+            (Some(width), Some(height)) => Some(TargetViewport {
+                width,
+                height,
+                stretch,
+            }),
+            _ => None,
+        };
+        (
+            Self {
+                display_index,
+                preset,
+            },
+            viewport,
+            flow_ack,
+        )
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapturePlan {
+    pub config: ScreenStreamConfig,
+    pub viewport: Option<TargetViewport>,
+    pub subscribers: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -210,7 +302,7 @@ struct SharedCaptureContext {
 
 struct NativeCaptureSession {
     #[cfg(windows)]
-    _worker: windows::Worker,
+    worker: windows::Worker,
     #[cfg(target_os = "macos")]
     raw_handle: *mut std::ffi::c_void,
     #[cfg(target_os = "macos")]
@@ -276,6 +368,7 @@ extern "C" fn on_macos_frame(
 struct ManagerState {
     subscribers: usize,
     config: ScreenStreamConfig,
+    viewport: Option<TargetViewport>,
     session: Option<NativeCaptureSession>,
 }
 
@@ -298,6 +391,7 @@ impl ScreenStreamManager {
             state: Mutex::new(ManagerState {
                 subscribers: 0,
                 config: ScreenStreamConfig::default(),
+                viewport: None,
                 session: None,
             }),
             test_mode: false,
@@ -315,26 +409,70 @@ impl ScreenStreamManager {
         &self,
         config: ScreenStreamConfig,
     ) -> watch::Receiver<Option<Arc<ScreenFrame>>> {
+        self.subscribe_with_viewport(config, None)
+    }
+
+    pub fn subscribe_with_viewport(
+        &self,
+        config: ScreenStreamConfig,
+        viewport: Option<TargetViewport>,
+    ) -> watch::Receiver<Option<Arc<ScreenFrame>>> {
         let mut guard = self.state.lock().expect("screen manager lock");
         guard.subscribers += 1;
-        let need_restart = (!self.test_mode && guard.session.is_none()) || guard.config != config;
+        let prev_display = guard.config.display_index;
+        let changed = guard.config != config || guard.viewport != viewport;
         guard.config = config;
-        if need_restart {
-            self.restart(&mut guard, config);
+        guard.viewport = viewport;
+
+        if !self.test_mode && guard.session.is_none() {
+            self.restart(&mut guard);
+        } else if changed {
+            self.apply_config_update(&mut guard, prev_display != config.display_index);
+        } else {
+            self.sync_live_worker_plan(&guard);
         }
         self.watch_rx.clone()
     }
 
     pub fn reconfigure(&self, config: ScreenStreamConfig) {
+        self.reconfigure_with_viewport(config, None);
+    }
+
+    pub fn reconfigure_with_viewport(
+        &self,
+        config: ScreenStreamConfig,
+        viewport: Option<TargetViewport>,
+    ) {
         let mut guard = self.state.lock().expect("screen manager lock");
-        if guard.subscribers == 0
-            || (guard.config == config && (self.test_mode || guard.session.is_some()))
-        {
-            guard.config = config;
+        let prev_display = guard.config.display_index;
+        let same = guard.config == config && guard.viewport == viewport;
+        guard.config = config;
+        guard.viewport = viewport;
+        if guard.subscribers == 0 || (same && (self.test_mode || guard.session.is_some())) {
             return;
         }
-        guard.config = config;
-        self.restart(&mut guard, config);
+        self.apply_config_update(&mut guard, prev_display != config.display_index);
+    }
+
+    fn sync_live_worker_plan(&self, state: &ManagerState) -> bool {
+        #[cfg(windows)]
+        if let Some(session) = &state.session {
+            session.worker.update_plan(CapturePlan {
+                config: state.config,
+                viewport: state.viewport,
+                subscribers: state.subscribers,
+            });
+            return true;
+        }
+        let _ = state;
+        false
+    }
+
+    fn apply_config_update(&self, state: &mut ManagerState, display_changed: bool) {
+        if !display_changed && self.sync_live_worker_plan(state) {
+            return;
+        }
+        self.restart(state);
     }
 
     fn clear_frame(&self) {
@@ -345,11 +483,12 @@ impl ScreenStreamManager {
         }
     }
 
-    fn restart(&self, state: &mut ManagerState, config: ScreenStreamConfig) {
+    fn restart(&self, state: &mut ManagerState) {
         state.session = None;
         self.clear_frame();
         if !self.test_mode {
-            state.session = self.start_native_session(config);
+            state.session =
+                self.start_native_session(state.config, state.viewport, state.subscribers);
         }
     }
 
@@ -357,8 +496,11 @@ impl ScreenStreamManager {
         let mut guard = self.state.lock().expect("screen manager lock");
         guard.subscribers = guard.subscribers.saturating_sub(1);
         if guard.subscribers == 0 {
+            guard.viewport = None;
             guard.session = None;
             self.clear_frame();
+        } else {
+            self.sync_live_worker_plan(&guard);
         }
     }
 
@@ -381,9 +523,15 @@ impl ScreenStreamManager {
         let _ = self.watch_tx.send_replace(Some(Arc::new(frame)));
     }
 
-    fn start_native_session(&self, config: ScreenStreamConfig) -> Option<NativeCaptureSession> {
+    fn start_native_session(
+        &self,
+        config: ScreenStreamConfig,
+        viewport: Option<TargetViewport>,
+        subscribers: usize,
+    ) -> Option<NativeCaptureSession> {
         #[cfg(target_os = "macos")]
         {
+            let _ = (viewport, subscribers);
             let (max_width, fps, quality) = config.preset.params();
             let ctx = Box::new(SharedCaptureContext {
                 watch_tx: self.watch_tx.clone(),
@@ -419,13 +567,18 @@ impl ScreenStreamManager {
                 active_rect: self.active_rect.clone(),
                 seq: AtomicU32::new(0),
             };
+            let plan = CapturePlan {
+                config,
+                viewport,
+                subscribers,
+            };
             Some(NativeCaptureSession {
-                _worker: windows::Worker::start(config, context)?,
+                worker: windows::Worker::start(plan, context)?,
             })
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         {
-            let _ = config;
+            let _ = (config, viewport, subscribers);
             None
         }
     }

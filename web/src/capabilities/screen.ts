@@ -15,11 +15,17 @@ export interface ScreenQualityOption {
 }
 
 export const SCREEN_QUALITY_OPTIONS: readonly ScreenQualityOption[] = [
-  { key: "native", label: "原生超清", detail: "原生 4:4:4 · 锐利文字" },
+  { key: "native", label: "原生超清", detail: "点对点 CAS 锐化 · 4:4:4" },
   { key: "hd", label: "高清 2.5K", detail: "2560P · 60fps" },
   { key: "balanced", label: "流畅 1080P", detail: "1920P · 60fps" },
   { key: "eco", label: "极速 720P", detail: "1280P · 60fps" },
 ] as const;
+
+export interface ScreenTargetViewport {
+  width: number;
+  height: number;
+  stretch: boolean;
+}
 
 export interface DecodedScreenFrame {
   displayIndex: number;
@@ -56,12 +62,25 @@ export function buildScreenSubscribeCommand(
   reqId: string,
   preset: ScreenQualityName = "native",
   displayIndex = 0,
+  targetViewport?: ScreenTargetViewport,
 ): CommandEnvelope {
-  return createCommand(reqId, "screen", "subscribe", {
+  const args: Record<string, string> = {
     preset,
     display: String(displayIndex),
     flow: "ack",
-  });
+  };
+  if (
+    targetViewport &&
+    targetViewport.width >= 320 &&
+    targetViewport.height >= 240
+  ) {
+    args.vw = String(Math.round(targetViewport.width));
+    args.vh = String(Math.round(targetViewport.height));
+    if (targetViewport.stretch) {
+      args.fit = "stretch";
+    }
+  }
+  return createCommand(reqId, "screen", "subscribe", args);
 }
 
 export function buildScreenUnsubscribeCommand(reqId: string): CommandEnvelope {
@@ -151,6 +170,13 @@ export class VisualViewportTracker {
   private wasKeyboardOpen = false;
   private blurHoldUntilMs = -1;
 
+  resetBaseline(): void {
+    this.baselineW = 0;
+    this.baselineH = 0;
+    this.wasKeyboardOpen = false;
+    this.blurHoldUntilMs = -1;
+  }
+
   update(
     layoutW: number,
     layoutH: number,
@@ -188,7 +214,11 @@ export class VisualViewportTracker {
       this.baselineH = maxH;
     }
 
-    const keyboardOpen = this.baselineH - safeH >= 90;
+    // Never infer a soft keyboard unless an editable input is focused or was just blurred
+    // while the keyboard was open; browser fullscreen exit (restoring tab/address bars) can
+    // shrink viewport height by 100-130px without any virtual keyboard involvement.
+    const keyboardActiveContext = textInputFocused || this.wasKeyboardOpen;
+    const keyboardOpen = keyboardActiveContext && this.baselineH - safeH >= 90;
     if (keyboardOpen) {
       this.wasKeyboardOpen = true;
     } else if (!textInputFocused) {
@@ -927,6 +957,8 @@ export class ScreenCanvasView {
   private cssH = 0;
   private devW = 0;
   private devH = 0;
+  private unobstructedDevW = 0;
+  private unobstructedDevH = 0;
   private observedDevW = 0;
   private observedDevH = 0;
   private lastRotStr = "";
@@ -992,7 +1024,38 @@ export class ScreenCanvasView {
       );
       this.devW = resolved.devW;
       this.devH = resolved.devH;
+      if (!document.body.classList.contains("kb-open")) {
+        this.unobstructedDevW = resolved.devW;
+        this.unobstructedDevH = resolved.devH;
+      }
     }
+  }
+
+  getTargetViewport(
+    preset: ScreenQualityName,
+    transform: ScreenViewportTransform,
+    resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
+  ): ScreenTargetViewport | undefined {
+    if (preset !== "native" || transform.zoom > 1.06) {
+      return undefined;
+    }
+    if (this.cssW <= 0 || this.cssH <= 0) {
+      this.refreshSize();
+    }
+    const baseDevW =
+      transform.keyboardOpen && this.unobstructedDevW > 0 ? this.unobstructedDevW : this.devW;
+    const baseDevH =
+      transform.keyboardOpen && this.unobstructedDevH > 0 ? this.unobstructedDevH : this.devH;
+    if (baseDevW < 320 || baseDevH < 240) {
+      return undefined;
+    }
+    const rot = resolveRot(this.cssW, this.cssH);
+    const logicalDev = toLogicalViewportSize(baseDevW, baseDevH, rot);
+    return {
+      width: logicalDev.width,
+      height: logicalDev.height,
+      stretch: transform.stretchFill,
+    };
   }
 
   schedule(drawNow: () => void): void {
@@ -1091,6 +1154,15 @@ export class ScreenCanvasView {
       devLogical.width,
       devLogical.height,
     );
+    if (
+      Math.abs(devRect.width - frameW) <= 1 &&
+      Math.abs(devRect.height - frameH) <= 1
+    ) {
+      devRect.left += Math.trunc((devRect.width - frameW) / 2);
+      devRect.top += Math.trunc((devRect.height - frameH) / 2);
+      devRect.width = frameW;
+      devRect.height = frameH;
+    }
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     const exactOneToOne = devRect.width === frameW && devRect.height === frameH;
@@ -1143,6 +1215,7 @@ export interface ScreenInputController {
   isEditableFocused: () => boolean;
   isKeyboardOpen: () => boolean;
   syncViewport: () => void;
+  onFullscreenTransition: () => void;
 }
 
 export interface BindScreenInputOptions {
@@ -1212,10 +1285,17 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
     );
 
     const rootStyle = document.documentElement.style;
-    rootStyle.setProperty("--vv-left", `${snap.vvLeft}px`);
-    rootStyle.setProperty("--vv-top", `${snap.vvTop}px`);
-    rootStyle.setProperty("--vv-width", `${snap.vvWidth}px`);
-    rootStyle.setProperty("--vv-height", `${snap.vvHeight}px`);
+    if (snap.keyboardOpen) {
+      rootStyle.setProperty("--vv-left", `${snap.vvLeft}px`);
+      rootStyle.setProperty("--vv-top", `${snap.vvTop}px`);
+      rootStyle.setProperty("--vv-width", `${snap.vvWidth}px`);
+      rootStyle.setProperty("--vv-height", `${snap.vvHeight}px`);
+    } else {
+      rootStyle.removeProperty("--vv-left");
+      rootStyle.removeProperty("--vv-top");
+      rootStyle.removeProperty("--vv-width");
+      rootStyle.removeProperty("--vv-height");
+    }
     document.body.classList.toggle("kb-open", snap.keyboardOpen);
 
     if (window.scrollX !== 0 || window.scrollY !== 0) {
@@ -1358,6 +1438,12 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
     }, 55);
   };
 
+  const onFullscreenTransition = (): void => {
+    vvTracker.resetBaseline();
+    syncViewport();
+    scheduleBurstSync();
+  };
+
   syncViewport();
 
   return {
@@ -1366,5 +1452,6 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
     isEditableFocused,
     isKeyboardOpen: () => lastKeyboardOpen,
     syncViewport,
+    onFullscreenTransition,
   };
 }

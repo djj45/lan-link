@@ -56,13 +56,95 @@ VSOut vs_main(uint id : SV_VertexID) {
 }
 Texture2D src_tex : register(t0);
 SamplerState lin_samp : register(s0);
+
 float4 ps_main(VSOut i) : SV_Target {
-    float2 d = 0.25 * float2(ddx(i.uv.x), ddy(i.uv.y));
-    float4 c = src_tex.SampleLevel(lin_samp, i.uv + float2(-d.x, -d.y), 0)
-             + src_tex.SampleLevel(lin_samp, i.uv + float2( d.x, -d.y), 0)
-             + src_tex.SampleLevel(lin_samp, i.uv + float2(-d.x,  d.y), 0)
-             + src_tex.SampleLevel(lin_samp, i.uv + float2( d.x,  d.y), 0);
-    return c * 0.25;
+    uint sw_u = 1;
+    uint sh_u = 1;
+    src_tex.GetDimensions(sw_u, sh_u);
+    float2 src_size = float2((float)sw_u, (float)sh_u);
+    float2 inv_src = 1.0 / src_size;
+    float2 duv = float2(abs(ddx(i.uv.x)), abs(ddy(i.uv.y)));
+    float2 ratio = src_size * duv;
+
+    // For >= 2x downscales (1080p Balanced / 720p Eco on 4K), integrate the full
+    // 4x4 texel footprint with supersampled bilinear taps to prevent aliasing.
+    if (max(ratio.x, ratio.y) >= 1.95) {
+        float2 d = 0.25 * duv;
+        float3 box_avg = (
+            src_tex.SampleLevel(lin_samp, i.uv + float2(-d.x, -d.y), 0).rgb +
+            src_tex.SampleLevel(lin_samp, i.uv + float2( d.x, -d.y), 0).rgb +
+            src_tex.SampleLevel(lin_samp, i.uv + float2(-d.x,  d.y), 0).rgb +
+            src_tex.SampleLevel(lin_samp, i.uv + float2( d.x,  d.y), 0).rgb
+        ) * 0.25;
+        return float4(box_avg, 1.0);
+    }
+
+    // For precision Native/2.5K downscales (e.g. 3840x2160 -> 2800x1575 on high-DPI tablets):
+    // 9-tap hardware-bilinear exact 4x4 Catmull-Rom bicubic + Contrast-Adaptive Sharpening,
+    // strictly clamped to the local 2x2 source texel min/max to eliminate halo ringing.
+    float2 sample_pos = i.uv * src_size;
+    float2 tc1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tc1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+    float2 w1 =  1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    float2 w3 =  0.5 * f3 - 0.5 * f2;
+
+    float2 w12 = w1 + w2;
+    float2 uv0  = (tc1 - 1.0) * inv_src;
+    float2 uv12 = (tc1 + w2 / w12) * inv_src;
+    float2 uv3  = (tc1 + 2.0) * inv_src;
+
+    float3 row0 = src_tex.SampleLevel(lin_samp, float2(uv0.x,  uv0.y),  0).rgb * w0.x
+                + src_tex.SampleLevel(lin_samp, float2(uv12.x, uv0.y),  0).rgb * w12.x
+                + src_tex.SampleLevel(lin_samp, float2(uv3.x,  uv0.y),  0).rgb * w3.x;
+    float3 row1 = src_tex.SampleLevel(lin_samp, float2(uv0.x,  uv12.y), 0).rgb * w0.x
+                + src_tex.SampleLevel(lin_samp, float2(uv12.x, uv12.y), 0).rgb * w12.x
+                + src_tex.SampleLevel(lin_samp, float2(uv3.x,  uv12.y), 0).rgb * w3.x;
+    float3 row2 = src_tex.SampleLevel(lin_samp, float2(uv0.x,  uv3.y),  0).rgb * w0.x
+                + src_tex.SampleLevel(lin_samp, float2(uv12.x, uv3.y),  0).rgb * w12.x
+                + src_tex.SampleLevel(lin_samp, float2(uv3.x,  uv3.y),  0).rgb * w3.x;
+    float3 bicubic = row0 * w0.y + row1 * w12.y + row2 * w3.y;
+
+    float2 cas_step = inv_src * 1.35;
+    float3 n = src_tex.SampleLevel(lin_samp, i.uv + float2(0.0, -cas_step.y), 0).rgb;
+    float3 s = src_tex.SampleLevel(lin_samp, i.uv + float2(0.0,  cas_step.y), 0).rgb;
+    float3 w = src_tex.SampleLevel(lin_samp, i.uv + float2(-cas_step.x, 0.0), 0).rgb;
+    float3 e = src_tex.SampleLevel(lin_samp, i.uv + float2( cas_step.x, 0.0), 0).rgb;
+    float3 neigh = (n + s + w + e) * 0.25;
+
+    int2 max_coord = int2((int)sw_u - 1, (int)sh_u - 1);
+    int2 c00 = clamp(int2(tc1), int2(0, 0), max_coord);
+    int2 c11 = clamp(c00 + int2(1, 1), int2(0, 0), max_coord);
+    float3 p00 = src_tex.Load(int3(c00.x, c00.y, 0)).rgb;
+    float3 p10 = src_tex.Load(int3(c11.x, c00.y, 0)).rgb;
+    float3 p01 = src_tex.Load(int3(c00.x, c11.y, 0)).rgb;
+    float3 p11 = src_tex.Load(int3(c11.x, c11.y, 0)).rgb;
+
+    float3 box_min = min(min(p00, p10), min(p01, p11));
+    float3 box_max = max(max(p00, p10), max(p01, p11));
+
+    // Luminance-only CAS sharpening so ClearType subpixel RGB fringes are never amplified,
+    // plus subtle ClearType R/B dipole neutralization on achromatic UI backgrounds.
+    const float3 luma_w = float3(0.299, 0.587, 0.114);
+    float bic_luma = dot(bicubic, luma_w);
+    float nei_luma = dot(neigh, luma_w);
+    float3 sharpened = clamp(bicubic + 0.65 * (bic_luma - nei_luma), box_min, box_max);
+
+    float nei_chroma = max(neigh.r, max(neigh.g, neigh.b)) - min(neigh.r, min(neigh.g, neigh.b));
+    float neutral_bg = saturate((0.08 - nei_chroma) * 20.0);
+    float rb_fringe = saturate(abs(sharpened.r - sharpened.b) * 5.0);
+    float defringe = neutral_bg * rb_fringe * 0.58;
+    float sharp_luma = dot(sharpened, luma_w);
+    float3 defringed = clamp(
+        lerp(sharpened, sharp_luma + (neigh - nei_luma), defringe),
+        box_min,
+        box_max
+    );
+    return float4(defringed, 1.0);
 }
 "#;
 
@@ -80,11 +162,9 @@ fn downscale_bgra_bilinear(
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src_pitch < sw * 4 {
         return;
     }
-    let scale_x = ((sw as u64) << 16) / dw as u64;
-    let scale_y = ((sh as u64) << 16) / dh as u64;
-
     for dy in 0..dh {
-        let sy_fp = dy as u64 * scale_y;
+        let sy_num = ((dy as i64 * 2 + 1) * (sh as i64) * 32768) / (dh as i64) - 32768;
+        let sy_fp = sy_num.max(0) as u64;
         let sy0 = ((sy_fp >> 16) as usize).min(sh - 1);
         let sy1 = (sy0 + 1).min(sh - 1);
         let fy = ((sy_fp & 0xffff) >> 8) as u32;
@@ -95,7 +175,8 @@ fn downscale_bgra_bilinear(
         let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
 
         for dx in 0..dw {
-            let sx_fp = dx as u64 * scale_x;
+            let sx_num = ((dx as i64 * 2 + 1) * (sw as i64) * 32768) / (dw as i64) - 32768;
+            let sx_fp = sx_num.max(0) as u64;
             let sx0 = ((sx_fp >> 16) as usize).min(sw - 1);
             let sx1 = (sx0 + 1).min(sw - 1);
             let fx = ((sx_fp & 0xffff) >> 8) as u32;
@@ -352,10 +433,8 @@ fn compile_hlsl(entry: &[u8], target: &[u8]) -> windows::core::Result<ID3DBlob> 
 }
 
 /// Downscales desktop frames directly on the D3D11 3D engine (no cross-engine
-/// VideoProcessor queue sync) using a 4-tap supersampled bilinear pixel shader.
+/// VideoProcessor queue sync) using a Catmull-Rom + CAS pixel shader.
 struct ShaderScaler {
-    src_tex: ID3D11Texture2D,
-    _src_srv: ID3D11ShaderResourceView,
     dst_tex: ID3D11Texture2D,
     _dst_rtv: ID3D11RenderTargetView,
     staging_tex: ID3D11Texture2D,
@@ -369,7 +448,7 @@ impl ShaderScaler {
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        src_size: (u32, u32),
+        src_srv: &ID3D11ShaderResourceView,
         dst_size: (u16, u16),
     ) -> windows::core::Result<Self> {
         let vs_blob = compile_hlsl(b"vs_main\0", b"vs_4_0\0")?;
@@ -396,14 +475,6 @@ impl ShaderScaler {
         let vs = vs.ok_or(windows::core::Error::empty())?;
         let ps = ps.ok_or(windows::core::Error::empty())?;
 
-        let src_tex = create_texture_2d(
-            device,
-            src_size.0,
-            src_size.1,
-            D3D11_USAGE_DEFAULT,
-            D3D11_BIND_SHADER_RESOURCE.0 as u32,
-            0,
-        )?;
         let dst_tex = create_texture_2d(
             device,
             u32::from(dst_size.0),
@@ -421,21 +492,14 @@ impl ShaderScaler {
             D3D11_CPU_ACCESS_READ.0 as u32,
         )?;
 
-        let mut src_srv = None;
         let mut dst_rtv = None;
         unsafe {
-            device.CreateShaderResourceView(
-                &src_tex.cast::<ID3D11Resource>()?,
-                None,
-                Some(&mut src_srv),
-            )?;
             device.CreateRenderTargetView(
                 &dst_tex.cast::<ID3D11Resource>()?,
                 None,
                 Some(&mut dst_rtv),
             )?;
         }
-        let src_srv = src_srv.ok_or(windows::core::Error::empty())?;
         let dst_rtv = dst_rtv.ok_or(windows::core::Error::empty())?;
 
         let sampler_desc = D3D11_SAMPLER_DESC {
@@ -487,8 +551,6 @@ impl ShaderScaler {
         }
 
         Ok(Self {
-            src_tex,
-            _src_srv: src_srv,
             dst_tex,
             _dst_rtv: dst_rtv,
             staging_tex,
@@ -499,13 +561,8 @@ impl ShaderScaler {
         })
     }
 
-    fn scale_to_staging(
-        &self,
-        context: &ID3D11DeviceContext,
-        desktop_tex: &ID3D11Texture2D,
-    ) -> &ID3D11Texture2D {
+    fn scale_to_staging(&self, context: &ID3D11DeviceContext) -> &ID3D11Texture2D {
         unsafe {
-            context.CopyResource(&self.src_tex, desktop_tex);
             context.Draw(3, 0);
             context.CopyResource(&self.staging_tex, &self.dst_tex);
         }
@@ -591,6 +648,7 @@ pub(super) enum DxgiStep {
     NeedsInitialSnapshot,
 }
 
+#[derive(Debug)]
 pub(super) enum DxgiError {
     AccessLost,
     Unsupported,
@@ -662,9 +720,11 @@ fn is_major_desktop_motion(
 }
 
 pub(super) struct DxgiCapture {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
+    desktop_cache: ID3D11Texture2D,
+    desktop_srv: ID3D11ShaderResourceView,
     transfer: DxgiTransfer,
     src_size: (u32, u32),
     dst_size: (u16, u16),
@@ -674,6 +734,40 @@ pub(super) struct DxgiCapture {
     saved_patch: SavedPatch,
     dirty_rects: Vec<WinRect>,
     move_rects: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+}
+
+fn build_dxgi_transfer(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    desktop_srv: &ID3D11ShaderResourceView,
+    src_size: (u32, u32),
+    dst_size: (u16, u16),
+) -> Result<DxgiTransfer, DxgiError> {
+    if u32::from(dst_size.0) == src_size.0 && u32::from(dst_size.1) == src_size.1 {
+        let staging = create_texture_2d(
+            device,
+            src_size.0,
+            src_size.1,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )
+        .map_err(|_| DxgiError::Unsupported)?;
+        Ok(DxgiTransfer::Direct { staging })
+    } else if let Ok(scaler) = ShaderScaler::new(device, context, desktop_srv, dst_size) {
+        Ok(DxgiTransfer::ShaderScale(Box::new(scaler)))
+    } else {
+        let staging = create_texture_2d(
+            device,
+            src_size.0,
+            src_size.1,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        )
+        .map_err(|_| DxgiError::Unsupported)?;
+        Ok(DxgiTransfer::CpuScale { staging })
+    }
 }
 
 impl DxgiCapture {
@@ -739,37 +833,39 @@ impl DxgiCapture {
             return Err(DxgiError::Unsupported);
         }
 
-        let transfer = if u32::from(dst_size.0) == src_w && u32::from(dst_size.1) == src_h {
-            let staging = create_texture_2d(
-                &device,
-                src_w,
-                src_h,
-                D3D11_USAGE_STAGING,
-                0,
-                D3D11_CPU_ACCESS_READ.0 as u32,
-            )
-            .map_err(|_| DxgiError::Unsupported)?;
-            DxgiTransfer::Direct { staging }
-        } else if let Ok(scaler) = ShaderScaler::new(&device, &context, (src_w, src_h), dst_size) {
-            DxgiTransfer::ShaderScale(Box::new(scaler))
-        } else {
-            let staging = create_texture_2d(
-                &device,
-                src_w,
-                src_h,
-                D3D11_USAGE_STAGING,
-                0,
-                D3D11_CPU_ACCESS_READ.0 as u32,
-            )
-            .map_err(|_| DxgiError::Unsupported)?;
-            DxgiTransfer::CpuScale { staging }
-        };
+        let desktop_cache = create_texture_2d(
+            &device,
+            src_w,
+            src_h,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            0,
+        )
+        .map_err(|_| DxgiError::Unsupported)?;
+        let mut desktop_srv = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(
+                    &desktop_cache
+                        .cast::<ID3D11Resource>()
+                        .map_err(|_| DxgiError::Unsupported)?,
+                    None,
+                    Some(&mut desktop_srv),
+                )
+                .map_err(|_| DxgiError::Unsupported)?;
+        }
+        let desktop_srv = desktop_srv.ok_or(DxgiError::Unsupported)?;
+
+        let transfer =
+            build_dxgi_transfer(&device, &context, &desktop_srv, (src_w, src_h), dst_size)?;
 
         let buf_len = usize::from(dst_size.0) * usize::from(dst_size.1) * 4;
         Ok(Self {
-            _device: device,
+            device,
             context,
             duplication,
+            desktop_cache,
+            desktop_srv,
             transfer,
             src_size: (src_w, src_h),
             dst_size,
@@ -780,6 +876,41 @@ impl DxgiCapture {
             dirty_rects: Vec::new(),
             move_rects: Vec::new(),
         })
+    }
+
+    pub(super) fn retarget_size(&mut self, dst_size: (u16, u16)) -> Result<bool, DxgiError> {
+        if self.dst_size == dst_size {
+            return Ok(self.has_desktop);
+        }
+        self.transfer = build_dxgi_transfer(
+            &self.device,
+            &self.context,
+            &self.desktop_srv,
+            self.src_size,
+            dst_size,
+        )?;
+        self.dst_size = dst_size;
+        self.saved_patch.clear();
+        let buf_len = usize::from(dst_size.0) * usize::from(dst_size.1) * 4;
+        self.frame_bgra.resize(buf_len, 0);
+        if self.has_desktop {
+            copy_desktop_texture(
+                &self.context,
+                &self.transfer,
+                self.src_size,
+                self.dst_size,
+                &mut self.frame_bgra,
+                &self.desktop_cache,
+            )?;
+            self.cursor.draw_onto(
+                &mut self.frame_bgra,
+                self.dst_size,
+                self.src_size,
+                &mut self.saved_patch,
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn has_desktop(&self) -> bool {
@@ -871,13 +1002,16 @@ impl DxgiCapture {
                     &mut self.move_rects,
                 );
             self.saved_patch.clear();
+            unsafe {
+                self.context.CopyResource(&self.desktop_cache, &desktop_tex);
+            }
             copy_desktop_texture(
                 &self.context,
                 &self.transfer,
                 self.src_size,
                 self.dst_size,
                 &mut self.frame_bgra,
-                &desktop_tex,
+                &self.desktop_cache,
             )?;
             self.has_desktop = true;
             self.cursor.draw_onto(
@@ -931,7 +1065,7 @@ fn copy_desktop_texture(
             copy_mapped_rows(context, staging, dst_w, dst_h, frame_bgra)
         }
         DxgiTransfer::ShaderScale(scaler) => {
-            let staging = scaler.scale_to_staging(context, desktop_tex);
+            let staging = scaler.scale_to_staging(context);
             copy_mapped_rows(context, staging, dst_w, dst_h, frame_bgra)
         }
         DxgiTransfer::CpuScale { staging } => {
@@ -1033,5 +1167,120 @@ mod tests {
         for px in dst.as_chunks::<4>().0 {
             assert_eq!(px, &[10, 80, 200, 255]);
         }
+    }
+
+    #[test]
+    fn d3d11_catmull_rom_cas_shader_compiles_and_sharpens_thin_strokes_without_halos() {
+        use windows::Win32::Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::D3D11_SUBRESOURCE_DATA,
+        };
+
+        let feature_levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
+        let mut device = None;
+        let mut context = None;
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if created.is_err() {
+            return;
+        }
+        let device = device.unwrap();
+        let context = context.unwrap();
+
+        // 48x16 source -> 35x12 target (exact 35/48 = 0.72917x ratio of 3840->2800 tablet downscale!),
+        // with a 1px dark vertical stroke (#202020 = 32) at x = 23 on pure white (#ffffff = 255).
+        let (sw, sh) = (48u32, 16u32);
+        let (dw, dh) = (35u16, 12u16);
+        let mut src_pixels = vec![255u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            let idx = ((y * sw + 23) * 4) as usize;
+            src_pixels[idx] = 32;
+            src_pixels[idx + 1] = 32;
+            src_pixels[idx + 2] = 32;
+        }
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: sw,
+            Height: sh,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: src_pixels.as_ptr().cast(),
+            SysMemPitch: sw * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, Some(&init), Some(&mut src_tex))
+                .expect("create src texture");
+        }
+        let src_tex = src_tex.unwrap();
+        let mut src_srv = None;
+        unsafe {
+            device
+                .CreateShaderResourceView(
+                    &src_tex.cast::<ID3D11Resource>().unwrap(),
+                    None,
+                    Some(&mut src_srv),
+                )
+                .expect("create src srv");
+        }
+        let src_srv = src_srv.unwrap();
+
+        let scaler =
+            ShaderScaler::new(&device, &context, &src_srv, (dw, dh)).expect("HLSL compile & bind");
+        let staging = scaler.scale_to_staging(&context);
+        let mut gpu_out = vec![0u8; usize::from(dw) * usize::from(dh) * 4];
+        copy_mapped_rows(
+            &context,
+            staging,
+            usize::from(dw),
+            usize::from(dh),
+            &mut gpu_out,
+        )
+        .expect("map scaled output");
+
+        let mut bilin_out = vec![0u8; usize::from(dw) * usize::from(dh) * 4];
+        downscale_bgra_bilinear(&src_pixels, (sw * 4) as usize, (sw, sh), &mut bilin_out, (dw, dh));
+
+        let mid_row = 6usize;
+        let mut min_gpu_luma = 255u8;
+        let mut min_bilin_luma = 255u8;
+        for x in 0..usize::from(dw) {
+            let gi = (mid_row * usize::from(dw) + x) * 4;
+            let bi = gi;
+            min_gpu_luma = min_gpu_luma.min(gpu_out[gi]);
+            min_bilin_luma = min_bilin_luma.min(bilin_out[bi]);
+            // Far from stroke (x <= 18 or x >= 22): white background must stay 255 with zero ringing/shadow.
+            if !(15..=19).contains(&x) {
+                assert_eq!(gpu_out[gi], 255, "zero background halo ringing at x={x}");
+            }
+            assert!(gpu_out[gi] >= 32, "strict box_min clamp prevents under-shoot below stroke color");
+        }
+        assert!(
+            min_gpu_luma + 30 <= min_bilin_luma,
+            "Catmull-Rom + CAS must preserve substantially darker stroke ink ({min_gpu_luma}) than pixel-center bilinear ({min_bilin_luma})"
+        );
     }
 }
