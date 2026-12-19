@@ -16,7 +16,12 @@ impl NicCandidate {
 }
 
 const VIRTUAL_INTERFACE_PREFIXES: &[&str] = &[
-    "lo",
+    "loopback",
+    "vethernet",
+    "vmware network adapter",
+    "virtualbox host-only",
+    "wireguard",
+    "zerotier",
     "utun",
     "tun",
     "tap",
@@ -35,9 +40,13 @@ const VIRTUAL_INTERFACE_PREFIXES: &[&str] = &[
 
 pub fn is_usable_lan_candidate(interface_name: &str, ip: Ipv4Addr) -> bool {
     let lower = interface_name.to_ascii_lowercase();
-    if VIRTUAL_INTERFACE_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    // "Local Area Connection* 4" can be the Windows mobile hotspot.
+    if lower
+        .strip_prefix("lo")
+        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        || VIRTUAL_INTERFACE_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
     {
         return false;
     }
@@ -79,20 +88,24 @@ pub fn rank_lan_candidates(candidates: &[NicCandidate]) -> Vec<NicCandidate> {
         .cloned()
         .collect();
     usable.sort_by_key(|c| subnet_priority(c.ip));
-    usable.dedup_by(|a, b| a.ip == b.ip);
+    let mut seen = std::collections::HashSet::new();
+    usable.retain(|nic| seen.insert(nic.ip));
     usable
 }
 
 pub fn discover_system_lan_candidates() -> Vec<NicCandidate> {
+    rank_lan_candidates(&system_ipv4_interfaces())
+}
+
+pub(crate) fn system_ipv4_interfaces() -> Vec<NicCandidate> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let raw: Vec<NicCandidate> = interfaces
+    interfaces
         .into_iter()
         .filter_map(|iface| match iface.addr {
             if_addrs::IfAddr::V4(v4) => Some(NicCandidate::new(iface.name, v4.ip)),
             if_addrs::IfAddr::V6(_) => None,
         })
-        .collect();
-    rank_lan_candidates(&raw)
+        .collect()
 }

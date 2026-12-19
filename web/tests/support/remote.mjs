@@ -1,16 +1,23 @@
 // Invoked by host/tests/remote_interop.rs with a private loopback test server.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import {
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const loadProtocol = name => import(pathToFileURL(path.join(
+  process.env.LAN_CONTROL_TEST_DIST, "assets", "protocol", name + ".js",
+)).href);
+const {
   buildEncryptedWsConnect,
   downloadEncryptedFileBlob,
   encryptedJsonFetch,
   extractPairingFromHash,
   performEncryptedPairing,
   uploadEncryptedFileWithProgress,
-} from "../../dist/assets/protocol/session_client.js";
+} = await loadProtocol("session_client");
 
-import { pairFromQr, verifyStoredSession } from "../../dist/assets/protocol/session_store.js";
+const { pairFromQr, verifyStoredSession } = await loadProtocol("session_store");
+const { encodePointerFrame, POINTER_OP } = await loadProtocol("frames");
+const { WS_KIND_BINARY, WS_KIND_TEXT } = await loadProtocol("crypto");
 
 const [origin, phase, storage, phoneOrigin = origin] = process.argv.slice(2);
 const secure = new URL(phoneOrigin).protocol === "https:";
@@ -76,6 +83,7 @@ async function connect(saved, legacy = false) {
   assert.equal(result.status, "valid");
   const active = result.session;
   assert.equal(active.hostFingerprint, full);
+  assert.equal(active.hostPlatform, (await consoleApi("status")).permissions.platform);
   assert.notEqual(active.epoch, saved.hostEpoch);
   assert.deepEqual(Object.keys(active.pairing).sort(), ["deviceId","deviceLabel","hostFingerprint","masterKeyB64"]);
   assert.throws(() => JSON.stringify(active), /ephemeral_session/);
@@ -100,12 +108,15 @@ if (phase === "pair") {
   assert.equal((await verifyStoredSession(oldAlice)).status, "revoked");
   bob = await scan("bob");
   // Only one of two concurrent redemptions may consume the same QR.
-  const sharedQr = extractPairingFromHash(new URL((await consoleApi("status")).nics[0].pairingUrl).hash);
+  const invitation = await consoleApi("ticket?access=transfer", "{}");
+  assert.equal(invitation.ticketAccess, "transfer");
+  const sharedQr = extractPairingFromHash(new URL(invitation.nics[0].pairingUrl).hash);
   const pairings = await Promise.all(["carol", "other"].map(id => performEncryptedPairing(sharedQr, id, id)));
   const accepted = pairings.filter(result => result.ok);
   assert.equal(accepted.length, 1);
   assert.equal((await consoleApi("status")).devices.length, 3);
   carol = accepted[0].session;
+  await consoleApi("ticket?access=control", "{}");
   [alice, bob, carol] = await Promise.all([alice, bob, carol].map(s => connect(s)));
   const renamed = await encryptedJsonFetch(alice, "POST", "/api/device/rename", { label: "手机 A" });
   assert.equal(renamed.data.deviceLabel, "手机 A");
@@ -123,8 +134,13 @@ if (phase === "pair") {
   assert.equal((await verifyStoredSession({ ...alice.pairing, hostFingerprint: wrong })).status, "invalid");
 }
 
-const { url, cipher } = buildEncryptedWsConnect(alice, secure ? "wss:" : "ws:", new URL(phoneOrigin).host);
+assert.equal(alice.access, "control");
+assert.equal(carol.access, "transfer");
+assert.equal((await consoleApi("status")).devices.find(d => d.deviceId === carol.deviceId).access, "transfer");
+const openSocket = active => buildEncryptedWsConnect(active, secure ? "wss:" : "ws:", new URL(phoneOrigin).host);
+const { url, cipher } = openSocket(alice);
 const ws = new WebSocket(url);
+const drops = [];
 assert.equal(new URL(url).searchParams.get("sid"), alice.id);
 await new Promise((resolve, reject) => {
   ws.binaryType = "arraybuffer";
@@ -132,7 +148,11 @@ await new Promise((resolve, reject) => {
   ws.onmessage = event => {
     const opened = cipher.openFrame(new Uint8Array(event.data));
     const roster = JSON.parse(new TextDecoder().decode(opened.payload));
-    assert.equal(roster.peers[0].deviceLabel, "手机 A");
+    if (roster.type === "peer_file_drop") {
+      drops.push(roster.file.name);
+      return;
+    }
+    assert.equal(roster.peers.find(peer => peer.deviceId === alice.deviceId).deviceLabel, "手机 A");
     resolve();
   };
 });
@@ -146,6 +166,51 @@ assert.equal(await downloadEncryptedFileBlob(carol, filename), null);
 assert.equal(await downloadEncryptedFileBlob(bob, "电脑.txt"), null);
 assert.equal(await (await downloadEncryptedFileBlob(carol, "public.txt")).text(), "shared");
 if (phase === "resume") {
+  // A second computer can exchange files with the Host and the phone
+  // without any input, clipboard or screen capability.
+  const pc = openSocket(carol);
+  const desktop = new WebSocket(pc.url);
+  desktop.binaryType = "arraybuffer";
+  const denied = [];
+  await new Promise((resolve, reject) => {
+    desktop.onerror = reject;
+    desktop.onopen = () => {
+      const move = encodePointerFrame({ op: POINTER_OP.MOVE, dx: 4, dy: 3, dtMs: 2 });
+      desktop.send(pc.cipher.sealFrame(WS_KIND_BINARY, move));
+      const send = msg => desktop.send(pc.cipher.sealFrame(WS_KIND_TEXT, new TextEncoder().encode(JSON.stringify(msg))));
+      for (const [cap, action] of [["screen","subscribe"],["clipboard","pull"],["pointer","click"],["keyboard","text"]]) {
+        send({ id: cap, cap, action, args: {} });
+      }
+      send({ type: "ping", ts: 1 });
+    };
+    desktop.onmessage = event => {
+      try {
+        const data = JSON.parse(new TextDecoder().decode(pc.cipher.openFrame(new Uint8Array(event.data)).payload));
+        if (data.type === "pong") resolve();
+        else if (data.id) {
+          assert.equal(data.ok, false);
+          assert.equal(data.error, "transfer_only");
+          denied.push(data.id);
+        }
+      } catch (error) { reject(error); }
+    };
+  });
+  assert.deepEqual(denied, ["screen","clipboard","pointer","keyboard"]);
+  assert.equal((await consoleApi("status")).screenSubscribers, 0);
+  await consoleApi("files/upload?name=pc-only.txt&target=" + carol.deviceId, "only for PC B");
+  assert.equal(await downloadEncryptedFileBlob(alice, "pc-only.txt"), null);
+  assert.equal(await (await downloadEncryptedFileBlob(carol, "pc-only.txt")).text(), "only for PC B");
+  await upload(carol, "to-phone.bin", alice.deviceId);
+  assert.deepEqual(new Uint8Array(await (await downloadEncryptedFileBlob(alice, "to-phone.bin")).arrayBuffer()), payload);
+  assert.equal(await downloadEncryptedFileBlob(bob, "to-phone.bin"), null);
+  await upload(alice, "to-pc.bin", carol.deviceId);
+  assert.deepEqual(new Uint8Array(await (await downloadEncryptedFileBlob(carol, "to-pc.bin")).arrayBuffer()), payload);
+  assert.equal(await downloadEncryptedFileBlob(bob, "to-pc.bin"), null);
+  const pcClosed = new Promise(resolve => { desktop.onclose = resolve; });
+  desktop.close();
+  await pcClosed;
+  assert.deepEqual(drops, ["to-phone.bin"]);
+
   await consoleApi("revoke", JSON.stringify({deviceId: "bob"}));
   assert.equal((await verifyStoredSession(bob.pairing)).status, "revoked");
   const qr = extractPairingFromHash(new URL((await consoleApi("status")).nics[0].pairingUrl).hash);

@@ -136,3 +136,27 @@ test("Android regression: exiting fullscreen while holding phone in landscape mu
     ["native", "hd", "balanced", "eco"],
   );
 });
+
+test("a locked desktop or monitor change discards queued and in-flight decoded frames", async () => {
+  const { ScreenDecoder } = await import("../src/capabilities/screen.ts");
+  const closed: number[] = [];
+  const rendered: number[] = [];
+  const release: Array<() => void> = [];
+  const decoder = new ScreenDecoder(
+    frame => rendered.push(frame.seq),
+    frame => new Promise<ImageBitmap>(resolve => {
+      release.push(() => resolve({ close: () => closed.push(frame.seq) } as ImageBitmap));
+    }),
+  );
+  const frame = (seq: number) => new Uint8Array([16,0,1,0,0,1,0,1,0,0,0,seq,255,216,255,217]);
+  decoder.push(frame(1));
+  decoder.push(frame(2));
+  decoder.clear();
+  decoder.push(frame(3));
+  release.shift()!();
+  await Promise.resolve();
+  release.shift()!();
+  await Promise.resolve();
+  assert.deepEqual(rendered, [3]);
+  assert.deepEqual(closed, [1]);
+});

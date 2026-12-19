@@ -3,7 +3,7 @@ use crate::{
     crypto::{base64url_encode, random_bytes},
     file_transfer::SharedFileEntry,
     os_input::{check_input_permissions, PermissionStatus},
-    pairing::unix_now_sec,
+    pairing::{unix_now_sec, Access},
     peer_hub::FileShareOrigin,
     qr::render_svg_qr,
     screen_stream::request_screen_capture_permission,
@@ -19,7 +19,7 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
 pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
@@ -120,6 +120,7 @@ struct HostNicOption {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostDeviceView {
+    access: Access,
     mode: Mode,
     device_id: String,
     device_label: String,
@@ -138,6 +139,7 @@ struct HostConsoleStatusResponse {
     e2ee_enabled: bool,
     host_fingerprint: String,
     ticket_code: String,
+    ticket_access: Access,
     ticket_expires_at_sec: u64,
     permissions: PermissionStatus,
     screen_subscribers: usize,
@@ -147,14 +149,23 @@ struct HostConsoleStatusResponse {
     devices: Vec<HostDeviceView>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshTicket {
+    access: Option<Access>,
+}
+
 async fn build_host_status_payload(
     state: &AppState,
-    force_new_ticket: bool,
+    refresh: Option<RefreshTicket>,
 ) -> HostConsoleStatusResponse {
     let now = unix_now_sec();
     let (ticket, devices, host_fp, links, policy) = {
         let mut store = state.pairing.lock().expect("pairing lock");
-        let t = if force_new_ticket {
+        let t = if let Some(refresh) = refresh {
+            if let Some(access) = refresh.access {
+                store.set_ticket_access(access);
+            }
             store.issue_random_ticket(now, 1800)
         } else {
             store.current_or_issue_ticket(now, 1800)
@@ -165,6 +176,7 @@ async fn build_host_status_payload(
             .map(|d| {
                 let count = store.active_connections(&d.device_id);
                 HostDeviceView {
+                    access: d.access,
                     mode: d.mode,
                     device_id: d.device_id,
                     device_label: d.device_label,
@@ -205,6 +217,7 @@ async fn build_host_status_payload(
         e2ee_enabled: true,
         host_fingerprint: host_fp,
         ticket_code: ticket.code,
+        ticket_access: ticket.access,
         ticket_expires_at_sec: ticket.expires_at_sec,
         permissions: check_input_permissions(),
         screen_subscribers: state.screen.subscriber_count(),
@@ -241,7 +254,7 @@ async fn api_host_mode(
                     .peers
                     .notify_peers_updated(state.collect_online_peers());
             }
-            Json(build_host_status_payload(&state, false).await).into_response()
+            Json(build_host_status_payload(&state, None).await).into_response()
         }
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "transport_change_failed").into_response(),
     }
@@ -271,16 +284,19 @@ async fn api_host_ca(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn api_host_status(State(state): State<Arc<AppState>>) -> Response {
-    Json(build_host_status_payload(&state, false).await).into_response()
+    Json(build_host_status_payload(&state, None).await).into_response()
 }
 
-async fn api_host_refresh_ticket(State(state): State<Arc<AppState>>) -> Response {
-    Json(build_host_status_payload(&state, true).await).into_response()
+async fn api_host_refresh_ticket(
+    State(state): State<Arc<AppState>>,
+    Query(options): Query<RefreshTicket>,
+) -> Response {
+    Json(build_host_status_payload(&state, Some(options)).await).into_response()
 }
 
 async fn api_host_request_screen_permission(State(state): State<Arc<AppState>>) -> Response {
     let _ = request_screen_capture_permission();
-    Json(build_host_status_payload(&state, false).await).into_response()
+    Json(build_host_status_payload(&state, None).await).into_response()
 }
 
 #[derive(Deserialize)]
@@ -302,18 +318,36 @@ async fn api_host_revoke_device(
     state
         .peers
         .notify_peers_updated(state.collect_online_peers());
-    Json(build_host_status_payload(&state, false).await).into_response()
+    Json(build_host_status_payload(&state, None).await).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleUpload {
+    name: String,
+    target: Option<String>,
 }
 
 async fn api_host_files_upload(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<ConsoleUpload>,
     body: Body,
 ) -> Response {
-    let raw_name = params.get("name").cloned().unwrap_or_default();
+    // Old consoles omitted the target to explicitly share with all devices.
+    // Never broaden a targeted upload if its recipient disappears.
+    let (target_device_id, target_label) = match params.target.as_deref() {
+        None | Some("all") => (None, None),
+        Some(id) => {
+            let store = state.pairing.lock().expect("pairing lock");
+            let Some(label) = store.device_label(id) else {
+                return (StatusCode::BAD_REQUEST, "invalid_recipient").into_response();
+            };
+            (Some(id.to_owned()), Some(label))
+        }
+    };
     match state
         .files
-        .save_stream(&raw_name, body.into_data_stream())
+        .save_stream(&params.name, body.into_data_stream())
         .await
     {
         Ok(entry) => {
@@ -324,8 +358,8 @@ async fn api_host_files_upload(
                     FileShareOrigin {
                         from_device_id: "host".to_string(),
                         from_label: "💻 电脑端".to_string(),
-                        target_device_id: None,
-                        target_label: None,
+                        target_device_id,
+                        target_label,
                     },
                 )
                 .is_err()

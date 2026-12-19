@@ -14,6 +14,31 @@ export type TouchpadGestureOutput =
   | { kind: "click"; button: "left" | "right" | "middle" }
   | { kind: "drag_state"; active: boolean };
 
+// Secondary mouse buttons must not also enter the one-finger tap engine.
+// Leave touch, trackpad pinch-to-zoom and browser shortcuts alone.
+export function bindDesktopMouse(
+  surface: HTMLElement,
+  click: (button: "right" | "middle", event: PointerEvent) => void,
+  scroll: (dx: number, dy: number) => void,
+): void {
+  const secondary = (event: PointerEvent) => {
+    if (event.pointerType !== "mouse" || (event.button !== 1 && event.button !== 2)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.type === "pointerdown") click(event.button === 2 ? "right" : "middle", event);
+  };
+  surface.addEventListener("pointerdown", secondary, true);
+  surface.addEventListener("pointerup", secondary, true);
+  surface.addEventListener("contextmenu", event => event.preventDefault());
+  surface.addEventListener("auxclick", event => event.preventDefault());
+  surface.addEventListener("wheel", event => {
+    if (event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientHeight : 1;
+    scroll(-Math.round(event.deltaX * unit), -Math.round(event.deltaY * unit));
+  }, { passive: false });
+}
+
 /**
  * Velocity-aware pointer acceleration curve: slow finger movements stay
  * pixel-accurate while fast flicks traverse wide desktop monitors smoothly.

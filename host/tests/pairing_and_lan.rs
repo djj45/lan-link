@@ -25,6 +25,63 @@ fn filters_virtual_tunnels_and_prioritizes_wifi_lan_ips() {
 }
 
 #[test]
+fn hotspot_and_other_lan_addresses_remain_separately_selectable_without_loopback_fallback() {
+    use lan_control_host::transport::Mode;
+    let mut db = PairingStore::new().with_lan_discovery(|| {
+        vec![
+            NicCandidate::new("en0", Ipv4Addr::new(172, 20, 10, 2)),
+            NicCandidate::new("en1", Ipv4Addr::new(192, 168, 43, 36)),
+            NicCandidate::new("en2", Ipv4Addr::new(192, 168, 1, 4)),
+            NicCandidate::new("en3", Ipv4Addr::new(192, 168, 43, 36)),
+            NicCandidate::new("wlan0", Ipv4Addr::new(10, 25, 124, 16)),
+            NicCandidate::new("utun7", Ipv4Addr::new(172, 20, 10, 11)),
+            NicCandidate::new("lo0", Ipv4Addr::LOCALHOST),
+        ]
+    });
+    for mode in [Mode::Http, Mode::Https] {
+        db.switch_mode(mode).unwrap();
+        let links = db.pairing_links(9845, "single-use");
+        assert_eq!(links.len(), 4);
+        for host in [
+            "172.20.10.2",
+            "192.168.43.36",
+            "192.168.1.4",
+            "10.25.124.16",
+        ] {
+            assert!(links.iter().any(|(_, ip, url)| ip == host
+                && url.starts_with(&format!(
+                    "{}://{host}:9845/#ticket=single-use&pk=",
+                    mode.scheme()
+                ))));
+        }
+    }
+    assert!(db
+        .with_lan_discovery(Vec::new)
+        .pairing_links(9845, "unreachable")
+        .is_empty());
+}
+
+#[test]
+fn ticket_permission_is_selected_on_the_host_and_bound_to_the_current_code() {
+    use lan_control_host::pairing::Access;
+    let mut db = PairingStore::new();
+    let control = db.issue_random_ticket(10, 120);
+    assert_eq!(control.access, Access::Control);
+    db.set_ticket_access(Access::Transfer);
+    assert_eq!(
+        db.redeem_ticket(&control.code, "a", "A", 12),
+        Err(PairingError::InvalidOrUsedTicket)
+    );
+    let restricted = db.current_or_issue_ticket(13, 120);
+    let pc = db.redeem_ticket(&restricted.code, "b", "B", 14).unwrap();
+    assert_eq!(pc.access, Access::Transfer);
+    assert_eq!(db.current_or_issue_ticket(15, 120).access, Access::Transfer);
+    db.set_ticket_access(Access::Control);
+    assert_eq!(db.get_trusted_device("b").unwrap().access, Access::Transfer);
+    assert_eq!(db.current_or_issue_ticket(16, 120).access, Access::Control);
+}
+
+#[test]
 fn enforces_single_use_pairing_ticket_and_revocation() {
     let mut store = PairingStore::new();
     let ticket = store.issue_ticket("otp_99281", 1_000, 60);
@@ -253,4 +310,28 @@ fn labels_are_cleaned_on_both_pairing_and_rename_and_reserved_ids_rejected() {
         .unwrap()
         .is_none());
     assert_eq!(db.device_label("rem_a123").as_deref(), Some("平板"));
+}
+
+#[test]
+fn selects_windows_wifi_and_hotspot_adapters_without_virtual_switches() {
+    let names = [
+        "Wi-Fi",
+        "本地连接* 12",
+        "Local Area Connection* 4",
+        "Ethernet",
+        "vEthernet (WSL)",
+        "vEthernet (Default Switch)",
+        "VMware Network Adapter VMnet8",
+        "VirtualBox Host-Only Network",
+        "WireGuard Tunnel",
+        "ZeroTier One [LAN]",
+        "Loopback Pseudo-Interface 1",
+        "TAP-Windows Adapter V9",
+    ];
+    let candidates: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| NicCandidate::new(*name, Ipv4Addr::new(192, 168, i as u8, 1)))
+        .collect();
+    assert_eq!(rank_lan_candidates(&candidates), candidates[..4]);
 }

@@ -36,6 +36,7 @@ impl Capability for ClipboardCapability {
                     .get("text")
                     .ok_or(CapabilityError::InvalidArgument("missing clipboard text"))?;
                 sink.write_clipboard(text);
+                sink.check_status()?;
                 sink.press_key_combo(&[Self::primary_paste_modifier()], "v");
                 Ok(None)
             }

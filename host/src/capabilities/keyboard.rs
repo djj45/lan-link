@@ -28,9 +28,11 @@ impl Capability for KeyboardCapability {
                 for (idx, line) in lines.iter().enumerate() {
                     if !line.is_empty() {
                         sink.insert_unicode_text(line);
+                        sink.check_status()?;
                     }
                     if idx + 1 < lines.len() {
                         sink.press_key_combo(&[], "Return");
+                        sink.check_status()?;
                     }
                 }
                 Ok(None)

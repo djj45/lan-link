@@ -117,3 +117,18 @@ fn legacy_encrypted_state_keeps_keys_and_revoked_ids_stay_retired_after_restart(
         .unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_private_state_refuses_hard_link_aliases() {
+    let root = dir("win-alias");
+    let path = root.join("state.json");
+    let link = root.join("alias.json");
+    let db = PairingStore::load_with_persistence(&path).unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    assert!(PairingStore::load_with_persistence(&link).is_err());
+    fs::remove_file(link).unwrap();
+    let next = PairingStore::load_with_persistence(&path).unwrap();
+    assert_eq!(db.host_public_key(), next.host_public_key());
+    fs::remove_dir_all(root).unwrap();
+}

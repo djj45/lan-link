@@ -28,6 +28,8 @@ export interface StoredSession {
 // negotiated keys for this tab and is released on every connection teardown.
 type SessionKeys = Pick<NoiseKeys, "id" | "sealHttp" | "httpExchange" | "sealWs" | "clientCipher" | "free">;
 export class ActiveSession {
+  access: "control" | "transfer" = "control";
+  hostPlatform = "macos"; // Previous Host versions only offered macOS desktop control.
   readonly pairing: StoredSession;
   readonly epoch: string;
   readonly id: string;
@@ -119,6 +121,10 @@ export function detectMobileDeviceLabel(userAgent: string): string {
   if (/iPhone/i.test(userAgent)) return "iPhone Safari";
   if (/iPad/i.test(userAgent)) return "iPad Safari";
   if (/Android/i.test(userAgent)) return "Android Browser";
+  if (/Windows NT/i.test(userAgent)) return "Windows 电脑";
+  if (/Macintosh/i.test(userAgent)) return /Mobile/i.test(userAgent) ? "iPad Safari" : "Mac";
+  if (/CrOS/i.test(userAgent)) return "Chromebook";
+  if (/Linux/i.test(userAgent)) return "Linux 电脑";
   return "Mobile Browser";
 }
 

@@ -1,6 +1,6 @@
 # LAN Control
 
-A zero-cloud local network remote control system where a smartphone browser pairs with and controls a desktop computer over shared Wi-Fi.
+A local network system for controlling computers and sharing files through phone and desktop browsers without a cloud service.
 
 ## Language
 
@@ -11,7 +11,7 @@ The desktop computer running the background control service and receiving input 
 _Avoid_: Server, agent, daemon, target PC
 
 **Remote**:
-The mobile browser or installed PWA instance used by a person to control a **Host**.
+The phone or desktop browser used to control a **Host** or exchange files and text with devices connected to it.
 _Avoid_: Client, controller, handset, mobile app
 
 **Pairing Ticket**:
@@ -21,6 +21,12 @@ _Avoid_: Invite link, OTP, QR token, room code
 **Trusted Device**:
 A paired **Remote** recognized by the **Host** across reconnects until explicitly revoked by the desktop user. A new scan can renew the same identity only with proof of the previous pairing key.
 _Avoid_: Peer, paired client, authorized device
+
+**Pairing Access**
+The permission the **Host** assigns to a **Pairing Ticket**. Control access includes input and screen viewing. Transfer-only access allows file and text exchange. Changing a ticket leaves existing authorizations intact.
+
+**Computer Shortcut**
+A public **Host** origin and an optional local nickname. Opening a shortcut reconnects using the destination's own pairing record. Each **Host** has an independent set of devices and files.
 
 **Pairing Key**
 A persistent 256-bit credential established by QR-bound X25519 and HKDF-SHA256. A **Trusted Device** and the **Host** use it to authenticate a fresh Noise handshake on each connection and to prove identity during renewal.

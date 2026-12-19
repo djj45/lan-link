@@ -1,7 +1,10 @@
 //! Small state files are staged privately on the destination filesystem.
+#[cfg(windows)]
+pub(crate) mod windows;
+
 use crate::crypto::{hex_encode, random_bytes};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -14,14 +17,19 @@ impl StagedFile {
             ".lan-control-{}.tmp",
             hex_encode(&random_bytes::<16>())
         ));
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&path)?;
+        #[cfg(windows)]
+        let file = windows::create_private(&path)?;
+        #[cfg(not(windows))]
+        let file = {
+            let mut opts = fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&path)?
+        };
         Ok((Self(path), file))
     }
 }
@@ -49,4 +57,23 @@ pub(crate) fn write_private_json(path: &Path, data: &impl serde::Serialize) -> i
         eprintln!("Could not sync state directory after rename: {err}");
     }
     Ok(())
+}
+
+pub(crate) fn open_private(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        windows::open_private(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let file = fs::File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(file)
+    }
 }

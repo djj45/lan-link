@@ -5,6 +5,8 @@
   "type": "module",
   "description": "Zero-install LAN phone-to-PC remote control (TypeScript PWA + Rust Host)",
   "scripts": {
+    "verify:windows": "npm test && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace -- --include-ignored && cargo run --locked --release -p lan-control-host -- --check && npm run package:windows",
+    "package:windows": "node scripts/package-windows.mjs",
     "build:crypto": "node scripts/build-crypto.mjs",
     "build": "node scripts/build-web.mjs",
     "test": "node scripts/build-web.mjs && node --test web/tests/*.test.ts"

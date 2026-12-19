@@ -36,31 +36,68 @@ impl FileTransferError {
     }
 }
 
-/// Sanitizes an untrusted filename into a safe single-segment basename.
-/// Rejects empty strings, hidden dotfiles (`.DS_Store`, `.env`), and path traversal (`..`).
+/// Keep a single portable basename even if a phone supplies a full path.
 pub fn sanitize_file_name(raw: &str) -> Result<String, FileTransferError> {
-    let trimmed = raw.trim().replace('\\', "/");
-    let base = trimmed
-        .rsplit('/')
+    let base = raw
+        .rsplit(['/', '\\'])
         .next()
-        .unwrap_or("")
+        .unwrap_or_default()
         .chars()
-        .filter(|c| !c.is_control() && *c != '\0')
-        .collect::<String>();
-    let cleaned = base.trim().trim_start_matches('.').trim();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace([':', '<', '>', '"', '|', '?', '*'], "_");
+    let clean = base.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
         return Err(FileTransferError::InvalidFileName);
     }
-    // Truncate excessively long names while preserving extension
-    if cleaned.len() > 200 {
-        let (stem, ext) = split_stem_and_ext(cleaned);
-        let short_stem: String = stem.chars().take(160).collect();
-        return Ok(match ext {
-            Some(e) => format!("{short_stem}.{e}"),
-            None => short_stem,
-        });
+    // Leave space for a collision suffix. Bound UTF-8 bytes as well as UTF-16 units.
+    let (stem, ext) = split_stem_and_ext(clean);
+    let mut name = if clean.len() > 224 {
+        let suffix = ext
+            .filter(|e| e.len() <= 32)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let prefix = if suffix.is_empty() { clean } else { stem };
+        let cut = prefix.floor_char_boundary(224 - suffix.len());
+        format!("{}{suffix}", prefix[..cut].trim_end_matches([' ', '.']))
+    } else {
+        clean.to_owned()
+    };
+    if windows_device(&name) {
+        name.insert(0, '_');
     }
-    Ok(cleaned.to_string())
+    Ok(name)
+}
+
+fn windows_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        matches!(
+            stem.strip_prefix(prefix),
+            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        )
+    })
+}
+
+// Check exact basenames, including collision suffixes and existing files on Unix.
+// A download must never remap a requested name to another file.
+fn valid_download_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+        && (!cfg!(windows)
+            || (!windows_device(name)
+                && !name.ends_with(['.', ' '])
+                && !name.contains([':', '<', '>', '"', '|', '?', '*'])))
 }
 
 fn split_stem_and_ext(name: &str) -> (&str, Option<&str>) {
@@ -99,8 +136,12 @@ pub fn default_transfer_dir() -> PathBuf {
             return PathBuf::from(custom);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let downloads = PathBuf::from(home).join("Downloads");
+    #[cfg(windows)]
+    if let Some(dir) = crate::windows_desktop::downloads_directory() {
+        return dir.join("LAN Control");
+    }
+    if let Some(home) = std::env::home_dir() {
+        let downloads = home.join("Downloads");
         if downloads.is_dir() {
             return downloads.join("LAN Control");
         }
@@ -202,7 +243,7 @@ impl FileTransferStore {
             let Some(name_str) = raw_name.to_str() else {
                 continue;
             };
-            if name_str.starts_with('.') {
+            if !valid_download_name(name_str) {
                 continue;
             }
             let Ok(meta) = entry.metadata().await else {
@@ -234,10 +275,10 @@ impl FileTransferStore {
         &self,
         raw_name: &str,
     ) -> Result<(String, u64, tokio::fs::File), FileTransferError> {
-        let safe_name = sanitize_file_name(raw_name)?;
-        if safe_name != raw_name.trim() {
+        if !valid_download_name(raw_name) {
             return Err(FileTransferError::InvalidFileName);
         }
+        let safe_name = raw_name.to_owned();
         let path = self.root_dir.join(&safe_name);
         let meta = tokio::fs::symlink_metadata(&path)
             .await
@@ -245,8 +286,16 @@ impl FileTransferStore {
         if !meta.is_file() {
             return Err(FileTransferError::FileNotFound);
         }
-        let file = tokio::fs::File::open(&path)
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts
+            .open(&path)
             .await
+            .map_err(|_| FileTransferError::FileNotFound)?;
+        #[cfg(windows)]
+        crate::storage::windows::regular_file_info(&file)
             .map_err(|_| FileTransferError::FileNotFound)?;
         Ok((safe_name, meta.len(), file))
     }

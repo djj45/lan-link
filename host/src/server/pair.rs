@@ -128,7 +128,8 @@ pub(super) async fn api_pair(
         "deviceLabel": trusted.device_label,
         "hostFingerprint": host_fp,
         "epoch": state.epoch,
-        "capabilities": state.capabilities.registered_names(),
+        "access": trusted.access,
+        "capabilities": state.granted_capabilities(trusted.access),
     });
     let plain = serde_json::to_vec(&inner).expect("pair resp json");
     let aad = format!("pair-resp-v1|{}", trusted.device_id);

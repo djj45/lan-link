@@ -104,10 +104,32 @@ struct FileIdentity {
     modified: SystemTime,
     #[cfg(unix)]
     inode: u64,
+    // Legacy grants with no Windows file ID cannot authorize another file.
+    #[cfg(windows)]
+    #[serde(default)]
+    windows_id: Option<(u32, u64)>,
 }
 
 impl FileIdentity {
-    fn read(meta: &fs::Metadata) -> io::Result<Self> {
+    fn at_path(path: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            Self::read(&file.metadata()?, &file)
+        }
+        #[cfg(not(windows))]
+        Self::read(&fs::symlink_metadata(path)?)
+    }
+
+    fn read(
+        meta: &fs::Metadata,
+        #[cfg(windows)] file: &impl std::os::windows::io::AsRawHandle,
+    ) -> io::Result<Self> {
         if !meta.is_file() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -116,6 +138,15 @@ impl FileIdentity {
             modified: meta.modified()?,
             #[cfg(unix)]
             inode: std::os::unix::fs::MetadataExt::ino(meta),
+            #[cfg(windows)]
+            windows_id: {
+                let info = crate::storage::windows::regular_file_info(file)?;
+                let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+                if index == 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Some((info.dwVolumeSerialNumber, index))
+            },
         })
     }
 }
@@ -164,8 +195,13 @@ impl PeerHub {
     }
 
     pub fn with_directory(dir: &Path) -> Self {
-        let grants = match fs::read(dir.join(SHARE_INDEX)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+        let path = dir.join(SHARE_INDEX);
+        #[cfg(windows)]
+        let index = crate::storage::open_private(&path);
+        #[cfg(not(windows))]
+        let index = fs::File::open(&path);
+        let grants = match index {
+            Ok(file) => serde_json::from_reader(file).map_err(io::Error::from),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Grants::new()),
             Err(e) => Err(e),
         };
@@ -214,7 +250,7 @@ impl PeerHub {
             let identity = self
                 .directory
                 .as_ref()
-                .map(|dir| FileIdentity::read(&fs::symlink_metadata(dir.join(&file.name))?))
+                .map(|dir| FileIdentity::at_path(&dir.join(&file.name)))
                 .transpose()?;
             let mut updated = grants.clone();
             updated.insert(
@@ -264,7 +300,7 @@ impl PeerHub {
         &self,
         name: &str,
         viewer: &str,
-        opened: Option<&fs::Metadata>,
+        opened: Option<FileIdentity>,
     ) -> Option<FileShareOrigin> {
         let state = self.file_origins.lock().expect("file_origins lock");
         let grant = state.as_ref().ok()?.get(name)?;
@@ -273,8 +309,8 @@ impl PeerHub {
         }
         if let Some(dir) = &self.directory {
             let current = match opened {
-                Some(meta) => FileIdentity::read(meta),
-                None => FileIdentity::read(&fs::symlink_metadata(dir.join(name)).ok()?),
+                Some(identity) => Ok(identity),
+                None => FileIdentity::at_path(&dir.join(name)),
             }
             .ok()?;
             if grant.identity.as_ref()? != &current {
@@ -288,8 +324,19 @@ impl PeerHub {
         self.visible_origin(name, viewer, None).is_some()
     }
 
-    pub(crate) fn permits_open_file(&self, name: &str, viewer: &str, meta: &fs::Metadata) -> bool {
-        self.visible_origin(name, viewer, Some(meta)).is_some()
+    pub(crate) fn permits_open_file(
+        &self,
+        name: &str,
+        viewer: &str,
+        meta: &fs::Metadata,
+        _file: &tokio::fs::File,
+    ) -> bool {
+        let identity = FileIdentity::read(
+            meta,
+            #[cfg(windows)]
+            _file,
+        );
+        identity.is_ok_and(|id| self.visible_origin(name, viewer, Some(id)).is_some())
     }
 
     pub fn annotate_files_for_device(

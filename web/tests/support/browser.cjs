@@ -2,82 +2,67 @@
 // Chromium sees an ordinary HTTP origin while the Host stays on loopback.
 const assert = require("node:assert/strict");
 const { createHash, X509Certificate } = require("node:crypto");
-const fs = require("node:fs");
-const { chromium } = require("playwright");
+const { buffer: readDownload } = require("node:stream/consumers");
 const origin = process.argv[2];
-const phoneOrigin = origin.replace("127.0.0.1", "mobile.lan-control.test");
+// The test Host advertises a wired network and a phone hotspot. Keep all
+// traffic on loopback while running the browser at the hotspot IP origin.
+const phoneOrigin = origin.replace("127.0.0.1", "172.20.10.2");
 
-async function phone(browser) {
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  page.setDefaultTimeout(7000);
-  const sessions = [];
-  const requests = [];
-  const errors = [];
-  let socket;
-  page.on("pageerror", e => errors.push(e.name));
-  await page.route("**/*", async route => {
-    const url = new URL(route.request().url());
-    requests.push(url.pathname);
-    if (url.origin !== phoneOrigin || url.hash || url.href.includes("ticket=")) {
-      errors.push("unexpected_resource");
-      return route.abort();
-    }
-    const response = await route.fetch({ url: origin + url.pathname + url.search, maxRedirects: 0 });
-    await route.fulfill({ response });
-  });
-  await page.routeWebSocket("**/ws?*", route => {
-    const url = new URL(route.url());
-    sessions.push(url.searchParams.get("sid"));
-    const wire = new WebSocket(origin.replace("http:", "ws:") + "/ws" + url.search);
-    socket = wire;
-    const pending = [];
-    wire.binaryType = "arraybuffer";
-    wire.onopen = () => pending.forEach(message => wire.send(message));
-    wire.onmessage = e => route.send(Buffer.from(e.data));
-    wire.onclose = () => route.close().catch(() => {});
-    route.onMessage(message => {
-      if (wire.readyState === WebSocket.CONNECTING) pending.push(message);
-      else if (wire.readyState === WebSocket.OPEN) wire.send(message);
+const { headlessChromium, remote } = require("./lan-browser.cjs");
+const phone = (browser, desktop = false) => remote(browser, new Map([[phoneOrigin, origin]]), desktop);
+
+async function sendFile(from, to, target, name, buffer, drop = false) {
+  await from.locator(`[data-target-id="${target}"]`).click();
+  if (drop) {
+    await from.locator(".file-hero").evaluate((el, {name, bytes}) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File([new Uint8Array(bytes)],name));
+      el.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
+    }, {name, bytes:[...buffer]});
+  } else {
+    await from.locator("#input-file-picker").setInputFiles({
+      name, mimeType: "application/octet-stream", buffer,
     });
-    route.onClose(() => wire.close());
-    page.once("close", () => wire.close());
-  });
-
-  async function connected() {
-    await page.getByText("已加密连接", { exact: true }).waitFor();
-    assert.equal(new URL(page.url()).hash, "");
-    const info = await page.evaluate(() => ({
-      secure: isSecureContext,
-      subtle: typeof crypto.subtle,
-      pairing: JSON.parse(localStorage.getItem("lan_control_session_v2")),
-    }));
-    assert.equal(info.secure, false);
-    assert.equal(info.subtle, "undefined");
-    assert.deepEqual(Object.keys(info.pairing).sort(), ["deviceId", "deviceLabel", "hostFingerprint", "masterKeyB64"]);
-    assert.match(sessions.at(-1), /^[A-Za-z0-9_-]{22}$/);
-    assert.deepEqual(errors, []);
-    return info.pairing.deviceId;
   }
-
-  return { page, requests, sessions, connected, disconnect: () => socket.close(), errors };
+  await from.locator("#upload-speed-label").getByText("完成", { exact: true }).waitFor();
+  const file = to.locator(".shared-file-row").filter({ hasText: name });
+  const downloaded = to.waitForEvent("download");
+  await file.locator(".download-pill").click();
+  const downloadedFile = await downloaded;
+  assert.equal(downloadedFile.suggestedFilename(), name);
+  assert.ok((await readDownload(await downloadedFile.createReadStream())).equals(buffer));
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await headlessChromium();
   try {
     const host = await browser.newPage();
     host.setDefaultTimeout(7000);
-    async function scanURL() {
+    async function scanURL(access = "control") {
       await host.goto(origin + "/host");
       await host.locator("#qr-box svg").waitFor();
+      await host.locator("#nic-tabs button").filter({ hasText: "172.20.10.2" }).click();
+      if (await host.locator("#ticket-access").inputValue() !== access) {
+        const issued = host.waitForResponse("**/api/host/ticket?access=" + access);
+        await host.selectOption("#ticket-access", access);
+        assert.equal((await issued).status(), 200);
+        await host.locator("#ticket-access:enabled").waitFor();
+      }
       const url = new URL(await host.locator("#pairing-url").textContent());
+      assert.equal(url.origin, phoneOrigin);
       assert.ok(url.hash.includes("ticket="));
-      return phoneOrigin + "/" + url.hash;
+      return url.href;
     }
 
     const alice = await phone(browser);
     await alice.page.goto(await scanURL());
     const id = await alice.connected();
+    const windows = process.platform === "win32";
+    assert.equal(await host.locator("#windows-help").isVisible(), windows);
+    assert.equal(await alice.page.locator('[data-mod="meta"]').textContent(), windows ? "Win" : "Cmd ⌘");
+    assert.equal(await alice.page.locator('[data-mod="alt"]').textContent(), windows ? "Alt" : "Opt ⌥");
+    assert.equal(await alice.page.locator("#screen-perm-card").textContent().then(s => s.includes("解锁 Windows")), windows);
+    assert.equal(await alice.page.locator('#deck-grid [data-action="mission_control"]').textContent(), windows ? "任务视图" : "调度中心");
     await alice.page.locator("#e2ee-pill").click();
     await alice.page.getByText(/已启用前向保密/).waitFor();
     await alice.page.locator("#security-details button").click();
@@ -99,11 +84,41 @@ async function main() {
     await alice.page.locator("#clipboard-text").fill("前向保密测试");
     await alice.page.locator("#btn-peer-send-text").click();
     await bob.page.getByText("前向保密测试", { exact: true }).first().waitFor();
-    await alice.page.locator("#input-file-picker").setInputFiles({
-      name: "roundtrip.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(270111, 0x38),
-    });
-    await alice.page.locator("#upload-speed-label").getByText("完成", { exact: true }).waitFor();
+    await bob.page.locator('[data-panel="clipboard"]').click();
+    await sendFile(alice.page, bob.page, idB, "roundtrip.bin", Buffer.alloc(270111, 0x38));
+    await sendFile(bob.page, alice.page, id, "reply.bin", Buffer.alloc(5189, 0x6b));
     assert.deepEqual([...alice.errors, ...bob.errors], []);
+
+    const pc = await phone(browser, true);
+    await pc.page.goto(await scanURL("transfer"));
+    const desktopId = await pc.connected();
+    await pc.page.locator("#panel-clipboard").waitFor();
+    assert.equal(await pc.page.locator("#tabbar").isVisible(), false);
+    assert.equal(await pc.page.locator("#btn-clip-pull").isVisible(), false);
+    await sendFile(pc.page, bob.page, idB, "desktop.bin", Buffer.alloc(33003, 0x5c), true);
+    await host.reload();
+    await host.locator(`#host-target option[value="${desktopId}"]`).waitFor({state: "attached"});
+    await host.selectOption("#host-target", desktopId);
+    await host.locator("#host-file-input").setInputFiles({
+      name: "pc-to-pc.txt", mimeType: "text/plain", buffer: Buffer.from("private to PC"),
+    });
+    await pc.page.locator(".shared-file-row").filter({hasText:"pc-to-pc.txt"}).waitFor();
+    await alice.page.locator("#btn-refresh-files").click();
+    assert.equal(await alice.page.getByText("pc-to-pc.txt", {exact:true}).count(), 0);
+    await pc.page.reload();
+    assert.equal(await pc.connected(), desktopId);
+    assert.equal(await pc.page.locator("#tabbar").isVisible(), false);
+    assert.deepEqual(pc.errors, []);
+    await host.locator(".device-row").filter({ hasText: desktopId }).getByRole("button", { name: "解除授权" }).click();
+    await pc.page.getByText("授权已失效", { exact: true }).waitFor();
+    assert.equal(await host.locator("#host-target").inputValue(), desktopId);
+    assert.deepEqual(await host.locator("#host-target").evaluate(select => ({
+      disabled:select.selectedOptions[0]?.disabled, missing:select.selectedOptions[0]?.text.includes("不可用"),
+    })), {disabled:true, missing:true});
+    await host.locator("#host-file-input").setInputFiles({
+      name: "not-shared.txt", mimeType: "text/plain", buffer: Buffer.from("must not broadcast"),
+    });
+    await host.locator("#host-upload-status").getByText(/重新选择/).waitFor();
 
     await host.reload();
     await host.locator(".device-row").filter({ hasText: idB }).getByRole("button", { name: "解除授权" }).click();
@@ -140,29 +155,33 @@ async function main() {
     // Switch using the same console tab. Nothing should be installed on the browser.
     const plain = new URL(await host.locator("#pairing-url").textContent());
     assert.equal(plain.protocol, "http:");
-    const disconnected = alice.page.waitForRequest("**/api/session/epoch");
-    await host.locator("#mode-https").click();
+    await Promise.all([alice.page.waitForRequest("**/api/session/epoch"), host.locator("#mode-https").click()]);
     await host.locator('#mode-https[aria-pressed="true"]').waitFor();
     const secure = new URL(await host.locator("#pairing-url").textContent());
     assert.equal(secure.protocol, "https:");
+    assert.equal(secure.hostname, "172.20.10.2");
     assert.ok(plain.hash !== secure.hash);
     const downloadReady = host.waitForEvent("download");
     await host.locator("#download-ca").click();
     const download = await downloadReady;
     assert.match(download.suggestedFilename(), /\.cer$/);
-    const der = fs.readFileSync(await download.path());
+    const der = await readDownload(await download.createReadStream());
     assert.equal(new X509Certificate(der).ca, true);
     const fingerprint = createHash("sha256").update(der).digest("hex").toUpperCase();
     assert.equal((await host.locator("#tls-fingerprint").textContent()).replace(/\s/g, ""), fingerprint);
     await host.reload();
     await host.locator('#mode-https[aria-pressed="true"]').waitFor();
-    await disconnected;
+    assert.equal(new URL(await host.locator("#pairing-url").textContent()).hostname, "172.20.10.2");
     host.once("dialog", d => d.accept());
     await host.locator("#mode-http").click();
     await host.locator('#mode-http[aria-pressed="true"]').waitFor();
     assert.equal(new URL(await host.locator("#pairing-url").textContent()).protocol, "http:");
     assert.equal(await host.locator("#download-ca").isVisible(), false);
     assert.equal(await alice.connected(), id);
+    await host.evaluate(() => render({ ...latestState, nics: [] }));
+    await host.locator("#no-lan").waitFor();
+    assert.equal(await host.locator("#pairing-url").textContent(), "");
+    assert.equal(await host.locator("#qr-box svg").count(), 0);
   } finally {
     await browser.close();
   }

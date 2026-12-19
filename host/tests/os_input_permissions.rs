@@ -17,7 +17,16 @@ fn maps_standard_navigation_and_alphanumeric_keys_to_macos_keycodes() {
 fn reports_structured_platform_permission_status() {
     let status = check_input_permissions();
     assert!(!status.platform.is_empty());
-    if !status.accessibility_granted {
+    #[cfg(windows)]
+    {
+        assert_eq!(status.platform, "windows");
+        assert_eq!(status.accessibility_granted, status.guidance.is_none());
+        assert_eq!(
+            status.screen_capture_granted,
+            status.screen_guidance.is_none()
+        );
+    }
+    if status.platform == "macos" && !status.accessibility_granted {
         assert!(
             status
                 .guidance

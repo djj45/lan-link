@@ -221,3 +221,36 @@ async fn a_missing_pairing_store_cannot_reassign_existing_file_grants() {
     assert!(!app.peers.can_device_access_file("private.txt", "carol"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn a_replacement_preserving_the_length_and_timestamp_does_not_inherit_a_grant() {
+    use lan_control_host::file_transfer::FileTransferStore;
+    let dir = std::env::temp_dir().join(format!("lan-object-{}", std::process::id()));
+    let files = FileTransferStore::new(&dir);
+    let hub = PeerHub::with_directory(&dir);
+    let data = futures_util::stream::iter([Ok::<_, &str>(b"first".as_slice())]);
+    let original = files.save_stream("pic.txt", data).await.unwrap();
+    hub.record_and_announce_file(
+        original,
+        FileShareOrigin {
+            from_device_id: "a".into(),
+            from_label: "Phone".into(),
+            target_device_id: Some("b".into()),
+            target_label: None,
+        },
+    )
+    .unwrap();
+    let path = dir.join("pic.txt");
+    assert!(hub.can_device_access_file("pic.txt", "b"));
+    let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::rename(&path, dir.join("previous.txt")).unwrap();
+    std::fs::write(&path, b"other").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert!(!hub.can_device_access_file("pic.txt", "b"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

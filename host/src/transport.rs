@@ -168,14 +168,7 @@ impl Transport {
             Err(e) => return Err(e),
         };
         let mut settings: Settings = if existed {
-            let file = fs::File::open(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
-                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                }
-            }
+            let file = crate::storage::open_private(path)?;
             serde_json::from_reader(file)?
         } else {
             Settings::default()

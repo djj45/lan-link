@@ -70,7 +70,7 @@ export function buildNormTapCommand(
   reqId: string,
   normX: number,
   normY: number,
-  button: "left" | "right" = "left",
+  button: "left" | "right" | "middle" = "left",
   clicks = 1,
 ): CommandEnvelope {
   return createCommand(reqId, "pointer", "tap_norm", {
@@ -294,5 +294,75 @@ export class ScreenViewportTransform {
       imageW,
       imageH,
     );
+  }
+}
+
+export function screenHelpForHost(platform: string) {
+  if (platform === "windows") {
+    return {
+      title: "Windows 桌面暂不可用",
+      detail: "请在电脑上解锁 Windows，确认显示器已连接，并在当前用户桌面运行 LAN Control。锁屏和系统安全提示期间暂停画面。",
+      button: "重新检查桌面",
+    };
+  }
+  return {
+    title: "需开启电脑「录屏与系统录音」权限",
+    detail: "在 Mac「系统设置 → 隐私与安全 → 录屏与系统录音」中允许运行 LAN Control 的终端或应用录屏。",
+    button: "在电脑端弹出录屏授权",
+  };
+}
+
+export function renderScreenHelp(platform: string): void {
+  const help = screenHelpForHost(platform);
+  const card = document.getElementById("screen-perm-card")!;
+  card.querySelector(".hint-primary")!.textContent = help.title;
+  card.querySelector(".hint-sub")!.textContent = help.detail;
+  document.getElementById("btn-request-screen-perm")!.textContent = help.button;
+}
+
+// Retain only the newest queued packet. clear() also invalidates any decode
+// already underway when the desktop locks, the monitor changes or the WS closes.
+export class ScreenDecoder {
+  private version = 0;
+  private busy = false;
+  private queued: Uint8Array | null = null;
+  private readonly draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void;
+  private readonly decode: (frame: DecodedScreenFrame) => Promise<ImageBitmap>;
+
+  constructor(
+    draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void,
+    decode = (frame: DecodedScreenFrame) =>
+      createImageBitmap(new Blob([new Uint8Array(frame.jpegBytes)], { type: "image/jpeg" })),
+  ) {
+    this.draw = draw;
+    this.decode = decode;
+  }
+
+  clear(): void {
+    this.version++;
+    this.queued = null;
+  }
+
+  push(bytes: Uint8Array): void {
+    this.queued = bytes;
+    if (!this.busy) void this.process();
+  }
+
+  private async process(): Promise<void> {
+    this.busy = true;
+    while (this.queued) {
+      const version = this.version;
+      const frame = decodeScreenFrame(this.queued);
+      this.queued = null;
+      if (!frame) continue;
+      try {
+        const bitmap = await this.decode(frame);
+        if (version === this.version) this.draw(frame, bitmap);
+        else bitmap.close();
+      } catch {
+        // Drop corrupt frames and keep processing the next packet.
+      }
+    }
+    this.busy = false;
   }
 }

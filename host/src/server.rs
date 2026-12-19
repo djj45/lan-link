@@ -22,7 +22,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Semaphore};
 use zeroize::Zeroizing;
 
-use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink};
+use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink, MouseButton};
 use crate::crypto::{
     base64url_decode, build_lancry1_header, derive_lancry1_key, derive_subkey,
     encrypt_lancry1_chunk, http_exchange_key, open_b64_token, random_bytes, seal_b64_token,
@@ -30,45 +30,54 @@ use crate::crypto::{
     LANCRY1_DEFAULT_CHUNK_SIZE, WS_KIND_BINARY, WS_KIND_TEXT,
 };
 use crate::file_transfer::{default_transfer_dir, FileTransferStore};
-use crate::pairing::{unix_now_ms, PairingStore};
+use crate::pairing::{unix_now_ms, Access, PairingStore};
 use crate::peer_hub::{FileShareOrigin, OnlinePeerInfo, PeerBusEvent, PeerHub};
 use crate::screen_stream::{
     check_screen_capture_permission, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
     ScreenStreamConfig, ScreenStreamManager,
 };
 
-const INDEX_HTML: &str = include_str!("../../web/dist/index.html");
-const STYLES_CSS: &str = include_str!("../../web/dist/styles.css");
-const MANIFEST_JSON: &str = include_str!("../../web/dist/manifest.webmanifest");
+macro_rules! web_asset {
+    ($file:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/remote/", $file))
+    };
+}
 
-const CRYPTO_NOTICES: &str = include_str!("../../web/dist/vendor/lan-crypto/LICENSES.txt");
-const CRYPTO_MODULE_JS: &str = include_str!("../../web/dist/vendor/lan-crypto/lan_crypto.js");
-const CRYPTO_MODULE_WASM: &[u8] =
-    include_bytes!("../../web/dist/vendor/lan-crypto/lan_crypto_bg.wasm");
+const INDEX_HTML: &str = web_asset!("index.html");
+const STYLES_CSS: &str = web_asset!("styles.css");
+const MANIFEST_JSON: &str = web_asset!("manifest.webmanifest");
 
-const ASSET_BOOTSTRAP_JS: &str = include_str!("../../web/dist/assets/bootstrap.js");
-const ASSET_APP_JS: &str = include_str!("../../web/dist/assets/app.js");
-const ASSET_CRYPTO_JS: &str = include_str!("../../web/dist/assets/protocol/crypto.js");
-const ASSET_FRAMES_JS: &str = include_str!("../../web/dist/assets/protocol/frames.js");
-const ASSET_SESSION_CLIENT_JS: &str =
-    include_str!("../../web/dist/assets/protocol/session_client.js");
-const ASSET_SESSION_STORE_JS: &str =
-    include_str!("../../web/dist/assets/protocol/session_store.js");
-const ASSET_REGISTRY_JS: &str = include_str!("../../web/dist/assets/capabilities/registry.js");
-const ASSET_TOUCHPAD_JS: &str = include_str!("../../web/dist/assets/capabilities/touchpad.js");
-const ASSET_KEYBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/keyboard.js");
-const ASSET_DECK_JS: &str = include_str!("../../web/dist/assets/capabilities/deck.js");
-const ASSET_CLIPBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/clipboard.js");
-const ASSET_SCREEN_JS: &str = include_str!("../../web/dist/assets/capabilities/screen.js");
-const ASSET_FILES_JS: &str = include_str!("../../web/dist/assets/capabilities/files.js");
-const ASSET_PEERS_JS: &str = include_str!("../../web/dist/assets/capabilities/peers.js");
-const ASSET_TRANSFER_UI_JS: &str =
-    include_str!("../../web/dist/assets/capabilities/transfer_ui.js");
+const CRYPTO_NOTICES: &str = web_asset!("vendor/lan-crypto/LICENSES.txt");
+const CRYPTO_MODULE_JS: &str = web_asset!("vendor/lan-crypto/lan_crypto.js");
+const CRYPTO_MODULE_WASM: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/remote/vendor/lan-crypto/lan_crypto_bg.wasm"
+));
+
+const ASSET_BOOTSTRAP_JS: &str = web_asset!("assets/bootstrap.js");
+const ASSET_APP_JS: &str = web_asset!("assets/app.js");
+const ASSET_CRYPTO_JS: &str = web_asset!("assets/protocol/crypto.js");
+const ASSET_FRAMES_JS: &str = web_asset!("assets/protocol/frames.js");
+const ASSET_SESSION_CLIENT_JS: &str = web_asset!("assets/protocol/session_client.js");
+const ASSET_SESSION_STORE_JS: &str = web_asset!("assets/protocol/session_store.js");
+const ASSET_REGISTRY_JS: &str = web_asset!("assets/capabilities/registry.js");
+const ASSET_TOUCHPAD_JS: &str = web_asset!("assets/capabilities/touchpad.js");
+const ASSET_KEYBOARD_JS: &str = web_asset!("assets/capabilities/keyboard.js");
+const ASSET_DECK_JS: &str = web_asset!("assets/capabilities/deck.js");
+const ASSET_CLIPBOARD_JS: &str = web_asset!("assets/capabilities/clipboard.js");
+const ASSET_SCREEN_JS: &str = web_asset!("assets/capabilities/screen.js");
+const ASSET_FILES_JS: &str = web_asset!("assets/capabilities/files.js");
+const ASSET_PEERS_JS: &str = web_asset!("assets/capabilities/peers.js");
+const ASSET_COMPUTERS_JS: &str = web_asset!("assets/capabilities/computers.js");
+const ASSET_TRANSFER_UI_JS: &str = web_asset!("assets/capabilities/transfer_ui.js");
 
 pub struct AppState {
     pub pairing: Mutex<PairingStore>,
     pub capabilities: CapabilityRegistry,
     pub sink: Mutex<Box<dyn InputSink + Send>>,
+    // Updated only while holding the sink lock. A disconnection may only
+    // release a button still held by that particular control session.
+    drag_owner: Mutex<Option<String>>,
     pub screen: Arc<ScreenStreamManager>,
     pub files: FileTransferStore,
     pub peers: PeerHub,
@@ -81,6 +90,13 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn granted_capabilities(&self, access: Access) -> Vec<&'static str> {
+        match access {
+            Access::Control => self.capabilities.registered_names(),
+            Access::Transfer => Vec::new(),
+        }
+    }
+
     pub fn new(
         pairing: PairingStore,
         capabilities: CapabilityRegistry,
@@ -137,6 +153,7 @@ impl AppState {
             handshake_slots: Arc::new(Semaphore::new(4)),
             capabilities,
             sink: Mutex::new(sink),
+            drag_owner: Mutex::new(None),
             screen,
             peers,
             files,
@@ -268,6 +285,7 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
         "capabilities/files.js" => Some(ASSET_FILES_JS),
         "capabilities/peers.js" => Some(ASSET_PEERS_JS),
+        "capabilities/computers.js" => Some(ASSET_COMPUTERS_JS),
         "capabilities/transfer_ui.js" => Some(ASSET_TRANSFER_UI_JS),
         _ => None,
     };
@@ -298,6 +316,7 @@ pub struct SealedEnvelope {
 }
 
 struct AuthenticatedDeviceContext {
+    access: Access,
     device_id: String,
     device_label: String,
     exchange_key: Zeroizing<[u8; 32]>,
@@ -344,11 +363,12 @@ fn authenticate_http_request(
     let device_id = read("x-lan-device")?;
     let auth_b64 = read("x-lan-auth")?;
     let sid = read("x-lan-session")?;
-    let (device_label, http_key, host_fingerprint, revoked) = {
+    let (access, device_label, http_key, host_fingerprint, revoked) = {
         let store = state.pairing.lock().expect("pairing lock");
         let dev = store.get_trusted_device(device_id).ok_or(UNTRUSTED)?;
         let (keys, revoked) = store.session_access(device_id, sid).ok_or(UNTRUSTED)?;
         (
+            dev.access,
             dev.device_label.clone(),
             Zeroizing::new(*keys.http_key()),
             store.host_fingerprint(),
@@ -371,6 +391,7 @@ fn authenticate_http_request(
         return Err(UNTRUSTED);
     }
     Ok(AuthenticatedDeviceContext {
+        access,
         revoked,
         device_id: device_id.to_owned(),
         device_label,
@@ -707,7 +728,7 @@ async fn api_files_download(
     };
     if !state
         .peers
-        .permits_open_file(&safe_name, &ctx.device_id, &meta)
+        .permits_open_file(&safe_name, &ctx.device_id, &meta, &file)
     {
         return missing();
     }
@@ -813,7 +834,9 @@ async fn api_verify_session(State(state): State<Arc<AppState>>, headers: HeaderM
             "deviceId": ctx.device_id,
             "deviceLabel": ctx.device_label,
             "hostFingerprint": ctx.host_fingerprint,
-            "capabilities": state.capabilities.registered_names(),
+            "hostPlatform": std::env::consts::OS,
+            "access": ctx.access,
+            "capabilities": state.granted_capabilities(ctx.access),
         }),
     )
 }
@@ -840,12 +863,15 @@ async fn ws_upgrade(
     let Some(sid) = params.get("sid") else {
         return UNTRUSTED.into_response();
     };
-    let (ws_key, revoked) = {
+    let (ws_key, revoked, access) = {
         let store = state.pairing.lock().expect("pairing lock");
+        let Some(device) = store.get_trusted_device(&device_id) else {
+            return UNTRUSTED.into_response();
+        };
         let Some((keys, revoked)) = store.session_access(&device_id, sid) else {
             return UNTRUSTED.into_response();
         };
-        (Zeroizing::new(*keys.ws_key()), revoked)
+        (Zeroizing::new(*keys.ws_key()), revoked, device.access)
     };
     let auth_key = Zeroizing::new(ws_auth_key(&ws_key));
     let aad = format!("ws-auth-v3|{device_id}|{sid}");
@@ -883,7 +909,7 @@ async fn ws_upgrade(
     ws.max_message_size(32 * 1024 * 1024)
         .max_frame_size(32 * 1024 * 1024)
         .on_upgrade(move |socket| {
-            handle_control_session(socket, device_id, cipher, state, revoked, presence)
+            handle_control_session(socket, device_id, cipher, state, revoked, presence, access)
         })
 }
 
@@ -908,6 +934,7 @@ fn format_capability_error(err: CapabilityError) -> String {
     match err {
         CapabilityError::UnknownCapability(c) => format!("unknown_capability:{c}"),
         CapabilityError::UnknownAction { cap, action } => format!("unknown_action:{cap}.{action}"),
+        CapabilityError::Unavailable(resource) => format!("unavailable:{resource}"),
         CapabilityError::InvalidArgument(msg) => format!("invalid_argument:{msg}"),
     }
 }
@@ -919,8 +946,37 @@ struct PresenceGuard {
     sid: String,
 }
 
+impl PresenceGuard {
+    fn track_drag(&self, cmd: &Command) {
+        if cmd.cap != "pointer" {
+            return;
+        }
+        let held = match cmd.action.as_str() {
+            "drag_lock" => cmd.args.get("active").is_some_and(|value| value == "true"),
+            "drag_norm" => match cmd.args.get("phase").map(String::as_str) {
+                Some("start") => true,
+                Some("end") => false,
+                _ => return,
+            },
+            "click" | "tap_norm" if cmd.args.get("button").is_none_or(|value| value == "left") => {
+                false
+            }
+            _ => return,
+        };
+        *self.state.drag_owner.lock().expect("drag lock") = held.then(|| self.sid.clone());
+    }
+}
+
 impl Drop for PresenceGuard {
     fn drop(&mut self) {
+        {
+            let mut sink = self.state.sink.lock().expect("sink lock");
+            let mut owner = self.state.drag_owner.lock().expect("drag lock");
+            if owner.as_ref() == Some(&self.sid) {
+                sink.set_mouse_button(MouseButton::Left, false);
+                *owner = None;
+            }
+        }
         self.state
             .pairing
             .lock()
@@ -1028,7 +1084,8 @@ async fn handle_control_session(
     mut cipher: WsCipherSession,
     state: Arc<AppState>,
     mut revoked: watch::Receiver<()>,
-    _presence: PresenceGuard,
+    presence: PresenceGuard,
+    access: Access,
 ) {
     state
         .peers
@@ -1080,6 +1137,7 @@ async fn handle_control_session(
 
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE);
                         if kind == WS_KIND_BINARY {
+                            if access != Access::Control { continue; }
                             let mut sink = state.sink.lock().expect("sink lock");
                             if revoked.has_changed().is_err() { break; }
                             let _ = state.capabilities.handle_pointer_bytes(&plain, &mut **sink);
@@ -1096,6 +1154,17 @@ async fn handle_control_session(
                                 }
                                 Ok(IncomingTextEnvelope::Command(cmd)) => {
                                     let id = cmd.id.clone();
+                                    // Guard every command, including screen subscriptions
+                                    // which bypass the capability registry.
+                                    if access != Access::Control {
+                                        let denied = serde_json::json!({
+                                            "id":id, "ok":false, "error":"transfer_only"
+                                        }).to_string();
+                                        if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_TEXT, denied.as_bytes()).await {
+                                            break;
+                                        }
+                                        continue;
+                                    }
 
                                     if cmd.cap == "screen" && (cmd.action == "subscribe" || cmd.action == "unsubscribe") {
                                         let mut initial_frame: Option<Arc<ScreenFrame>> = None;
@@ -1136,7 +1205,9 @@ async fn handle_control_session(
                                     let dispatch_res = {
                                         let mut sink = state.sink.lock().expect("sink lock");
                                         if revoked.has_changed().is_err() { break; }
-                                        state.capabilities.dispatch(&cmd, &mut **sink)
+                                        let result = state.capabilities.dispatch(&cmd, &mut **sink);
+                                        if result.is_ok() { presence.track_drag(&cmd); }
+                                        result
                                     };
                                     let ack = match dispatch_res {
                                         Ok(data) => CommandAck {
@@ -1178,8 +1249,13 @@ async fn handle_control_session(
                     _ => {}
                 }
             }
-            Some(frame) = wait_for_next_screen_frame(&mut screen_rx) => {
-                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
+            frame = wait_for_next_screen_frame(&mut screen_rx) => {
+                let (kind, bytes) = match &frame {
+                    Some(frame) => (WS_KIND_BINARY, frame.wire_bytes.as_slice()),
+                    None if cfg!(windows) => (WS_KIND_TEXT, br#"{"type":"screen_unavailable"}"#.as_slice()),
+                    None => continue,
+                };
+                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, kind, bytes).await {
                     break;
                 }
             }

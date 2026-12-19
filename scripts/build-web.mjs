@@ -7,7 +7,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const webRoot = path.join(repoRoot, "web");
 const srcDir = path.join(webRoot, "src");
-const distDir = path.join(webRoot, "dist");
+// Cargo may build several Windows architectures in parallel. Never let a
+// target clear another target's embedded assets or the standalone npm build.
+const cargo = process.argv[2] === "--cargo";
+const distDir = cargo ? path.join(process.env.OUT_DIR, "remote") : path.join(webRoot, "dist");
 
 function ensureCleanDir(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
@@ -35,6 +38,7 @@ function compileTsTree(currentSrc, currentOut) {
 }
 
 ensureCleanDir(distDir);
+if (cargo) fs.writeFileSync(path.join(distDir, "package.json"), '{"type":"module"}\n');
 const cryptoDir = "vendor/lan-crypto";
 fs.mkdirSync(path.join(distDir, cryptoDir), { recursive: true });
 for (const file of ["lan_crypto.js", "lan_crypto_bg.wasm", "LICENSES.txt"]) {

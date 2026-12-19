@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -12,14 +13,53 @@ use lan_control_host::transport::{LaunchOptions, Mode, Transport};
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    let from_explorer = args.is_empty();
+    let result = run(args).await;
+    #[cfg(windows)]
+    if from_explorer {
+        if let Err(error) = &result {
+            lan_control_host::windows_desktop::show_startup_error(error);
+        }
+    }
+    result
+}
+
+async fn run(args: Vec<String>) -> std::io::Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("lan-control-host [--open] [--http | --https] [--local-cert | --tls-host NAME --tls-cert CHAIN.pem --tls-key KEY.pem]");
+        #[cfg(windows)]
+        println!("Double-click to open the console. Settings and pairings are saved under %LOCALAPPDATA%\\LAN Control.");
+        #[cfg(windows)]
+        println!("Use --check to verify private storage and desktop availability without starting the service.");
+        #[cfg(not(windows))]
         println!("The console can switch modes live. The last successful selection is saved in this working directory.");
         return Ok(());
     }
-    let should_open_console = args.iter().any(|a| a == "--open");
+    #[cfg(windows)]
+    if args == ["--check"] {
+        lan_control_host::windows_desktop::configure_dpi();
+        let dir = lan_control_host::windows_desktop::prepare_data_directory()?;
+        println!("Private Windows storage verified in {}", dir.display());
+        let perms = check_input_permissions();
+        println!(
+            "Interactive desktop {}. Screen available {}.",
+            perms.accessibility_granted, perms.screen_capture_granted
+        );
+        return Ok(());
+    }
+    let should_open_console =
+        (cfg!(windows) && args.is_empty()) || args.iter().any(|a| a == "--open");
 
     let options = LaunchOptions::parse(args.into_iter().filter(|arg| arg != "--open"))?;
+
+    #[cfg(windows)]
+    let state_dir = {
+        lan_control_host::windows_desktop::configure_dpi();
+        lan_control_host::windows_desktop::prepare_data_directory()?
+    };
+    #[cfg(not(windows))]
+    let state_dir = std::path::Path::new(".");
 
     let port: u16 = std::env::var("LAN_CONTROL_PORT")
         .ok()
@@ -29,14 +69,23 @@ async fn main() -> std::io::Result<()> {
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let port = listener.local_addr()?.port();
-    let pairing = PairingStore::load_with_persistence(".lan-control-state.json").map_err(|e| {
+    let pairing_path = state_dir.join(".lan-control-state.json");
+    let pairing = PairingStore::load_with_persistence(&pairing_path).map_err(|e| {
         std::io::Error::new(
             e.kind(),
-            format!("Cannot load .lan-control-state.json: {e}"),
+            format!("Cannot load {}. {e}", pairing_path.display()),
         )
     })?;
-    let transport=Transport::load(".lan-control-transport.json",options).map_err(|e|
-        std::io::Error::new(e.kind(),format!("Cannot start requested transport. Check .lan-control-transport.json and certificate files. {e}")))?;
+    let settings_path = state_dir.join(".lan-control-transport.json");
+    let transport = Transport::load(&settings_path, options).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "Cannot start requested transport. Check {} and certificate files. {e}",
+                settings_path.display()
+            ),
+        )
+    })?;
     let mode = transport.mode();
     let mut pairing = pairing.with_transport(transport);
     let perms = check_input_permissions();
@@ -69,7 +118,7 @@ async fn main() -> std::io::Result<()> {
         println!("       {guide}");
     }
     if perms.screen_capture_granted {
-        println!("[OK] Screen capture permission: GRANTED (ScreenCaptureKit ready)");
+        println!("[OK] Screen capture ready ({})", perms.platform);
     } else if let Some(sguide) = perms.screen_guidance {
         println!("[INFO] Screen capture permission not yet granted (needed only for 画面 tab):");
         println!("       {sguide}");
@@ -103,6 +152,10 @@ async fn main() -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         {
             let _ = Command::new("open").arg(&console_url).spawn();
+        }
+        #[cfg(windows)]
+        if !lan_control_host::windows_desktop::open_console(port) {
+            eprintln!("请在这台电脑的浏览器打开 {console_url}");
         }
     }
 

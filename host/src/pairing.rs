@@ -10,7 +10,7 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::net_discovery::discover_system_lan_candidates;
+use crate::net_discovery::{rank_lan_candidates, system_ipv4_interfaces, NicCandidate};
 use crate::storage::write_private_json;
 use crate::transport::{Mode, Transport};
 
@@ -19,14 +19,27 @@ use crate::crypto::{
     hex_encode, host_pubkey_fingerprint, open_b64_token, random_bytes, x25519_base, x25519_ecdh,
 };
 
+/// Chosen on the issuing computer. No field supplied by the Remote can
+/// grant more authority than the live, single-use ticket permits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    #[default]
+    Control,
+    Transfer,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairingTicket {
+    pub access: Access,
     pub code: String,
     pub expires_at_sec: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
+    #[serde(default)]
+    pub access: Access,
     #[serde(default)]
     pub mode: Mode,
     pub device_id: String,
@@ -55,6 +68,7 @@ impl TrustedDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustedDeviceSummary {
+    pub access: Access,
     pub mode: Mode,
     pub device_id: String,
     pub device_label: String,
@@ -200,12 +214,14 @@ impl PairingChallenge {
 
 pub struct PairingStore {
     pub(crate) transport: Transport,
+    lan_interfaces: fn() -> Vec<NicCandidate>,
     host_secret_key: [u8; 32],
     host_public_key: OnceLock<[u8; 32]>,
     trusted_devices: HashMap<String, TrustedDevice>,
     sessions: HashMap<String, HashMap<String, sessions::LiveSession>>,
     retired_ids: BTreeSet<String>,
     active_ticket: Option<PairingTicket>,
+    ticket_access: Access,
     persistence_path: Option<PathBuf>,
 }
 
@@ -228,12 +244,14 @@ impl PairingStore {
     pub fn new() -> Self {
         Self {
             transport: Transport::default(),
+            lan_interfaces: system_ipv4_interfaces,
             host_secret_key: random_bytes::<32>(),
             host_public_key: OnceLock::new(),
             trusted_devices: HashMap::new(),
             sessions: HashMap::new(),
             retired_ids: BTreeSet::new(),
             active_ticket: None,
+            ticket_access: Access::default(),
             persistence_path: None,
         }
     }
@@ -258,14 +276,7 @@ impl PairingStore {
             }
             Ok(_) => {}
         }
-        let file = fs::File::open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-        }
+        let file = crate::storage::open_private(path)?;
         let parsed: PersistedPairingData = serde_json::from_reader(file)?;
         store.retired_ids = parsed.retired_ids;
         // Pre-encryption state has no key fields at all. Only these devices need a new scan.
@@ -341,20 +352,23 @@ impl PairingStore {
         )
     }
 
-    /// All QR surfaces share the exact same authority and URL scheme.
+    pub fn with_lan_discovery(mut self, interfaces: fn() -> Vec<NicCandidate>) -> Self {
+        self.lan_interfaces = interfaces;
+        self
+    }
+
+    /// Refresh interfaces for each poll, including hotspot address changes.
+    /// Do not advertise a loopback QR when the computer is offline.
     pub fn pairing_links(&self, port: u16, ticket_code: &str) -> Vec<(String, String, String)> {
         let policy = self.transport.current();
-        let mut addresses = if let Some(domain) = policy.external_host() {
+        let addresses = if let Some(domain) = policy.external_host() {
             vec![("TLS".to_owned(), domain.to_owned())]
         } else {
-            discover_system_lan_candidates()
+            rank_lan_candidates(&(self.lan_interfaces)())
                 .into_iter()
                 .map(|c| (c.interface_name, c.ip.to_string()))
                 .collect::<Vec<_>>()
         };
-        if addresses.is_empty() {
-            addresses.push(("lo0".into(), "127.0.0.1".into()));
-        }
         addresses
             .into_iter()
             .map(|(name, address)| {
@@ -382,6 +396,13 @@ impl PairingStore {
         )
     }
 
+    pub fn set_ticket_access(&mut self, access: Access) {
+        if self.ticket_access != access {
+            self.active_ticket = None;
+            self.ticket_access = access;
+        }
+    }
+
     pub fn issue_ticket(
         &mut self,
         code: impl Into<String>,
@@ -390,6 +411,7 @@ impl PairingStore {
     ) -> PairingTicket {
         // An explicit refresh retires the previous QR even if it was never scanned.
         let ticket = PairingTicket {
+            access: self.ticket_access,
             code: code.into(),
             expires_at_sec: now_sec.saturating_add(ttl_sec),
         };
@@ -493,6 +515,7 @@ impl PairingStore {
             }
         }
         let trusted = TrustedDevice {
+            access: ticket.access,
             mode: self.mode(),
             device_id: id.clone(),
             device_label: initial_label(&inner.device_label),
@@ -584,6 +607,7 @@ impl PairingStore {
             .trusted_devices
             .values()
             .map(|d| TrustedDeviceSummary {
+                access: d.access,
                 mode: d.mode,
                 device_id: d.device_id.clone(),
                 device_label: d.device_label.clone(),

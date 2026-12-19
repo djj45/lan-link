@@ -27,17 +27,33 @@ export function filterOtherOnlinePeers(
   return peers.filter((p) => p.deviceId !== selfDeviceId);
 }
 
+export function distinguishPeerLabels(peers: readonly OnlinePeer[]): OnlinePeer[] {
+  const names = new Map<string, number>();
+  const suffixes = new Map<string, number>();
+  for (const { deviceLabel, deviceId } of peers) {
+    const suffix = deviceId.slice(-4);
+    names.set(deviceLabel, (names.get(deviceLabel) ?? 0) + 1);
+    suffixes.set(suffix, (suffixes.get(suffix) ?? 0) + 1);
+  }
+  return peers.map(peer => {
+    if (names.get(peer.deviceLabel) === 1) return peer;
+    const suffix = peer.deviceId.slice(-4);
+    const id = suffixes.get(suffix) === 1 ? suffix : peer.deviceId;
+    return { ...peer, deviceLabel: peer.deviceLabel + " · " + id };
+  });
+}
+
 // A disappearing phone must not silently expand the audience to everyone.
 export function resolveTransferTarget(id: TransferTargetId, peers: readonly OnlinePeer[]) {
-  if (id === "all") return { id, label: "全部设备", phoneTarget: "all", hint: "所有已配对手机都能下载，电脑会保存明文文件。" };
-  if (id === "host") return { id, label: "电脑", phoneTarget: null, hint: "文件仅传到电脑，以明文保存。其他手机无法下载。" };
+  if (id === "all") return { id, label: "全部设备", phoneTarget: "all", hint: "所有已配对和今后配对的设备都能下载。主机会保存明文文件。" };
+  if (id === "host") return { id, label: "主机", phoneTarget: null, hint: "文件仅传到主机，以明文保存。其他设备无法下载。" };
   const peer = peers.find(p => p.deviceId === id);
   if (!peer) return null;
   return {
     id,
     label: peer.deviceLabel,
     phoneTarget: id,
-    hint: `发给 ${peer.deviceLabel}。电脑会解密转发，并保存明文文件。`,
+    hint: `发给 ${peer.deviceLabel}。主机会解密转发，并保存明文文件。`,
   };
 }
 

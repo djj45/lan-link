@@ -47,3 +47,64 @@ fn encodes_binary_screen_frames_and_manages_refcounted_subscriptions() {
         "last unsubscribe clears cached frame buffer"
     );
 }
+
+#[test]
+fn switching_displays_and_ending_the_stream_discard_pixels_and_input_bounds() {
+    let rect = Arc::new(Mutex::new(None));
+    let mgr = ScreenStreamManager::new_headless_for_test(rect.clone());
+    let rx = mgr.subscribe(ScreenStreamConfig::default());
+    mgr.inject_test_frame(&[1, 2, 3], 1920, 1080);
+    mgr.reconfigure(ScreenStreamConfig {
+        display_index: 1,
+        ..Default::default()
+    });
+    assert!(rx.borrow().is_none());
+    assert!(rect.lock().unwrap().is_none());
+    mgr.inject_test_frame(&[4, 5, 6], 900, 1440);
+    mgr.unsubscribe();
+    assert!(rect.lock().unwrap().is_none());
+}
+
+#[test]
+fn scales_windows_displays_without_upscaling_or_overflow() {
+    use ScreenQualityPreset::*;
+    assert_eq!(Eco.output_size(3840, 2160), Some((1280, 720)));
+    assert_eq!(Balanced.output_size(1080, 1920), Some((1080, 1920)));
+    assert_eq!(Hd.output_size(5120, 2880), Some((2560, 1440)));
+    assert_eq!(Native.output_size(7680, 4320), Some((4096, 2304)));
+    assert_eq!(Native.output_size(4320, 7680), Some((2304, 4096)));
+    assert_eq!(Native.output_size(0, 1080), None);
+    assert_eq!(Native.output_size(1920, -1), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_bgra_frame_uses_the_existing_jpeg_wire_protocol_without_a_live_desktop() {
+    use lan_control_host::screen_stream::{LogicalDisplayRect, ScreenFrame};
+    let rect = LogicalDisplayRect {
+        x: -32.,
+        y: 0.,
+        width: 32.,
+        height: 24.,
+    };
+    let pixels = [0u8, 128, 255, 0].repeat(32 * 24);
+    let encode = |data: &[u8]| {
+        ScreenFrame::from_windows_bgra(
+            23,
+            (1, 2),
+            rect,
+            (32, 24),
+            ScreenQualityPreset::Balanced,
+            data,
+        )
+    };
+    let frame = encode(&pixels).unwrap();
+    assert_eq!(frame.logical_rect, rect);
+    assert_eq!(
+        &frame.wire_bytes[..12],
+        &[16, 1, 2, 0, 0, 32, 0, 24, 0, 0, 0, 23]
+    );
+    assert_eq!(&frame.wire_bytes[12..14], &[255, 216]);
+    assert!(frame.wire_bytes.ends_with(&[255, 217]));
+    assert!(encode(&pixels[4..]).is_none());
+}

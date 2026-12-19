@@ -97,3 +97,45 @@ async fn simultaneous_uploads_publish_distinct_intact_files_and_clean_up_failed_
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 8);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn portable_uploads_do_not_create_windows_devices_streams_or_aliases() {
+    let dir = std::env::temp_dir().join(format!("lan-win-names-{}", std::process::id()));
+    let store = FileTransferStore::new(&dir);
+    let long = format!("{}.jpg", "📷照片".repeat(90));
+    for name in [
+        "con.txt",
+        "PRN",
+        "aux .pdf",
+        "nul",
+        "COm2.log",
+        "lpt¹.zip",
+        "CONOUT$",
+        "track.mp3:info",
+        "a|b<c>d?e*f\".txt",
+        "文档. ",
+        ". .hidden",
+        &long,
+        &long,
+    ] {
+        let entry = store
+            .save_stream(name, futures_util::stream::iter([Ok::<_, &str>(b"data")]))
+            .await
+            .unwrap();
+        assert!(!entry.name.contains([':', '?', '*', '"', '|', '<', '>']));
+        assert!(!entry.name.starts_with('.') && !entry.name.ends_with(['.', ' ']));
+        assert!(entry.name.len() <= 255);
+        if name == long {
+            assert!(entry.name.ends_with(".jpg"));
+        } else {
+            assert_ne!(entry.name, name);
+        }
+        assert!(
+            store.open_for_download(&entry.name).await.is_ok(),
+            "{}",
+            entry.name
+        );
+    }
+    assert!(store.open_for_download("track.mp3:info").await.is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

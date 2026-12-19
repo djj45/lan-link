@@ -40,6 +40,7 @@ fn main() {
 
     let status = Command::new(find_node_binary())
         .arg(&script_path)
+        .arg("--cargo")
         .status()
         .expect("failed to execute scripts/build-web.mjs via node");
     assert!(status.success(), "scripts/build-web.mjs failed");

@@ -7,8 +7,22 @@ import {
   formatDistinctDeviceLabel,
   formatFileProvenanceBadge,
   isPreviewableImageName,
+  distinguishPeerLabels,
   resolveTransferTarget,
 } from "../src/capabilities/peers.ts";
+
+test("duplicate computer names are distinct in the recipient picker and delivery hint", () => {
+  const peers = [
+    { deviceId: "rem_101abcd", deviceLabel: "电脑" },
+    { deviceId: "rem_201abcd", deviceLabel: "电脑" },
+    { deviceId: "rem_77", deviceLabel: "工作手机" },
+  ];
+  const sorted = distinguishPeerLabels(peers);
+  assert.equal(new Set(sorted.map(peer => peer.deviceLabel)).size, 3);
+  assert.equal(sorted[2]?.deviceLabel, "工作手机");
+  assert.ok(resolveTransferTarget("rem_201abcd", sorted)?.hint.includes(sorted[1]!.deviceLabel));
+  assert.equal(peers[0]!.deviceLabel, "电脑");
+});
 
 test("generates distinct default labels for multiple same-OS phones and filters self from targets", () => {
   assert.equal(

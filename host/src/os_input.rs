@@ -1,7 +1,14 @@
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_clipboard;
+pub mod windows_events;
+
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
+#[cfg(not(windows))]
 use crate::capabilities::{DragPhase, InputSink, MouseButton, SystemAction};
 use crate::screen_stream::{check_screen_capture_permission, LogicalDisplayRect};
 
@@ -126,7 +133,20 @@ pub fn check_input_permissions() -> PermissionStatus {
             screen_guidance,
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let ready = crate::windows_desktop::interactive();
+        let screen = check_screen_capture_permission();
+        PermissionStatus {
+            platform: "windows",
+            accessibility_granted: ready,
+            screen_capture_granted: screen,
+            guidance: (!ready).then(|| "请解锁 Windows，在当前用户桌面运行 LAN Control。".into()),
+            screen_guidance: (!screen)
+                .then(|| "请解锁 Windows 并检查显示器连接，然后重试。".into()),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         PermissionStatus {
             platform: std::env::consts::OS,
@@ -140,7 +160,12 @@ pub fn check_input_permissions() -> PermissionStatus {
 
 #[derive(Default)]
 pub struct OsInputSink {
+    #[cfg(not(windows))]
     left_button_held: bool,
+    #[cfg(windows)]
+    failure: Option<crate::capabilities::CapabilityError>,
+    #[cfg(windows)]
+    wheel: windows_events::Wheel,
     active_display_rect: Option<Arc<Mutex<Option<LogicalDisplayRect>>>>,
 }
 
@@ -151,8 +176,8 @@ impl OsInputSink {
 
     pub fn with_display_rect(rect: Arc<Mutex<Option<LogicalDisplayRect>>>) -> Self {
         Self {
-            left_button_held: false,
             active_display_rect: Some(rect),
+            ..Self::default()
         }
     }
 }
@@ -163,9 +188,9 @@ mod macos {
     use std::process::Command;
     use std::ptr;
 
+    use super::map_macos_keycode;
     use crate::capabilities::{DragPhase, MouseButton, SystemAction};
     use crate::screen_stream::LogicalDisplayRect;
-    use super::map_macos_keycode;
 
     type CGEventRef = *mut c_void;
     type CGEventSourceRef = *mut c_void;
@@ -403,12 +428,7 @@ mod macos {
         }
     }
 
-    pub fn move_norm(
-        norm_x: f64,
-        norm_y: f64,
-        left_held: bool,
-        rect: Option<LogicalDisplayRect>,
-    ) {
+    pub fn move_norm(norm_x: f64, norm_y: f64, left_held: bool, rect: Option<LogicalDisplayRect>) {
         let target = resolve_norm_point(norm_x, norm_y, rect);
         let event_type = if left_held {
             K_CG_EVENT_LEFT_MOUSE_DRAGGED
@@ -444,12 +464,7 @@ mod macos {
         }
     }
 
-    pub fn drag_norm(
-        phase: DragPhase,
-        norm_x: f64,
-        norm_y: f64,
-        rect: Option<LogicalDisplayRect>,
-    ) {
+    pub fn drag_norm(phase: DragPhase, norm_x: f64, norm_y: f64, rect: Option<LogicalDisplayRect>) {
         let target = resolve_norm_point(norm_x, norm_y, rect);
         match phase {
             DragPhase::Start => {
@@ -589,6 +604,7 @@ mod macos {
     }
 }
 
+#[cfg(not(windows))]
 impl InputSink for OsInputSink {
     fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
         #[cfg(target_os = "macos")]

@@ -3,6 +3,7 @@ mod support;
 use lan_control_host::{
     capabilities::CapabilityRegistry,
     file_transfer::FileTransferStore,
+    net_discovery::NicCandidate,
     pairing::PairingStore,
     screen_stream::ScreenStreamManager,
     server::{build_router, serve, AppState},
@@ -31,6 +32,67 @@ async fn chromium_checks_zero_install_pairing_over_plain_http() {
     exercise_remote("browser.cjs", &["browser"]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright and Chromium on the test machine only"]
+async fn switching_between_two_computers_keeps_credentials_and_input_separate() {
+    let mut hosts = Vec::new();
+    let mut test = Command::new("node");
+    test.arg("../web/tests/support/computers.cjs");
+    for index in 0..2 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lan: fn() -> Vec<NicCandidate> = match index {
+            0 => || vec![NicCandidate::new("wifi", [172, 20, 10, 2].into())],
+            _ => || vec![NicCandidate::new("wifi", [172, 20, 10, 3].into())],
+        };
+        let sink = SharedRecordingSink::default();
+        let dir = std::env::temp_dir().join(format!("lan-multi-{}-{index}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let state = AppState::with_port_screen_and_files(
+            PairingStore::new().with_lan_discovery(lan),
+            CapabilityRegistry::with_defaults(),
+            Box::new(sink.clone()),
+            Arc::new(ScreenStreamManager::new_headless_for_test(Arc::new(
+                Mutex::new(None),
+            ))),
+            FileTransferStore::new(dir.clone()),
+            addr.port(),
+        );
+        hosts.push((tokio::spawn(serve(listener, state)), sink, dir));
+        test.arg(format!("http://{addr}"));
+    }
+    let result = test.output().unwrap();
+    for (task, _, dir) in &hosts {
+        task.abort();
+        fs::remove_dir_all(dir).unwrap();
+    }
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        hosts[0].1.snapshot(),
+        [
+            "click:Left",
+            "click:Left",
+            "button:Left:true",
+            "button:Left:false",
+            "click:Right",
+            "click:Middle",
+            "scroll:0,-48",
+            if cfg!(windows) {
+                "combo:[ctrl]+c"
+            } else {
+                "combo:[meta]+c"
+            },
+            "ime:电脑间输入",
+            "combo:[]+Return"
+        ]
+    );
+    assert_eq!(hosts[1].1.snapshot(), ["click:Right"]);
+}
+
 async fn exercise_remote(script: &str, phases: &[&str]) {
     let dir = std::env::temp_dir().join(format!("lan-remote-{}-{script}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -41,6 +103,12 @@ async fn exercise_remote(script: &str, phases: &[&str]) {
         let state = AppState::with_port_screen_and_files(
             PairingStore::load_with_persistence(dir.join("state.json"))
                 .unwrap()
+                .with_lan_discovery(|| {
+                    vec![
+                        NicCandidate::new("wired", [192, 168, 1, 90].into()),
+                        NicCandidate::new("wifi", [172, 20, 10, 2].into()),
+                    ]
+                })
                 .with_transport(Transport::load(dir.join("tls.json"), Default::default()).unwrap()),
             CapabilityRegistry::with_defaults(),
             Box::new(sink.clone()),
@@ -52,6 +120,10 @@ async fn exercise_remote(script: &str, phases: &[&str]) {
         );
         let task = tokio::spawn(serve(listener, state));
         let result = Command::new("node")
+            .env(
+                "LAN_CONTROL_TEST_DIST",
+                std::path::Path::new(env!("OUT_DIR")).join("remote"),
+            )
             .arg(format!("../web/tests/support/{script}"))
             .arg(format!("http://{addr}"))
             .arg(phase)

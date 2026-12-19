@@ -2,6 +2,19 @@ use super::{Capability, CapabilityError, CommandArgs, InputSink, SystemAction};
 
 pub struct DeckCapability;
 
+/// The wire action names are stable across desktop platforms.
+pub fn windows_shortcut(action: &str) -> Option<(&'static [&'static str], &'static str)> {
+    Some(match action {
+        "mission_control" => (&["meta"], "Tab"),
+        "desktop_left" => (&["meta", "ctrl"], "ArrowLeft"),
+        "desktop_right" => (&["meta", "ctrl"], "ArrowRight"),
+        "screenshot_area" => (&["meta", "shift"], "s"),
+        "window_fullscreen" => (&[], "F11"),
+        "spotlight" => (&["meta"], "s"),
+        _ => return None,
+    })
+}
+
 impl Capability for DeckCapability {
     fn name(&self) -> &'static str {
         "deck"
@@ -13,6 +26,11 @@ impl Capability for DeckCapability {
         _args: &CommandArgs,
         sink: &mut dyn InputSink,
     ) -> Result<Option<String>, CapabilityError> {
+        #[cfg(windows)]
+        if let Some((mods, key)) = windows_shortcut(action) {
+            sink.press_key_combo(&mods.iter().map(|m| m.to_string()).collect::<Vec<_>>(), key);
+            return Ok(None);
+        }
         match action {
             "lock_screen" => sink.trigger_system_action(SystemAction::LockScreen),
             "sleep_display" => sink.trigger_system_action(SystemAction::SleepDisplay),

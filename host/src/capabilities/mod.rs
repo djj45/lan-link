@@ -94,6 +94,10 @@ pub enum SystemAction {
 /// Thin OS input injection seam (implemented by Enigo/CGEvent/SendInput in production,
 /// and by in-memory recorders in unit/integration tests).
 pub trait InputSink {
+    /// Consume any platform failure before acknowledging a command or continuing a sequence.
+    fn check_status(&mut self) -> Result<(), CapabilityError> {
+        Ok(())
+    }
     fn move_pointer_rel(&mut self, dx: i32, dy: i32);
     fn scroll_rel(&mut self, dx: i32, dy: i32);
     fn mouse_click(&mut self, button: MouseButton);
@@ -133,6 +137,7 @@ pub enum CapabilityError {
     UnknownCapability(String),
     UnknownAction { cap: String, action: String },
     InvalidArgument(&'static str),
+    Unavailable(&'static str),
 }
 
 /// Extension seam for every Host control domain.
@@ -184,7 +189,11 @@ impl CapabilityRegistry {
             .capabilities
             .get(command.cap.as_str())
             .ok_or_else(|| CapabilityError::UnknownCapability(command.cap.clone()))?;
-        cap.execute(&command.action, &command.args, sink)
+        // An earlier fire-and-forget pointer frame has no command acknowledgement.
+        let _ = sink.check_status();
+        let result = cap.execute(&command.action, &command.args, sink);
+        sink.check_status()?;
+        result
     }
 
     pub fn handle_pointer_bytes(

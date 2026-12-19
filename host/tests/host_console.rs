@@ -20,6 +20,53 @@ fn app() -> Router {
         Box::new(OsInputSink::new()),
     ))
 }
+
+#[tokio::test]
+async fn targeted_console_upload_rejects_unknown_or_ambiguous_devices_without_sharing() {
+    use lan_control_host::pairing::Access;
+    let mut store = PairingStore::new();
+    store.set_ticket_access(Access::Transfer);
+    for id in ["desk", "phone"] {
+        let ticket = store.issue_random_ticket(10, 100);
+        store.redeem_ticket(&ticket.code, id, "Device", 11).unwrap();
+    }
+    let state = AppState::new(
+        store,
+        CapabilityRegistry::with_defaults(),
+        Box::new(OsInputSink::new()),
+    );
+    let router = build_router(state.clone());
+    let host = "127.0.0.1:9845";
+    let key = token(&router, host).await;
+    let send = |target: &str| {
+        let url = format!("/api/host/files/upload?name=doc.txt&target={target}");
+        router.clone().oneshot(
+            request(&url, host)
+                .method("POST")
+                .header("origin", "http://127.0.0.1:9845")
+                .header("x-console-token", &key)
+                .body(Body::from("personal"))
+                .unwrap(),
+        )
+    };
+    for invalid in ["", "unknown", "host", "desk&target=all", "desk&unrelated=1"] {
+        assert_eq!(
+            send(invalid).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(state.files.list_files().await.unwrap().is_empty());
+    assert_eq!(send("desk").await.unwrap().status(), StatusCode::OK);
+    assert!(state.peers.can_device_access_file("doc.txt", "desk"));
+    assert!(!state.peers.can_device_access_file("doc.txt", "phone"));
+    state.pairing.lock().unwrap().revoke_device("desk").unwrap();
+    assert_eq!(
+        send("desk").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(state.files.list_files().await.unwrap().len(), 1);
+    std::fs::remove_dir_all(state.files.root_dir()).unwrap();
+}
 fn request(path: &str, host: &str) -> axum::http::request::Builder {
     Request::builder()
         .uri(path)

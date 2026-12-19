@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod windows;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +44,23 @@ impl ScreenQualityPreset {
             "hd" | "high" => Self::Hd,
             _ => Self::Native,
         }
+    }
+
+    /// Bound the Windows capture buffer while preserving portrait and landscape aspect ratios.
+    pub fn output_size(self, width: i32, height: i32) -> Option<(u16, u16)> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let (w, h) = (f64::from(width), f64::from(height));
+        let max_w = match self.params().0 {
+            0 => 4096,
+            n => n,
+        };
+        let scale = 1f64.min(f64::from(max_w) / w).min(4096. / h);
+        Some((
+            (w * scale).round().max(1.) as u16,
+            (h * scale).round().max(1.) as u16,
+        ))
     }
 
     /// Returns `(max_width, target_fps, jpeg_quality)`. `max_width == 0` captures 1:1 native Retina pixels.
@@ -117,7 +137,11 @@ pub fn check_screen_capture_permission() -> bool {
     {
         unsafe { macos_ffi::lan_sc_preflight_permission() != 0 }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::available()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         false
     }
@@ -128,7 +152,11 @@ pub fn request_screen_capture_permission() -> bool {
     {
         unsafe { macos_ffi::lan_sc_request_permission() != 0 }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::available()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         false
     }
@@ -173,6 +201,7 @@ mod macos_ffi {
     }
 }
 
+#[cfg(any(target_os = "macos", windows))]
 struct SharedCaptureContext {
     watch_tx: watch::Sender<Option<Arc<ScreenFrame>>>,
     active_rect: Arc<Mutex<Option<LogicalDisplayRect>>>,
@@ -180,6 +209,8 @@ struct SharedCaptureContext {
 }
 
 struct NativeCaptureSession {
+    #[cfg(windows)]
+    _worker: windows::Worker,
     #[cfg(target_os = "macos")]
     raw_handle: *mut std::ffi::c_void,
     #[cfg(target_os = "macos")]
@@ -187,6 +218,7 @@ struct NativeCaptureSession {
 }
 
 // Raw Objective-C SCStream handle is thread-safe and managed strictly under Mutex
+#[cfg(target_os = "macos")]
 unsafe impl Send for NativeCaptureSession {}
 
 impl Drop for NativeCaptureSession {
@@ -285,25 +317,39 @@ impl ScreenStreamManager {
     ) -> watch::Receiver<Option<Arc<ScreenFrame>>> {
         let mut guard = self.state.lock().expect("screen manager lock");
         guard.subscribers += 1;
-        let need_restart = guard.session.is_none() || guard.config != config;
+        let need_restart = (!self.test_mode && guard.session.is_none()) || guard.config != config;
         guard.config = config;
-        if need_restart && !self.test_mode {
-            guard.session = None;
-            guard.session = self.start_native_session(config);
+        if need_restart {
+            self.restart(&mut guard, config);
         }
         self.watch_rx.clone()
     }
 
     pub fn reconfigure(&self, config: ScreenStreamConfig) {
         let mut guard = self.state.lock().expect("screen manager lock");
-        if guard.subscribers == 0 || guard.config == config {
+        if guard.subscribers == 0
+            || (guard.config == config && (self.test_mode || guard.session.is_some()))
+        {
             guard.config = config;
             return;
         }
         guard.config = config;
+        self.restart(&mut guard, config);
+    }
+
+    fn clear_frame(&self) {
+        self.watch_tx
+            .send_if_modified(|value| value.take().is_some());
+        if let Ok(mut rect) = self.active_rect.lock() {
+            *rect = None;
+        }
+    }
+
+    fn restart(&self, state: &mut ManagerState, config: ScreenStreamConfig) {
+        state.session = None;
+        self.clear_frame();
         if !self.test_mode {
-            guard.session = None;
-            guard.session = self.start_native_session(config);
+            state.session = self.start_native_session(config);
         }
     }
 
@@ -312,7 +358,7 @@ impl ScreenStreamManager {
         guard.subscribers = guard.subscribers.saturating_sub(1);
         if guard.subscribers == 0 {
             guard.session = None;
-            let _ = self.watch_tx.send_replace(None);
+            self.clear_frame();
         }
     }
 
@@ -366,7 +412,18 @@ impl ScreenStreamManager {
                 ctx_ptr,
             })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let context = SharedCaptureContext {
+                watch_tx: self.watch_tx.clone(),
+                active_rect: self.active_rect.clone(),
+                seq: AtomicU32::new(0),
+            };
+            Some(NativeCaptureSession {
+                _worker: windows::Worker::start(config, context)?,
+            })
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = config;
             None

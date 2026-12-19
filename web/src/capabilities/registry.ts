@@ -24,5 +24,6 @@ export function createDefaultRemoteRegistry(): RemoteCapabilityRegistry {
   registry.register({ id: "deck", title: "快捷宏面板" });
   registry.register({ id: "clipboard", title: "双向剪贴板" });
   registry.register({ id: "files", title: "文件与拍照互传" });
+  registry.register({ id: "computers", title: "切换电脑" });
   return registry;
 }

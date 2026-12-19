@@ -1,0 +1,150 @@
+//! Pure translation of Remote events to Win32 virtual keys and desktop coordinates.
+//! https://learn.microsoft.com/windows/win32/inputdev/virtual-key-codes
+use crate::screen_stream::LogicalDisplayRect;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyStroke {
+    pub virtual_key: u16,
+    pub scan: u16,
+    pub extended: bool,
+    pub released: bool,
+}
+
+pub fn unicode(text: &str) -> impl Iterator<Item = KeyStroke> + '_ {
+    text.encode_utf16().flat_map(|scan| {
+        [false, true].map(|released| KeyStroke {
+            virtual_key: 0,
+            scan,
+            extended: false,
+            released,
+        })
+    })
+}
+
+fn keycode(key: &str) -> Option<u16> {
+    let key = key.to_ascii_lowercase();
+    if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() {
+        return Some(u16::from(key.as_bytes()[0].to_ascii_uppercase()));
+    }
+    if let Some(number) = key.strip_prefix('f').and_then(|s| s.parse::<u16>().ok()) {
+        return (1..=24).contains(&number).then(|| 0x70 + number - 1);
+    }
+    Some(match key.as_str() {
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "return" | "enter" => 0x0d,
+        "escape" | "esc" => 0x1b,
+        "space" | " " => 0x20,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "arrowleft" | "left" => 0x25,
+        "arrowup" | "up" => 0x26,
+        "arrowright" | "right" => 0x27,
+        "arrowdown" | "down" => 0x28,
+        "printscreen" => 0x2c,
+        "insert" => 0x2d,
+        "delete" | "forwarddelete" | "del" => 0x2e,
+        "win" | "meta" => 0x5b,
+        ";" | "semicolon" => 0xba,
+        "=" | "equal" => 0xbb,
+        "," | "comma" => 0xbc,
+        "-" | "minus" => 0xbd,
+        "." | "period" => 0xbe,
+        "/" | "slash" => 0xbf,
+        "`" | "backquote" => 0xc0,
+        "[" | "bracketleft" => 0xdb,
+        "\\" | "backslash" => 0xdc,
+        "]" | "bracketright" => 0xdd,
+        "'" | "quote" => 0xde,
+        _ => return None,
+    })
+}
+
+pub fn shortcut(modifiers: &[String], key: &str) -> Option<Vec<KeyStroke>> {
+    let mut codes = Vec::with_capacity(5);
+    for modifier in modifiers {
+        let code = match modifier.to_ascii_lowercase().as_str() {
+            "shift" => 0x10,
+            "ctrl" | "control" | "cmd" | "command" => 0x11,
+            "alt" | "opt" | "option" => 0x12,
+            "meta" | "win" | "super" => 0x5b,
+            _ => return None,
+        };
+        if !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    let key = keycode(key)?;
+    if codes.contains(&key) {
+        return None;
+    }
+    codes.push(key);
+    Some(key_sequence(&codes))
+}
+
+pub(crate) fn key_sequence(codes: &[u16]) -> Vec<KeyStroke> {
+    let stroke = |&virtual_key: &u16, released| KeyStroke {
+        virtual_key,
+        scan: 0,
+        extended: matches!(virtual_key, 0x21..=0x28 | 0x2c..=0x2e | 0x5b | 0xad..=0xb3),
+        released,
+    };
+    codes
+        .iter()
+        .map(|k| stroke(k, false))
+        .chain(codes.iter().rev().map(|k| stroke(k, true)))
+        .collect()
+}
+
+/// Convert a point in a selected monitor to the center of a physical pixel
+/// in the MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK coordinate space.
+pub fn absolute_point(
+    desktop: LogicalDisplayRect,
+    monitor: LogicalDisplayRect,
+    x: f64,
+    y: f64,
+) -> Option<(i32, i32)> {
+    fn axis(origin: f64, size: f64, start: f64, length: f64, value: f64) -> Option<i32> {
+        if ![origin, size, start, length, value]
+            .into_iter()
+            .all(f64::is_finite)
+            || size < 1.
+            || length < 1.
+            || start < origin
+            || start + length > origin + size
+        {
+            return None;
+        }
+        let pixel = start - origin + (value.clamp(0., 1.) * (length - 1.)).round();
+        Some(((pixel + 0.5) * 65536. / size).floor().clamp(0., 65535.) as i32)
+    }
+    Some((
+        axis(desktop.x, desktop.width, monitor.x, monitor.width, x)?,
+        axis(desktop.y, desktop.height, monitor.y, monitor.height, y)?,
+    ))
+}
+
+#[derive(Default)]
+pub struct Wheel {
+    x: i32,
+    y: i32,
+}
+
+impl Wheel {
+    /// A browser's three 16-pixel lines correspond to one 120-unit Win32
+    /// detent. Accumulate small trackpad deltas for apps that ignore fractions.
+    pub fn scroll(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        fn advance(total: &mut i32, delta: i32) -> i32 {
+            *total = total.saturating_add(delta);
+            let steps = *total / 48;
+            *total %= 48;
+            steps.saturating_mul(120)
+        }
+        (
+            advance(&mut self.x, dx.saturating_neg()),
+            advance(&mut self.y, dy),
+        )
+    }
+}

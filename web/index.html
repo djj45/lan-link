@@ -8,6 +8,7 @@
     />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="referrer" content="no-referrer" />
     <title>LAN Control</title>
     <link rel="modulepreload" href="/assets/app.js" />
     <link rel="license" href="/vendor/lan-crypto/LICENSES.txt" />
@@ -17,23 +18,51 @@
   <body>
     <div class="shell">
       <header class="topbar">
-        <div class="brand">
+        <button type="button" class="brand" id="open-computers" aria-haspopup="dialog" aria-controls="computers" aria-label="切换电脑">
           <span class="status-dot" id="conn-dot"></span>
-          <span class="brand-title" id="conn-label">未连接</span>
-        </div>
+          <span class="computer-current">
+            <span class="brand-title" id="conn-label">未连接</span>
+            <span id="computer-name">切换电脑</span>
+          </span>
+          <span class="computer-caret" aria-hidden="true">▾</span>
+        </button>
         <div class="topbar-meta">
           <button type="button" class="latency-pill hidden" id="e2ee-pill" aria-haspopup="dialog" aria-controls="security-details">🔒 连接详情</button>
           <span class="latency-pill" id="latency-pill">-- ms</span>
         </div>
       </header>
 
+      <dialog id="computers" aria-labelledby="computers-title">
+        <div class="card-header-row">
+          <h2 id="computers-title">切换电脑</h2>
+          <button type="button" class="chip-toggle" id="close-computers" autofocus>关闭</button>
+        </div>
+        <div class="computer-here">
+          <span>当前电脑</span>
+          <strong id="current-computer" dir="ltr"></strong>
+        </div>
+        <div id="computer-shortcuts"></div>
+        <form id="computer-form" autocomplete="off">
+          <label for="computer-address">添加另一台电脑</label>
+          <input id="computer-address" type="text" inputmode="url" placeholder="192.168.1.8 或完整本机地址" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="300" required />
+          <input id="computer-label" type="text" aria-label="电脑备注" placeholder="备注（可选），例如书房" autocomplete="off" maxlength="32" />
+          <div class="computer-actions">
+            <button type="submit" class="action-btn" id="save-computer">保存地址</button>
+            <button type="submit" class="action-btn primary" id="switch-computer">保存并切换</button>
+          </div>
+        </form>
+        <p id="computer-message" role="status"></p>
+        <p>先用手机相机分别扫描各台电脑的配对码。回到本页后，填入另一台控制台显示的「本机地址」。只填 IP 时沿用当前协议和默认端口 9845。</p>
+        <p>快捷方式保存在本浏览器的当前站点。切换会中断本页传输，目标电脑可看到返回地址。跨设备互传时，请各自加入同一台主机。</p>
+      </dialog>
+
       <dialog id="security-details" aria-labelledby="security-title">
-        <h2 id="security-title">手机与电脑之间的传输已加密</h2>
+        <h2 id="security-title">本设备与电脑之间的传输已加密</h2>
         <p>已启用前向保密。每次连接都会协商新的临时密钥。</p>
         <p>可在电脑控制台核对主机指纹</p>
         <code id="host-fingerprint" dir="ltr"></code>
         <p id="transport-details">请只在可信局域网内使用。手机加载的 HTTP 页面可能被网络中的人篡改。</p>
-        <p>手机互传时，电脑会解密转发文字和文件。文件以明文保存在电脑上。</p>
+        <p>设备互传时，电脑会解密转发文字和文件。文件以明文保存在电脑上。</p>
         <form method="dialog">
           <button class="action-btn primary">关闭</button>
         </form>
@@ -115,13 +144,9 @@
             </div>
 
             <div class="screen-perm-card hidden" id="screen-perm-card">
-              <p class="hint-primary">需开启电脑「录屏与系统录音」权限</p>
-              <p class="hint-sub">
-                在 Mac「系统设置 → 隐私与安全 → 录屏与系统录音」中开启「终端」或「Antigravity」开关，即可实时回传电脑桌面。
-              </p>
-              <button type="button" class="action-btn primary" id="btn-request-screen-perm">
-                在电脑端弹出录屏授权
-              </button>
+              <p class="hint-primary">电脑画面暂不可用</p>
+              <p class="hint-sub">请检查电脑桌面是否可用。</p>
+              <button type="button" class="action-btn primary" id="btn-request-screen-perm">重新检查</button>
             </div>
           </div>
 
@@ -227,11 +252,11 @@
           </div>
         </section>
 
-        <section class="panel" id="panel-clipboard" aria-label="文件与手机间互传">
+        <section class="panel" id="panel-clipboard" aria-label="设备间互传">
           <div class="transfer-scroll">
             <div class="card">
               <div class="card-header-row">
-                <span class="card-label">本机：<strong id="self-device-name">手机</strong></span>
+                <span class="card-label">本机 · <strong id="self-device-name">本设备</strong></span>
                 <button type="button" class="chip-toggle" id="btn-rename-device">✎ 改昵称</button>
               </div>
               <div class="rename-inline hidden" id="rename-inline-box">
@@ -239,11 +264,12 @@
                   type="text"
                   id="rename-device-input"
                   maxlength="32"
-                  placeholder="输入本手机昵称（如：小米15 / iPhone）"
+                  placeholder="设备昵称，例如书房电脑、小米 15"
                 />
                 <button type="button" class="chip-toggle active" id="btn-save-device-name">保存</button>
               </div>
-              <span class="card-label">发送目标 · 其他手机扫码后可加入互传</span>
+              <span class="card-label transfer-note">仅互传 · 可以收发文件和文字，无权控制主机或读取剪贴板。</span>
+              <span class="card-label">收件设备 · 在同一台主机配对的手机和电脑可互传</span>
               <div class="target-pills" id="transfer-target-pills"></div>
             </div>
 
@@ -299,20 +325,20 @@
 
             <div class="card">
               <div class="card-header-row">
-                <label class="card-label" for="clipboard-text">文字 / 链接快传 & 电脑双向剪贴板</label>
+                <label class="card-label" for="clipboard-text">文字和链接</label>
                 <span class="card-label" id="clipboard-status"></span>
               </div>
               <textarea
                 id="clipboard-text"
                 rows="4"
-                placeholder="输入文字或链接，可一键发给其他在线手机，或同步到电脑剪贴板…"
+                placeholder="输入文字或链接，发给其他在线设备…"
                 autocomplete="off"
                 autocorrect="off"
                 spellcheck="false"
               ></textarea>
               <div class="clipboard-actions">
                 <button type="button" class="action-btn primary" id="btn-peer-send-text">
-                  📲 发文字给在线手机
+                  发文字给在线设备
                 </button>
                 <button type="button" class="action-btn primary" id="btn-clip-push-paste">
                   💻 推送并在电脑粘贴
@@ -321,7 +347,7 @@
                   从电脑拉取剪贴板
                 </button>
                 <button type="button" class="action-btn" id="btn-clip-copy-phone">
-                  复制到本手机
+                  复制到本机
                 </button>
               </div>
             </div>

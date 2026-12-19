@@ -16,6 +16,7 @@ import {
   type SharedFileItem,
 } from "./files.ts";
 import {
+  distinguishPeerLabels,
   extractSafeHttpUrl,
   filterOtherOnlinePeers,
   formatFileProvenanceBadge,
@@ -49,7 +50,7 @@ export class TransferPanelController {
   }
 
   setOnlinePeers(peers: OnlinePeer[]): void {
-    this.onlinePeers = peers;
+    this.onlinePeers = distinguishPeerLabels(peers);
     this.renderTransferTargets();
   }
 
@@ -64,9 +65,9 @@ export class TransferPanelController {
     const target = resolveTransferTarget(this.selectedTransferTarget, others);
     const textButton = document.getElementById("btn-peer-send-text") as HTMLButtonElement;
     textButton.disabled = !target?.phoneTarget;
-    textButton.textContent = !target ? "收件手机已离线"
-      : target.id === "host" ? "已选仅传电脑"
-      : target.id === "all" ? "📲 发文字给所有在线手机" : `📲 发文字给 ${target.label}`;
+    textButton.textContent = !target ? "收件设备已离线"
+      : target.id === "host" ? "已选仅传主机"
+      : target.id === "all" ? "发给所有在线设备" : `发文字给 ${target.label}`;
 
     const pills = document.getElementById("transfer-target-pills");
     if (!pills) return;
@@ -75,10 +76,10 @@ export class TransferPanelController {
     const options: { id: TransferTargetId; label: string }[] = [
       {
         id: "all",
-        label: "🌐 电脑 + 所有手机",
+        label: "🌐 主机 + 所有设备",
       },
-      { id: "host", label: "💻 仅传电脑" },
-      ...others.map((p) => ({ id: p.deviceId, label: `📱 ${p.deviceLabel}` })),
+      { id: "host", label: "💻 仅传主机" },
+      ...others.map((p) => ({ id: p.deviceId, label: p.deviceLabel })),
     ];
 
     for (const opt of options) {
@@ -86,13 +87,14 @@ export class TransferPanelController {
       btn.type = "button";
       btn.className = `target-pill${this.selectedTransferTarget === opt.id ? " active" : ""}`;
       btn.dataset.targetId = opt.id;
+      btn.setAttribute("aria-pressed", String(this.selectedTransferTarget === opt.id));
       btn.textContent = opt.label;
       pills.appendChild(btn);
     }
 
     const hintEl = document.getElementById("upload-target-hint");
     if (hintEl) {
-      hintEl.textContent = target?.hint ?? "收件手机已离线，请等待它重新上线或选择其他收件人。";
+      hintEl.textContent = target?.hint ?? "收件设备已离线，请等待它重新上线或选择其他收件人。";
     }
   }
 
@@ -118,7 +120,7 @@ export class TransferPanelController {
       if (files.length === 0) {
         const empty = document.createElement("span");
         empty.className = "card-label";
-        empty.textContent = "暂无文件。可从电脑控制台拖入文件共享，或在手机上拍照上传。";
+        empty.textContent = "暂无文件。可从主机控制台发送文件，或从其他设备发到本机。";
         container.appendChild(empty);
         return;
       }
@@ -199,7 +201,7 @@ export class TransferPanelController {
     const saveBtn = document.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = "download-pill";
-    saveBtn.textContent = "⬇ 解密保存到本手机";
+    saveBtn.textContent = "⬇ 解密保存到本机";
     saveBtn.addEventListener("click", () => {
       void this.triggerDecryptedSave(file.name, saveBtn);
     });
@@ -351,7 +353,7 @@ export class TransferPanelController {
       }
       const target = resolveTransferTarget(this.selectedTransferTarget, this.onlinePeers)?.phoneTarget;
       if (!target) {
-        flashStatus("请先选择在线手机");
+        flashStatus("请先选择在线设备");
         return;
       }
       try {
@@ -361,7 +363,7 @@ export class TransferPanelController {
           "/api/peers/text",
           { target, text },
         );
-        flashStatus(res.ok ? "已加密推送至在线手机" : "发送失败");
+        flashStatus(res.ok ? "已加密推送至在线设备" : "发送失败");
       } catch {
         flashStatus("网络错误");
       }
@@ -384,7 +386,7 @@ export class TransferPanelController {
       try {
         if (navigator.clipboard && window.isSecureContext) {
           await navigator.clipboard.writeText(clipArea.value);
-          flashStatus("已复制到手机");
+          flashStatus("已复制到本机");
           return;
         }
       } catch {
@@ -393,7 +395,7 @@ export class TransferPanelController {
       clipArea.focus();
       clipArea.select();
       const copied = document.execCommand("copy");
-      flashStatus(copied ? "已复制到手机" : "请长按文本框复制");
+      flashStatus(copied ? "已复制到本机" : "请长按文本框复制");
     });
   }
 
@@ -417,7 +419,7 @@ export class TransferPanelController {
       // Pin the selected recipient for every file in this batch.
       const target = resolveTransferTarget(this.selectedTransferTarget, this.onlinePeers);
       if (!target) {
-        this.hooks.showBanner("收件手机已离线，请等待它重新上线或选择其他收件人。");
+        this.hooks.showBanner("收件设备已离线，请等待它重新上线或选择其他收件人。");
         return;
       }
       progressBox.classList.remove("hidden");
@@ -474,6 +476,23 @@ export class TransferPanelController {
     filePicker.addEventListener("change", () => {
       void enqueueUploadBatch(filePicker.files, false);
       filePicker.value = "";
+    });
+
+    const dropzone = document.querySelector<HTMLElement>(".file-hero")!;
+    if (window.matchMedia("(pointer: fine)").matches) {
+      dropzone.querySelector(".hero-title")!.textContent = "选择文件或拖到这里";
+      dropzone.querySelector(".hero-sub")!.textContent = "发送给上方选择的收件设备";
+    }
+    dropzone.addEventListener("dragover", event => {
+      if (!event.dataTransfer?.types.includes("Files")) return;
+      event.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", event => {
+      event.preventDefault();
+      dropzone.classList.remove("dragover");
+      void enqueueUploadBatch(event.dataTransfer?.files ?? null, false);
     });
 
     document.getElementById("btn-refresh-files")!.addEventListener("click", () => {

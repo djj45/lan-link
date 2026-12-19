@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use lan_control_host::capabilities::{
-    CapabilityRegistry, Command, DragPhase, InputSink, MouseButton, PointerFrame, PointerOp,
+    CapabilityError, CapabilityRegistry, Command, DragPhase, InputSink, MouseButton, PointerFrame, PointerOp,
     SystemAction,
 };
 
@@ -9,6 +9,8 @@ use lan_control_host::capabilities::{
 struct RecordingSink {
     events: Vec<String>,
     clipboard: String,
+    clipboard_busy: bool,
+    failure: Option<CapabilityError>,
 }
 
 impl InputSink for RecordingSink {
@@ -45,7 +47,15 @@ impl InputSink for RecordingSink {
         self.clipboard.clone()
     }
 
+    fn check_status(&mut self) -> Result<(), CapabilityError> {
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
     fn write_clipboard(&mut self, text: &str) {
+        if self.clipboard_busy {
+            self.failure = Some(CapabilityError::Unavailable("clipboard"));
+            return;
+        }
         self.clipboard = text.to_string();
         self.events.push(format!("clip_write:{text}"));
     }
@@ -284,4 +294,28 @@ fn dispatches_normalized_screen_tap_double_click_and_drag() {
         sink.events,
         vec!["tap_norm:0.25,0.75:Left:2", "drag_norm:Start:0.50,0.40"]
     );
+}
+
+#[test]
+fn a_busy_clipboard_does_not_paste_previous_contents_or_report_success() {
+    let mut sink = RecordingSink {
+        clipboard: "old".to_string(),
+        clipboard_busy: true,
+        ..Default::default()
+    };
+    let registry = CapabilityRegistry::with_defaults();
+    for action in ["push", "push_and_paste"] {
+        let cmd = Command {
+            id: "clipboard".into(),
+            cap: "clipboard".into(),
+            action: action.into(),
+            args: BTreeMap::from([("text".into(), "new".into())]),
+        };
+        assert_eq!(
+            registry.dispatch(&cmd, &mut sink),
+            Err(CapabilityError::Unavailable("clipboard"))
+        );
+        assert_eq!(sink.clipboard, "old");
+        assert!(sink.events.is_empty());
+    }
 }

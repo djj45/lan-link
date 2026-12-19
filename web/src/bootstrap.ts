@@ -8,9 +8,17 @@ window.addEventListener("hashchange", () => {
   if (hasTicket()) location.reload();
 });
 
+// pagehide closes the socket and destroys its session keys. A page restored
+// from the back/forward cache must authenticate again before taking input.
+window.addEventListener("pageshow", event => {
+  if (event.persisted) location.reload();
+});
+
 async function start(): Promise<void> {
   const fragment = location.hash;
-  if (hasTicket()) history.replaceState(null, "", location.pathname + location.search);
+  if (hasTicket() || new URLSearchParams(fragment.slice(1)).has("from")) {
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   try {
     if (typeof WebAssembly === "undefined" || !globalThis.crypto?.getRandomValues) {
       throw new Error("crypto_unavailable");

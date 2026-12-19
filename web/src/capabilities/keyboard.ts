@@ -91,3 +91,34 @@ export function resolveLiveInputCommit(
   const cmd = buildImeCommitCommand(reqId, value);
   return cmd ? { command: cmd, consumedModifiers: false } : null;
 }
+
+const WINDOWS_SHORTCUTS: readonly QuickShortcutPreset[] = [
+  { id: "copy", label: "复制 Ctrl+C", modifiers: ["ctrl"], key: "c" },
+  { id: "paste", label: "粘贴 Ctrl+V", modifiers: ["ctrl"], key: "v" },
+  { id: "cut", label: "剪切 Ctrl+X", modifiers: ["ctrl"], key: "x" },
+  { id: "undo", label: "撤销 Ctrl+Z", modifiers: ["ctrl"], key: "z" },
+  { id: "select_all", label: "全选 Ctrl+A", modifiers: ["ctrl"], key: "a" },
+  { id: "spotlight", label: "搜索 Win+S", modifiers: ["meta"], key: "s" },
+  { id: "switch_app", label: "切应用 Alt+Tab", modifiers: ["alt"], key: "Tab" },
+  { id: "close_tab", label: "关标签 Ctrl+W", modifiers: ["ctrl"], key: "w" },
+];
+
+export function shortcutsForHost(platform: string): readonly QuickShortcutPreset[] {
+  return platform === "windows" ? WINDOWS_SHORTCUTS : QUICK_SHORTCUT_PRESETS;
+}
+
+export function renderHostKeyboard(platform: string): void {
+  const windows = platform === "windows";
+  document.querySelector<HTMLElement>('#modifier-bar [data-mod="meta"]')!.textContent = windows ? "Win" : "Cmd ⌘";
+  document.querySelector<HTMLElement>('#modifier-bar [data-mod="alt"]')!.textContent = windows ? "Alt" : "Opt ⌥";
+  const container = document.getElementById("quick-shortcuts")!;
+  container.replaceChildren(...shortcutsForHost(platform).map(preset => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "key-chip";
+    btn.textContent = preset.label;
+    btn.dataset.modifiers = preset.modifiers.join(",");
+    btn.dataset.key = preset.key;
+    return btn;
+  }));
+}

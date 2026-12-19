@@ -165,6 +165,8 @@ export async function verifyStoredSession(saved: StoredSession): Promise<Verific
     if (controller.signal.aborted) return { status: "retry" };
     const result = await encryptedJsonFetch<{
       ok: boolean; deviceId: string; deviceLabel: string; hostFingerprint: string;
+      access?: "control" | "transfer";
+      hostPlatform?: string;
     }>(pending, "GET", "/api/session/verify");
     // After a successful handshake a missing session can mean the Host
     // restarted. Recheck the pairing on the next fresh handshake.
@@ -177,6 +179,11 @@ export async function verifyStoredSession(saved: StoredSession): Promise<Verific
         typeof data.deviceLabel !== "string" || !data.deviceLabel.trim()) {
       return { status: "invalid" };
     }
+    if (data.access !== undefined && data.access !== "control" && data.access !== "transfer") {
+      return { status: "invalid" };
+    }
+    pending.access = data.access ?? "control";
+    if (typeof data.hostPlatform === "string") pending.hostPlatform = data.hostPlatform;
     pending.pairing.hostFingerprint = data.hostFingerprint;
     pending.pairing.deviceLabel = data.deviceLabel;
     pending = undefined;

@@ -30,19 +30,21 @@ import {
   verifyStoredSession,
 } from "./protocol/session_store.ts";
 import {
+  bindDesktopMouse,
   TouchpadGestureEngine,
   type TouchpadGestureOutput,
   type TouchpadPreferences,
 } from "./capabilities/touchpad.ts";
 import {
   buildImeCommitCommand,
-  QUICK_SHORTCUT_PRESETS,
+  renderHostKeyboard,
   resolveLiveInputCommit,
   StickyModifierBar,
   type KeyboardInputMode,
   type ModifierKey,
 } from "./capabilities/keyboard.ts";
-import { bindDeckAndPresenter } from "./capabilities/deck.ts";
+import { bindDeckAndPresenter, renderHostDeck } from "./capabilities/deck.ts";
+import { bindComputers } from "./capabilities/computers.ts";
 import type { SharedFileItem } from "./capabilities/files.ts";
 import {
   formatDistinctDeviceLabel,
@@ -50,11 +52,12 @@ import {
 } from "./capabilities/peers.ts";
 import { TransferPanelController } from "./capabilities/transfer_ui.ts";
 import {
+  renderScreenHelp,
   buildNormDragCommand,
   buildNormTapCommand,
   buildScreenSubscribeCommand,
   buildScreenUnsubscribeCommand,
-  decodeScreenFrame,
+  ScreenDecoder,
   FullscreenStateController,
   physicalDeltaToLogical,
   physicalPointToLogical,
@@ -114,8 +117,7 @@ class LanControlApp {
   private frameCounter = 0;
   private lastFpsTickMs = performance.now();
   private measuredFps = 0;
-  private decodingFrame = false;
-  private queuedScreenPacket: Uint8Array | null = null;
+  private readonly screenDecoder = new ScreenDecoder((frame, image) => this.showScreenFrame(frame, image));
   private readonly fsCtrl = new FullscreenStateController();
   private pushedFullscreenHistory = false;
   private preferredPortraitRot: 90 | 270 = 90;
@@ -144,6 +146,7 @@ class LanControlApp {
   });
 
   async boot(rawHash: string): Promise<void> {
+    bindComputers(rawHash);
     const secure = window.location.protocol === "https:";
     if (secure) {
       this.e2eePill.textContent = "🔒 HTTPS 详情";
@@ -316,12 +319,20 @@ class LanControlApp {
       window.clearTimeout(deadline);
       if (session.signal.aborted) return;
       this.currentSession = session;
+      renderHostKeyboard(session.hostPlatform);
+      renderHostDeck(session.hostPlatform);
+      renderScreenHelp(session.hostPlatform);
+      document.body.classList.toggle("transfer-only", session.access === "transfer");
       this.transferPanel.renderTransferTargets();
       this.reconnectAttempt = 0;
       this.setConnectionState("connected", "已加密连接", session.hostFingerprint);
       this.showBanner(null);
       this.startHeartbeat();
-      if (this.activePanelId === "screen") {
+      if (session.access === "transfer" && this.activePanelId !== "clipboard") {
+        document.querySelector<HTMLButtonElement>('[data-panel="clipboard"]')!.click();
+      } else if (this.activePanelId === "clipboard") {
+        void this.transferPanel.refreshSharedFilesList();
+      } else if (this.activePanelId === "screen") {
         this.syncScreenSubscription(true);
       }
     });
@@ -334,7 +345,7 @@ class LanControlApp {
       try {
         const opened = this.wsCipher.openFrame(new Uint8Array(ev.data));
         if (opened.kind === WS_KIND_BINARY) {
-          this.onBinaryFrame(opened.payload);
+          if (this.activePanelId === "screen") this.screenDecoder.push(opened.payload);
         } else if (opened.kind === WS_KIND_TEXT) {
           this.onDecryptedTextFrame(utf8Decode(opened.payload), session);
         }
@@ -352,6 +363,10 @@ class LanControlApp {
       this.ws = null;
       this.wsCipher = null;
       this.currentSession = null;
+      this.clearScreenFrame();
+      this.pendingReplies.clear();
+      this.dragLocked = false;
+      document.getElementById("btn-drag-lock")!.setAttribute("aria-pressed", "false");
       this.transferPanel.setOnlinePeers([]);
       this.scheduleReconnect(session.pairing);
     });
@@ -365,6 +380,7 @@ class LanControlApp {
         id?: string;
         ok?: boolean;
         data?: string;
+        error?: string;
         peers?: OnlinePeer[];
         fromId?: string;
         fromLabel?: string;
@@ -374,6 +390,10 @@ class LanControlApp {
       if (msg.type === "pong" && typeof msg.ts === "number") {
         const rtt = Math.max(1, Date.now() - msg.ts);
         this.latencyPill.textContent = `${rtt} ms`;
+      } else if (msg.type === "screen_unavailable" && this.activePanelId === "screen") {
+        this.clearScreenFrame();
+        document.getElementById("screen-perm-card")!.classList.remove("hidden");
+        document.getElementById("screen-hud")!.textContent = "等待桌面可用";
       } else if (msg.type === "peers_updated" && Array.isArray(msg.peers)) {
         const me = msg.peers.find((p) => p.deviceId === session.deviceId);
         if (me && me.deviceLabel !== session.deviceLabel) {
@@ -392,6 +412,8 @@ class LanControlApp {
         const resolver = this.pendingReplies.get(msg.id)!;
         this.pendingReplies.delete(msg.id);
         resolver(msg.data, Boolean(msg.ok));
+      } else if (msg.ok === false && msg.error?.startsWith("unavailable:") && session.hostPlatform === "windows") {
+        this.showBanner("Windows 未能执行操作。请确认桌面已解锁，目标应用未以管理员身份运行。");
       }
     } catch {
       // Ignore malformed JSON
@@ -421,6 +443,7 @@ class LanControlApp {
   }
 
   private sendCommand(cmd: CommandEnvelope): void {
+    if (this.currentSession?.access !== "control") return;
     this.sendEncryptedText(JSON.stringify(cmd));
   }
 
@@ -431,6 +454,7 @@ class LanControlApp {
     dtMs: number,
   ): void {
     if (
+      this.currentSession?.access === "control" &&
       this.ws &&
       this.ws.readyState === WebSocket.OPEN &&
       this.wsCipher &&
@@ -447,6 +471,7 @@ class LanControlApp {
       const target = (ev.target as HTMLElement).closest<HTMLButtonElement>(".tab-btn");
       if (!target || !target.dataset.panel) return;
       const panelId = target.dataset.panel;
+      if (this.currentSession?.access === "transfer" && panelId !== "clipboard") return;
       if (panelId === this.activePanelId) return;
       const prevPanel = this.activePanelId;
       this.activePanelId = panelId;
@@ -473,6 +498,7 @@ class LanControlApp {
   }
 
   private syncScreenSubscription(subscribe: boolean): void {
+    this.clearScreenFrame();
     const permCard = document.getElementById("screen-perm-card")!;
     const hud = document.getElementById("screen-hud")!;
     if (!subscribe) {
@@ -491,7 +517,7 @@ class LanControlApp {
         const parsed = JSON.parse(data) as { screenCaptureGranted?: boolean };
         if (parsed.screenCaptureGranted === false) {
           permCard.classList.remove("hidden");
-          hud.textContent = "等待开启录屏权限";
+          hud.textContent = this.currentSession?.hostPlatform === "windows" ? "等待桌面可用" : "等待开启录屏权限";
         } else {
           permCard.classList.add("hidden");
         }
@@ -502,66 +528,42 @@ class LanControlApp {
     this.sendCommand(cmd);
   }
 
-  private onBinaryFrame(bytes: Uint8Array): void {
-    // Latest-frame-wins decoding queue so mobile GPU never lags behind incoming Wi-Fi packets
-    if (this.decodingFrame) {
-      this.queuedScreenPacket = bytes;
-      return;
-    }
-    void this.decodeAndRenderLoop(bytes);
+  private clearScreenFrame(): void {
+    this.screenDecoder.clear();
+    this.latestBitmap?.close();
+    this.latestBitmap = null;
+    this.latestFrameW = this.latestFrameH = 0;
+    const canvas = document.getElementById("screen-canvas") as HTMLCanvasElement;
+    canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
   }
 
-  private async decodeAndRenderLoop(initialPacket: Uint8Array): Promise<void> {
-    this.decodingFrame = true;
-    let packet: Uint8Array | null = initialPacket;
-
-    while (packet) {
-      const parsed: DecodedScreenFrame | null = decodeScreenFrame(packet);
-      packet = null;
-      if (parsed) {
-        try {
-          const copy = new Uint8Array(parsed.jpegBytes.byteLength);
-          copy.set(parsed.jpegBytes);
-          const blob = new Blob([copy], { type: "image/jpeg" });
-          const bitmap = await createImageBitmap(blob);
-          if (this.latestBitmap) {
-            this.latestBitmap.close();
-          }
-          this.latestBitmap = bitmap;
-          this.latestFrameW = parsed.width;
-          this.latestFrameH = parsed.height;
-          this.screenDisplayIdx = parsed.displayIndex;
-          this.screenDisplayCount = parsed.displayCount;
-
-          document.getElementById("screen-perm-card")!.classList.add("hidden");
-          const dispBtn = document.getElementById("btn-screen-display")!;
-          dispBtn.classList.toggle("hidden", parsed.displayCount <= 1);
-          dispBtn.textContent = `屏幕 ${parsed.displayIndex + 1}/${parsed.displayCount}`;
-
-          this.frameCounter += 1;
-          const now = performance.now();
-          if (now - this.lastFpsTickMs >= 1000) {
-            this.measuredFps = Math.round((this.frameCounter * 1000) / (now - this.lastFpsTickMs));
-            this.frameCounter = 0;
-            this.lastFpsTickMs = now;
-          }
-          document.getElementById("screen-hud")!.textContent =
-            `🔒 ${parsed.width}×${parsed.height} · ${this.measuredFps || 1} fps` +
-            (this.screenTransform.zoom > 1.02 ? ` · ${Math.round(this.screenTransform.zoom * 100)}%` : "");
-
-          this.redrawScreenCanvas();
-        } catch {
-          // Skip corrupted frame
-        }
-      }
-
-      if (this.queuedScreenPacket) {
-        packet = this.queuedScreenPacket;
-        this.queuedScreenPacket = null;
-      }
+  private showScreenFrame(parsed: DecodedScreenFrame, bitmap: ImageBitmap): void {
+    if (this.latestBitmap) {
+      this.latestBitmap.close();
     }
+    this.latestBitmap = bitmap;
+    this.latestFrameW = parsed.width;
+    this.latestFrameH = parsed.height;
+    this.screenDisplayIdx = parsed.displayIndex;
+    this.screenDisplayCount = parsed.displayCount;
 
-    this.decodingFrame = false;
+    document.getElementById("screen-perm-card")!.classList.add("hidden");
+    const dispBtn = document.getElementById("btn-screen-display")!;
+    dispBtn.classList.toggle("hidden", parsed.displayCount <= 1);
+    dispBtn.textContent = `屏幕 ${parsed.displayIndex + 1}/${parsed.displayCount}`;
+
+    this.frameCounter += 1;
+    const now = performance.now();
+    if (now - this.lastFpsTickMs >= 1000) {
+      this.measuredFps = Math.round((this.frameCounter * 1000) / (now - this.lastFpsTickMs));
+      this.frameCounter = 0;
+      this.lastFpsTickMs = now;
+    }
+    document.getElementById("screen-hud")!.textContent =
+      `🔒 ${parsed.width}×${parsed.height} · ${this.measuredFps || 1} fps` +
+      (this.screenTransform.zoom > 1.02 ? ` · ${Math.round(this.screenTransform.zoom * 100)}%` : "");
+
+    this.redrawScreenCanvas();
   }
 
   private currentScreenRotation(physW: number, physH: number): ScreenRotationDeg {
@@ -1048,6 +1050,15 @@ class LanControlApp {
       );
     };
 
+    bindDesktopMouse(canvas, (button, ev) => {
+      if (this.screenTouchMode === "trackpad") {
+        this.emitTouchpadOutputs([{ kind: "click", button }]);
+        return;
+      }
+      const point = toNorm(ev.clientX, ev.clientY);
+      if (point) this.sendCommand(buildNormTapCommand(this.nextReqId(), point.x, point.y, button));
+    }, (dx, dy) => this.sendPointerBinary(POINTER_OP.SCROLL, dx, dy, 0));
+
     canvas.addEventListener("pointerdown", (ev) => {
       canvas.setPointerCapture(ev.pointerId);
       if (this.screenTouchMode === "trackpad") {
@@ -1071,7 +1082,7 @@ class LanControlApp {
         longPressFired = false;
 
         clearLongPress();
-        longPressTimer = window.setTimeout(() => {
+        if (ev.pointerType !== "mouse") longPressTimer = window.setTimeout(() => {
           if (pointers.size === 1 && maxTouches === 1 && totalTravel < 10 && !draggingDesktop) {
             const norm = toNorm(downPos.x, downPos.y);
             if (norm) {
@@ -1273,6 +1284,9 @@ class LanControlApp {
 
     const emitOutputs = (outputs: TouchpadGestureOutput[]) => this.emitTouchpadOutputs(outputs);
 
+    bindDesktopMouse(surface, button => emitOutputs([{ kind: "click", button }]),
+      (dx, dy) => this.sendPointerBinary(POINTER_OP.SCROLL, dx, dy, 0));
+
     surface.addEventListener("pointerdown", (ev) => {
       surface.setPointerCapture(ev.pointerId);
       emitOutputs(engine.onPointerDown(ev.pointerId, ev.clientX, ev.clientY, performance.now()));
@@ -1425,15 +1439,6 @@ class LanControlApp {
     });
 
     const quickContainer = document.getElementById("quick-shortcuts")!;
-    for (const preset of QUICK_SHORTCUT_PRESETS) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "key-chip";
-      btn.textContent = preset.label;
-      btn.dataset.modifiers = preset.modifiers.join(",");
-      btn.dataset.key = preset.key;
-      quickContainer.appendChild(btn);
-    }
     quickContainer.addEventListener("click", (ev) => {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
       if (!btn || !btn.dataset.key) return;

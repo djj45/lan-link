@@ -36,13 +36,20 @@ export interface DeckPanelHooks {
   exitImmersiveFullscreen: () => void;
 }
 
-export function bindDeckAndPresenter(hooks: DeckPanelHooks): void {
-  let presenterTimerId: number | null = null;
-  let presenterStartSec = 0;
+export function deckForHost(platform: string): readonly MacroTile[] {
+  if (platform !== "windows") return DEFAULT_DECK_TILES;
+  const labels: Record<string, string> = {
+    mission_control: "任务视图", spotlight: "Windows 搜索",
+    desktop_left: "⬅ 上一个桌面", desktop_right: "下一个桌面 ➡",
+    window_fullscreen: "全屏 F11",
+  };
+  return DEFAULT_DECK_TILES.map(tile => ({ ...tile, label: labels[tile.action] ?? tile.label }));
+}
 
+export function renderHostDeck(platform: string): void {
   const grid = document.getElementById("deck-grid")!;
   grid.innerHTML = "";
-  for (const tile of DEFAULT_DECK_TILES) {
+  for (const tile of deckForHost(platform)) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "deck-tile";
@@ -51,6 +58,13 @@ export function bindDeckAndPresenter(hooks: DeckPanelHooks): void {
     btn.dataset.action = tile.action;
     grid.appendChild(btn);
   }
+}
+
+export function bindDeckAndPresenter(hooks: DeckPanelHooks): void {
+  let presenterTimerId: number | null = null;
+  let presenterStartSec = 0;
+
+  const grid = document.getElementById("deck-grid")!;
   grid.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".deck-tile");
     if (!btn || !btn.dataset.cap || !btn.dataset.action) return;
