@@ -148,3 +148,29 @@ impl Wheel {
         )
     }
 }
+
+/// Scales relative touchpad deltas from logical points (~1600pt reference width)
+/// to Windows physical pixels so 2.5K/4K displays feel consistent with 1080p/Mac,
+/// while preserving sub-pixel precision via remainder accumulation.
+#[derive(Default)]
+pub struct RelativePointer {
+    rem_x: f64,
+    rem_y: f64,
+}
+
+impl RelativePointer {
+    pub fn scale(&mut self, dx: i32, dy: i32, display_width: f64) -> (i32, i32) {
+        let factor = if display_width.is_finite() {
+            (display_width / 1600.0).clamp(1.0, 3.5)
+        } else {
+            1.0
+        };
+        let sx = f64::from(dx) * factor + self.rem_x;
+        let sy = f64::from(dy) * factor + self.rem_y;
+        let out_x = sx.round() as i32;
+        let out_y = sy.round() as i32;
+        self.rem_x = sx - f64::from(out_x);
+        self.rem_y = sy - f64::from(out_y);
+        (out_x, out_y)
+    }
+}

@@ -30,8 +30,10 @@ use crate::crypto::{
     LANCRY1_DEFAULT_CHUNK_SIZE, WS_KIND_BINARY, WS_KIND_TEXT,
 };
 use crate::file_transfer::{default_transfer_dir, FileTransferStore};
-use crate::pairing::{unix_now_ms, Access, PairingStore};
+use crate::lan_join::{LanJoinHub, PollOutcome};
+use crate::pairing::{unix_now_ms, unix_now_sec, Access, PairingStore};
 use crate::peer_hub::{FileShareOrigin, OnlinePeerInfo, PeerBusEvent, PeerHub};
+use crate::transport::Mode;
 use crate::screen_stream::{
     check_screen_capture_permission, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
     ScreenStreamConfig, ScreenStreamManager,
@@ -81,6 +83,7 @@ pub struct AppState {
     pub screen: Arc<ScreenStreamManager>,
     pub files: FileTransferStore,
     pub peers: PeerHub,
+    pub lan_join: LanJoinHub,
     pub replay_guard: ReplayGuard,
     pub epoch: String,
     pub port: u16,
@@ -109,13 +112,14 @@ impl AppState {
             std::process::id(),
             crate::crypto::hex_encode(&random_bytes::<8>())
         ));
-        Self::with_port_screen_and_files(
+        Self::with_port_screen_and_files_inner(
             pairing,
             capabilities,
             sink,
             screen,
             FileTransferStore::new(test_dir),
             9845,
+            true,
         )
     }
 
@@ -138,12 +142,32 @@ impl AppState {
     }
 
     pub fn with_port_screen_and_files(
+        pairing: PairingStore,
+        capabilities: CapabilityRegistry,
+        sink: Box<dyn InputSink + Send>,
+        screen: Arc<ScreenStreamManager>,
+        files: FileTransferStore,
+        port: u16,
+    ) -> Arc<Self> {
+        Self::with_port_screen_and_files_inner(
+            pairing,
+            capabilities,
+            sink,
+            screen,
+            files,
+            port,
+            false,
+        )
+    }
+
+    fn with_port_screen_and_files_inner(
         mut pairing: PairingStore,
         capabilities: CapabilityRegistry,
         sink: Box<dyn InputSink + Send>,
         screen: Arc<ScreenStreamManager>,
         files: FileTransferStore,
         port: u16,
+        allow_loopback_join: bool,
     ) -> Arc<Self> {
         let peers = PeerHub::with_directory(files.root_dir());
         pairing.reserve_unpaired_ids(peers.file_grant_participants());
@@ -156,6 +180,7 @@ impl AppState {
             drag_owner: Mutex::new(None),
             screen,
             peers,
+            lan_join: LanJoinHub::new(allow_loopback_join),
             files,
             replay_guard: ReplayGuard::new(),
             epoch: crate::crypto::base64url_encode(&random_bytes::<16>()),
@@ -220,6 +245,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/pair",
             post(pair::api_pair).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/join/request",
+            post(api_join_request).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/join/poll",
+            post(api_join_poll).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/session/epoch", get(api_session_epoch))
         .route(
@@ -799,6 +832,96 @@ async fn api_health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "e2ee": true }))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IncomingJoinRequestBody {
+    requester_name: String,
+    requester_pub_key: String,
+    client_nonce: String,
+}
+
+async fn api_join_request(
+    State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    Json(req): Json<IncomingJoinRequestBody>,
+) -> Response {
+    let (mode, host_secret, host_pub) = {
+        let store = state.pairing.lock().expect("pairing lock");
+        (
+            store.mode(),
+            store.host_secret_key_copy(),
+            store.host_public_key(),
+        )
+    };
+    if mode != Mode::Http {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "ok": false, "error": "https_mode_unsupported" })),
+        )
+            .into_response();
+    }
+    let now = unix_now_sec();
+    match state.lan_join.receive_request(
+        peer.ip(),
+        &req.requester_name,
+        &req.requester_pub_key,
+        &req.client_nonce,
+        &host_secret,
+        &host_pub,
+        now,
+    ) {
+        Ok(accepted) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(accepted),
+        )
+            .into_response(),
+        Err(reason) => (
+            reason.status_code(),
+            Json(serde_json::json!({ "ok": false, "error": reason.as_code() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IncomingJoinPollBody {
+    request_id: String,
+    poll_token: String,
+}
+
+async fn api_join_poll(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<IncomingJoinPollBody>,
+) -> Response {
+    let now = unix_now_sec();
+    match state
+        .lan_join
+        .poll_incoming(&req.request_id, &req.poll_token, now)
+    {
+        PollOutcome::Pending => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "ok": true, "status": "pending" })),
+        )
+            .into_response(),
+        PollOutcome::Rejected => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "ok": true, "status": "rejected" })),
+        )
+            .into_response(),
+        PollOutcome::Approved(sealed) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "ok": true, "status": "approved", "sealed": sealed })),
+        )
+            .into_response(),
+        PollOutcome::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "request_not_found" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_session_epoch(State(state): State<Arc<AppState>>) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], state.epoch.clone()).into_response()
 }
@@ -917,6 +1040,7 @@ async fn ws_upgrade(
 #[serde(untagged)]
 enum IncomingTextEnvelope {
     Ping { r#type: String, ts: u64 },
+    ScreenAck { r#type: String, seq: u32 },
     Command(Command),
 }
 
@@ -1032,7 +1156,78 @@ impl Drop for ScreenSubGuard {
     }
 }
 
-fn parse_screen_config(args: &std::collections::BTreeMap<String, String>) -> ScreenStreamConfig {
+const SCREEN_MAX_IN_FLIGHT_NATIVE: usize = 2;
+const SCREEN_MAX_IN_FLIGHT_SCALED: usize = 3;
+const SCREEN_ACK_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
+
+struct ScreenFlowControl {
+    enabled: bool,
+    max_in_flight: usize,
+    pending: VecDeque<(u32, std::time::Instant)>,
+}
+
+impl Default for ScreenFlowControl {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_in_flight: SCREEN_MAX_IN_FLIGHT_NATIVE,
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+impl ScreenFlowControl {
+    fn reset(&mut self, enabled: bool, preset: ScreenQualityPreset) {
+        self.enabled = enabled;
+        self.max_in_flight = match preset {
+            ScreenQualityPreset::Native => SCREEN_MAX_IN_FLIGHT_NATIVE,
+            ScreenQualityPreset::Hd | ScreenQualityPreset::Balanced | ScreenQualityPreset::Eco => {
+                SCREEN_MAX_IN_FLIGHT_SCALED
+            }
+        };
+        self.pending.clear();
+    }
+
+    fn can_send(&self, now: std::time::Instant) -> bool {
+        !self.enabled
+            || self.pending.len() < self.max_in_flight
+            || self.pending.front().is_some_and(|(_, sent_at)| {
+                now.saturating_duration_since(*sent_at) >= SCREEN_ACK_STALL_TIMEOUT
+            })
+    }
+
+    fn stall_deadline(&self) -> Option<tokio::time::Instant> {
+        if !self.enabled || self.pending.len() < self.max_in_flight {
+            return None;
+        }
+        self.pending
+            .front()
+            .map(|(_, sent_at)| tokio::time::Instant::from_std(*sent_at + SCREEN_ACK_STALL_TIMEOUT))
+    }
+
+    fn on_sent(&mut self, seq: u32, now: std::time::Instant) {
+        if !self.enabled {
+            return;
+        }
+        while self.pending.len() >= self.max_in_flight {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((seq, now));
+    }
+
+    fn on_ack(&mut self, seq: u32) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(pos) = self.pending.iter().position(|(s, _)| *s == seq) {
+            self.pending.drain(..=pos);
+        }
+    }
+}
+
+fn parse_screen_config(
+    args: &std::collections::BTreeMap<String, String>,
+) -> (ScreenStreamConfig, bool) {
     let display_index = args
         .get("display")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1041,24 +1236,32 @@ fn parse_screen_config(args: &std::collections::BTreeMap<String, String>) -> Scr
         .get("preset")
         .map(|s| ScreenQualityPreset::from_name(s))
         .unwrap_or(ScreenQualityPreset::Native);
-    ScreenStreamConfig {
-        display_index,
-        preset,
-    }
+    let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
+    (
+        ScreenStreamConfig {
+            display_index,
+            preset,
+        },
+        flow_ack,
+    )
 }
 
 async fn wait_for_next_screen_frame(
     rx_opt: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
+    flow: &ScreenFlowControl,
 ) -> Option<Arc<ScreenFrame>> {
-    match rx_opt {
-        Some(rx) => {
-            if rx.changed().await.is_ok() {
-                rx.borrow_and_update().clone()
-            } else {
-                std::future::pending().await
-            }
+    let Some(rx) = rx_opt else {
+        return std::future::pending().await;
+    };
+    if !flow.can_send(std::time::Instant::now()) {
+        if let Some(deadline) = flow.stall_deadline() {
+            tokio::time::sleep_until(deadline).await;
         }
-        None => std::future::pending().await,
+    }
+    if rx.changed().await.is_ok() {
+        rx.borrow_and_update().clone()
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -1093,6 +1296,7 @@ async fn handle_control_session(
     let mut peer_rx = state.peers.subscribe();
     let mut screen_guard = ScreenSubGuard::new(state.screen.clone());
     let mut screen_rx: Option<watch::Receiver<Option<Arc<ScreenFrame>>>> = None;
+    let mut screen_flow = ScreenFlowControl::default();
 
     // Push initial online peer roster over encrypted WS channel right on connection open
     if let Ok(init_peers) = serde_json::to_string(&PeerBusEvent::PeersUpdated {
@@ -1118,6 +1322,7 @@ async fn handle_control_session(
     tokio::pin!(idle);
     loop {
         tokio::select! {
+            biased;
             _ = &mut idle => break,
             _ = revoked.changed() => break,
             maybe_msg = socket.recv() => {
@@ -1152,6 +1357,9 @@ async fn handle_control_session(
                                         break;
                                     }
                                 }
+                                Ok(IncomingTextEnvelope::ScreenAck { r#type, seq }) if r#type == "screen_ack" => {
+                                    screen_flow.on_ack(seq);
+                                }
                                 Ok(IncomingTextEnvelope::Command(cmd)) => {
                                     let id = cmd.id.clone();
                                     // Guard every command, including screen subscriptions
@@ -1169,12 +1377,14 @@ async fn handle_control_session(
                                     if cmd.cap == "screen" && (cmd.action == "subscribe" || cmd.action == "unsubscribe") {
                                         let mut initial_frame: Option<Arc<ScreenFrame>> = None;
                                         if cmd.action == "subscribe" {
-                                            let cfg = parse_screen_config(&cmd.args);
+                                            let (cfg, flow_ack) = parse_screen_config(&cmd.args);
+                                            screen_flow.reset(flow_ack, cfg.preset);
                                             screen_guard.subscribe_or_update(cfg, &mut screen_rx);
                                             if let Some(rx) = &mut screen_rx {
                                                 initial_frame = rx.borrow_and_update().clone();
                                             }
                                         } else {
+                                            screen_flow.reset(false, ScreenQualityPreset::Native);
                                             screen_guard.unsubscribe(&mut screen_rx);
                                         }
 
@@ -1195,6 +1405,7 @@ async fn handle_control_session(
                                             }
                                         }
                                         if let Some(frame) = initial_frame {
+                                            screen_flow.on_sent(frame.seq, std::time::Instant::now());
                                             if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
                                                 break;
                                             }
@@ -1249,16 +1460,6 @@ async fn handle_control_session(
                     _ => {}
                 }
             }
-            frame = wait_for_next_screen_frame(&mut screen_rx) => {
-                let (kind, bytes) = match &frame {
-                    Some(frame) => (WS_KIND_BINARY, frame.wire_bytes.as_slice()),
-                    None if cfg!(windows) => (WS_KIND_TEXT, br#"{"type":"screen_unavailable"}"#.as_slice()),
-                    None => continue,
-                };
-                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, kind, bytes).await {
-                    break;
-                }
-            }
             Ok(peer_ev) = peer_rx.recv() => {
                 if peer_ev.should_deliver_to(&device_id) {
                     if let Ok(json) = serde_json::to_string(&peer_ev) {
@@ -1266,6 +1467,22 @@ async fn handle_control_session(
                             break;
                         }
                     }
+                }
+            }
+            frame = wait_for_next_screen_frame(&mut screen_rx, &screen_flow) => {
+                let (kind, bytes, sent_seq) = match &frame {
+                    Some(frame) => (WS_KIND_BINARY, frame.wire_bytes.as_slice(), Some(frame.seq)),
+                    None if cfg!(windows) => {
+                        screen_flow.pending.clear();
+                        (WS_KIND_TEXT, br#"{"type":"screen_unavailable"}"#.as_slice(), None)
+                    }
+                    None => continue,
+                };
+                if let Some(seq) = sent_seq {
+                    screen_flow.on_sent(seq, std::time::Instant::now());
+                }
+                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, kind, bytes).await {
+                    break;
                 }
             }
         }

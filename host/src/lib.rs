@@ -1,6 +1,7 @@
 pub mod capabilities;
 pub mod crypto;
 pub mod file_transfer;
+pub mod lan_join;
 pub mod net_discovery;
 pub mod os_input;
 pub mod pairing;

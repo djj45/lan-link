@@ -447,3 +447,138 @@ async fn revoke_and_repair_close_idle_sessions_and_release_screen_without_heartb
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn screen_ack_flow_control_caps_in_flight_frames_and_skips_stale_frames() {
+    use tokio::time::{timeout, Duration};
+
+    let mut pairing = PairingStore::new();
+    let id = "phone-flow";
+    let ticket = pairing.issue_random_ticket(10, 300);
+    let dev = pairing.redeem_ticket(&ticket.code, id, "Phone", 11).unwrap();
+    let state = AppState::new(
+        pairing,
+        CapabilityRegistry::with_defaults(),
+        Box::new(SharedRecordingSink::default()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let master = dev.master_key_bytes().unwrap();
+    let keys =
+        connection::negotiate(&build_router(state.clone()), id, &state.epoch, &master).await;
+    let sid = keys.id();
+    let key = derive_subkey(keys.ws_key(), b"", "lan-ws-auth-v3");
+    let salt = [77u8; 16];
+    let claim = serde_json::json!({
+        "tsMs": unix_now_ms(),
+        "epoch": state.epoch,
+        "connSalt": base64url_encode(&salt),
+    });
+    let auth = seal_b64_token(
+        &key,
+        format!("ws-auth-v3|{id}|{sid}").as_bytes(),
+        claim.to_string().as_bytes(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/ws?device={id}&sid={sid}&auth={auth}"
+    ))
+    .await
+    .unwrap();
+    let mut cipher = WsCipherSession::new_client(keys.ws_key(), &salt);
+
+    let sub_cmd = br#"{"id":"sub","cap":"screen","action":"subscribe","args":{"preset":"native","display":"0","flow":"ack"}}"#;
+    ws.send(WsMessage::Binary(
+        cipher.seal_frame(WS_KIND_TEXT, sub_cmd).into(),
+    ))
+    .await
+    .unwrap();
+
+    // Wait for subscribe ack
+    timeout(Duration::from_secs(2), async {
+        while let Some(Ok(WsMessage::Binary(wire))) = ws.next().await {
+            let (kind, plain) = cipher.open_frame(&wire).unwrap();
+            if kind == WS_KIND_TEXT {
+                let json: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+                if json["id"] == "sub" {
+                    return;
+                }
+            }
+        }
+        panic!("missing subscribe ack");
+    })
+    .await
+    .unwrap();
+
+    async fn next_screen_seq(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        cipher: &mut WsCipherSession,
+    ) -> u32 {
+        while let Some(Ok(WsMessage::Binary(wire))) = ws.next().await {
+            let (kind, plain) = cipher.open_frame(&wire).unwrap();
+            if kind == WS_KIND_BINARY && plain.len() >= 12 && plain[0] == 0x10 {
+                return u32::from_be_bytes([plain[8], plain[9], plain[10], plain[11]]);
+            }
+        }
+        panic!("socket closed before screen frame");
+    }
+
+    // First 2 frames should be delivered immediately (in-flight window = 2).
+    state.screen.inject_test_frame(&[0xff, 0xd8, 1, 0xff, 0xd9], 3840, 2160);
+    assert_eq!(
+        timeout(Duration::from_secs(1), next_screen_seq(&mut ws, &mut cipher))
+            .await
+            .unwrap(),
+        1
+    );
+    state.screen.inject_test_frame(&[0xff, 0xd8, 2, 0xff, 0xd9], 3840, 2160);
+    assert_eq!(
+        timeout(Duration::from_secs(1), next_screen_seq(&mut ws, &mut cipher))
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Inject frames 3, 4, 5 while window is full (neither 1 nor 2 acked yet).
+    state.screen.inject_test_frame(&[0xff, 0xd8, 3, 0xff, 0xd9], 3840, 2160);
+    state.screen.inject_test_frame(&[0xff, 0xd8, 4, 0xff, 0xd9], 3840, 2160);
+    state.screen.inject_test_frame(&[0xff, 0xd8, 5, 0xff, 0xd9], 3840, 2160);
+
+    // Nothing should be sent while window is full.
+    assert!(
+        timeout(
+            Duration::from_millis(120),
+            next_screen_seq(&mut ws, &mut cipher)
+        )
+        .await
+        .is_err(),
+        "host must pause sending while 2 frames remain unacked"
+    );
+
+    // Ack seq 2 (coalescing 1 & 2) -> host should immediately skip stale 3 & 4 and send latest frame 5!
+    let ack = br#"{"type":"screen_ack","seq":2}"#;
+    ws.send(WsMessage::Binary(
+        cipher.seal_frame(WS_KIND_TEXT, ack).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), next_screen_seq(&mut ws, &mut cipher))
+            .await
+            .unwrap(),
+        5
+    );
+
+    server.abort();
+}

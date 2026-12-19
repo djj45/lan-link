@@ -112,3 +112,21 @@ fn windows_wheel_keeps_sub_notch_motion_and_reverses_the_horizontal_axis() {
     assert_eq!(wheel.scroll(-45, -2), (0, 0));
     assert_eq!(wheel.scroll(48, 0), (-120, 0));
 }
+
+#[test]
+fn windows_relative_pointer_scales_for_4k_displays_without_dropping_subpixel_deltas() {
+    use lan_control_host::os_input::windows_events::RelativePointer;
+    let mut ptr = RelativePointer::default();
+    // On a 3840px 4K display (2.4x reference 1600pt width), five 1-unit moves sum to exactly 12px.
+    let mut total_x = 0;
+    let mut total_y = 0;
+    for _ in 0..5 {
+        let (dx, dy) = ptr.scale(1, -1, 3840.0);
+        total_x += dx;
+        total_y += dy;
+    }
+    assert_eq!((total_x, total_y), (12, -12));
+    // Displays <= 1600px stay at 1.0x without shrinking deltas.
+    let mut small = RelativePointer::default();
+    assert_eq!(small.scale(3, -2, 1440.0), (3, -2));
+}

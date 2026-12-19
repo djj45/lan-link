@@ -57,6 +57,7 @@ import {
   buildNormTapCommand,
   buildScreenSubscribeCommand,
   buildScreenUnsubscribeCommand,
+  ScreenCanvasView,
   ScreenDecoder,
   FullscreenStateController,
   physicalDeltaToLogical,
@@ -111,13 +112,26 @@ class LanControlApp {
   private screenDisplayCount = 1;
   private screenTouchMode: ScreenTouchMode = "direct";
   private readonly screenTransform = new ScreenViewportTransform();
+  private readonly overlayTrackpad = new TouchpadGestureEngine(loadTouchpadPrefs());
   private latestBitmap: ImageBitmap | null = null;
   private latestFrameW = 0;
   private latestFrameH = 0;
   private frameCounter = 0;
   private lastFpsTickMs = performance.now();
   private measuredFps = 0;
-  private readonly screenDecoder = new ScreenDecoder((frame, image) => this.showScreenFrame(frame, image));
+  private lastHudText = "";
+  private lastDispKey = "";
+  private readonly screenHud = document.getElementById("screen-hud")!;
+  private readonly screenPermCard = document.getElementById("screen-perm-card")!;
+  private readonly screenDispBtn = document.getElementById("btn-screen-display")!;
+  private readonly screenView = new ScreenCanvasView(() => {
+    if (this.activePanelId === "screen") this.scheduleScreenRedraw();
+  });
+  private readonly screenDecoder = new ScreenDecoder(
+    (frame, image) => this.showScreenFrame(frame, image),
+    undefined,
+    (seq) => this.sendScreenAck(seq),
+  );
   private readonly fsCtrl = new FullscreenStateController();
   private pushedFullscreenHistory = false;
   private preferredPortraitRot: 90 | 270 = 90;
@@ -484,6 +498,7 @@ class LanControlApp {
       }
 
       if (panelId === "screen") {
+        this.screenView.refreshSize();
         this.syncScreenSubscription(true);
         this.redrawScreenCanvas();
       } else if (prevPanel === "screen") {
@@ -499,8 +514,12 @@ class LanControlApp {
 
   private syncScreenSubscription(subscribe: boolean): void {
     this.clearScreenFrame();
-    const permCard = document.getElementById("screen-perm-card")!;
-    const hud = document.getElementById("screen-hud")!;
+    this.frameCounter = 0;
+    this.measuredFps = 0;
+    this.lastFpsTickMs = performance.now();
+    this.lastHudText = "";
+    const permCard = this.screenPermCard;
+    const hud = this.screenHud;
     if (!subscribe) {
       this.sendCommand(buildScreenUnsubscribeCommand(this.nextReqId()));
       return;
@@ -528,13 +547,32 @@ class LanControlApp {
     this.sendCommand(cmd);
   }
 
+  private sendScreenAck(seq: number): void {
+    if (this.activePanelId !== "screen" || this.currentSession?.access !== "control") return;
+    this.sendEncryptedText(JSON.stringify({ type: "screen_ack", seq }));
+  }
+
+  private scheduleScreenRedraw(): void {
+    this.screenView.schedule(() => this.redrawScreenCanvas());
+  }
+
   private clearScreenFrame(): void {
     this.screenDecoder.clear();
     this.latestBitmap?.close();
     this.latestBitmap = null;
     this.latestFrameW = this.latestFrameH = 0;
-    const canvas = document.getElementById("screen-canvas") as HTMLCanvasElement;
-    canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    this.screenView.clear();
+  }
+
+  private updateScreenHudText(): void {
+    if (this.latestFrameW <= 0 || this.latestFrameH <= 0) return;
+    const hudText =
+      `🔒 ${this.latestFrameW}×${this.latestFrameH} · ${this.measuredFps || 1} fps` +
+      (this.screenTransform.zoom > 1.02 ? ` · ${Math.round(this.screenTransform.zoom * 100)}%` : "");
+    if (hudText !== this.lastHudText) {
+      this.lastHudText = hudText;
+      this.screenHud.textContent = hudText;
+    }
   }
 
   private showScreenFrame(parsed: DecodedScreenFrame, bitmap: ImageBitmap): void {
@@ -547,23 +585,25 @@ class LanControlApp {
     this.screenDisplayIdx = parsed.displayIndex;
     this.screenDisplayCount = parsed.displayCount;
 
-    document.getElementById("screen-perm-card")!.classList.add("hidden");
-    const dispBtn = document.getElementById("btn-screen-display")!;
-    dispBtn.classList.toggle("hidden", parsed.displayCount <= 1);
-    dispBtn.textContent = `屏幕 ${parsed.displayIndex + 1}/${parsed.displayCount}`;
+    if (!this.screenPermCard.classList.contains("hidden")) {
+      this.screenPermCard.classList.add("hidden");
+    }
+    const dispKey = `${parsed.displayIndex}/${parsed.displayCount}`;
+    if (dispKey !== this.lastDispKey) {
+      this.lastDispKey = dispKey;
+      this.screenDispBtn.classList.toggle("hidden", parsed.displayCount <= 1);
+      this.screenDispBtn.textContent = `屏幕 ${parsed.displayIndex + 1}/${parsed.displayCount}`;
+    }
 
     this.frameCounter += 1;
     const now = performance.now();
-    if (now - this.lastFpsTickMs >= 1000) {
+    if (now - this.lastFpsTickMs >= 500) {
       this.measuredFps = Math.round((this.frameCounter * 1000) / (now - this.lastFpsTickMs));
       this.frameCounter = 0;
       this.lastFpsTickMs = now;
     }
-    document.getElementById("screen-hud")!.textContent =
-      `🔒 ${parsed.width}×${parsed.height} · ${this.measuredFps || 1} fps` +
-      (this.screenTransform.zoom > 1.02 ? ` · ${Math.round(this.screenTransform.zoom * 100)}%` : "");
-
-    this.redrawScreenCanvas();
+    this.updateScreenHudText();
+    this.scheduleScreenRedraw();
   }
 
   private currentScreenRotation(physW: number, physH: number): ScreenRotationDeg {
@@ -635,7 +675,10 @@ class LanControlApp {
       }
     }
 
-    window.setTimeout(() => this.redrawScreenCanvas(), 30);
+    window.setTimeout(() => {
+      this.screenView.refreshSize();
+      this.redrawScreenCanvas();
+    }, 30);
   }
 
   private exitScreenFullscreen(): void {
@@ -662,72 +705,20 @@ class LanControlApp {
       // Ignore
     }
 
-    window.setTimeout(() => this.redrawScreenCanvas(), 30);
+    window.setTimeout(() => {
+      this.screenView.refreshSize();
+      this.redrawScreenCanvas();
+    }, 30);
   }
 
   private redrawScreenCanvas(): void {
-    const canvas = document.getElementById("screen-canvas") as HTMLCanvasElement;
-    const stage = document.getElementById("screen-stage")!;
-    const physW = stage.clientWidth;
-    const physH = stage.clientHeight;
-    if (physW <= 0 || physH <= 0) return;
-
-    const rot = this.currentScreenRotation(physW, physH);
-    stage.dataset.rot = String(rot);
-
-    const rotateBtn = document.getElementById("btn-float-rotate");
-    if (rotateBtn) {
-      rotateBtn.classList.toggle("hidden", rot === 0);
-    }
-
-    if (!this.latestBitmap) return;
-
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.round(physW * dpr);
-    const targetH = Math.round(physH * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.fillStyle = "#06080c";
-    ctx.fillRect(0, 0, physW, physH);
-
-    ctx.save();
-    if (rot === 90) {
-      ctx.translate(physW, 0);
-      ctx.rotate(Math.PI / 2);
-    } else if (rot === 270) {
-      ctx.translate(0, physH);
-      ctx.rotate(-Math.PI / 2);
-    }
-
-    const logicalSize = toLogicalViewportSize(physW, physH, rot);
-    const rect = this.screenTransform.computeImageRect(
-      logicalSize.width,
-      logicalSize.height,
+    this.screenView.draw(
+      this.latestBitmap,
       this.latestFrameW,
       this.latestFrameH,
+      this.screenTransform,
+      (w, h) => this.currentScreenRotation(w, h),
     );
-    ctx.drawImage(this.latestBitmap, rect.left, rect.top, rect.width, rect.height);
-    ctx.restore();
-
-    const zoomed = this.screenTransform.zoom > 1.03;
-    const zoomText = `${Math.round(this.screenTransform.zoom * 100)}%`;
-    const resetBtn = document.getElementById("btn-screen-reset-zoom")!;
-    resetBtn.classList.toggle("hidden", !zoomed);
-    resetBtn.textContent = zoomText;
-
-    const floatZoomBtn = document.getElementById("btn-float-zoom-reset");
-    if (floatZoomBtn) {
-      floatZoomBtn.classList.toggle("hidden", !zoomed);
-      floatZoomBtn.textContent = zoomText;
-    }
   }
 
   private bindScreenViewer(): void {
@@ -759,6 +750,7 @@ class LanControlApp {
 
     const handleViewportChange = () => {
       if (this.activePanelId !== "screen") return;
+      this.screenView.refreshSize();
       const wasImmersive = this.fsCtrl.immersive;
       const nextImmersive = this.fsCtrl.onViewportResize(
         window.innerWidth,
@@ -814,10 +806,18 @@ class LanControlApp {
       this.preferredPortraitRot = this.preferredPortraitRot === 90 ? 270 : 90;
       this.redrawScreenCanvas();
     });
-    floatZoomResetBtn.addEventListener("click", () => {
-      this.screenTransform.reset();
+    const toggleOneToOneZoom = () => {
+      this.screenView.toggleOneToOneOrReset(
+        this.latestFrameW,
+        this.latestFrameH,
+        this.screenTransform,
+        (w, h) => this.currentScreenRotation(w, h),
+      );
+      this.updateScreenHudText();
       this.redrawScreenCanvas();
-    });
+    };
+
+    floatZoomResetBtn.addEventListener("click", toggleOneToOneZoom);
     floatKbBtn.addEventListener("click", () => {
       const hidden = miniKb.classList.toggle("hidden");
       if (!hidden) quickInput.focus();
@@ -945,10 +945,7 @@ class LanControlApp {
       this.syncScreenSubscription(true);
     });
 
-    resetZoomBtn.addEventListener("click", () => {
-      this.screenTransform.reset();
-      this.redrawScreenCanvas();
-    });
+    resetZoomBtn.addEventListener("click", toggleOneToOneZoom);
 
     document.getElementById("btn-request-screen-perm")!.addEventListener("click", () => {
       const cmd = createCommand(this.nextReqId(), "screen", "request_permission");
@@ -962,6 +959,7 @@ class LanControlApp {
       const hidden = miniKb.classList.toggle("hidden");
       kbToggleBtn.classList.toggle("active", !hidden);
       if (!hidden) quickInput.focus();
+      this.screenView.refreshSize();
       this.redrawScreenCanvas();
     });
 
@@ -1002,7 +1000,7 @@ class LanControlApp {
       this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
     });
 
-    const overlayTrackpad = new TouchpadGestureEngine(loadTouchpadPrefs());
+    const overlayTrackpad = this.overlayTrackpad;
     const pointers = new Map<number, { x: number; y: number }>();
     let downTimeMs = 0;
     let downPos = { x: 0, y: 0 };
@@ -1122,6 +1120,21 @@ class LanControlApp {
           performance.now(),
         );
         this.emitTouchpadOutputs(outs);
+        for (const item of outs) {
+          if (
+            item.kind === "move" &&
+            this.screenView.panByPointerDelta(
+              item.dx,
+              item.dy,
+              this.latestFrameW,
+              this.latestFrameH,
+              this.screenTransform,
+              (w, h) => this.currentScreenRotation(w, h),
+            )
+          ) {
+            this.scheduleScreenRedraw();
+          }
+        }
         return;
       }
 
@@ -1271,12 +1284,14 @@ class LanControlApp {
     slider.addEventListener("input", () => {
       const sensitivity = Number.parseFloat(slider.value) || 1.15;
       engine.updatePreferences({ sensitivity });
+      this.overlayTrackpad.updatePreferences({ sensitivity });
       saveTouchpadPrefs(engine.getPreferences());
     });
 
     naturalBtn.addEventListener("click", () => {
       const next = !engine.getPreferences().naturalScroll;
       engine.updatePreferences({ naturalScroll: next });
+      this.overlayTrackpad.updatePreferences({ naturalScroll: next });
       naturalBtn.classList.toggle("active", next);
       naturalBtn.setAttribute("aria-pressed", String(next));
       saveTouchpadPrefs(engine.getPreferences());

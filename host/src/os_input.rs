@@ -166,6 +166,8 @@ pub struct OsInputSink {
     failure: Option<crate::capabilities::CapabilityError>,
     #[cfg(windows)]
     wheel: windows_events::Wheel,
+    #[cfg(windows)]
+    pointer: windows_events::RelativePointer,
     active_display_rect: Option<Arc<Mutex<Option<LogicalDisplayRect>>>>,
 }
 

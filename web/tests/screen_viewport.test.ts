@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import {
   buildNormDragCommand,
   buildNormTapCommand,
+  buildScreenSubscribeCommand,
+  computeOneToOneZoom,
   decodeScreenFrame,
   FullscreenStateController,
   physicalDeltaToLogical,
@@ -11,6 +13,7 @@ import {
   SCREEN_FRAME_OPCODE,
   SCREEN_QUALITY_OPTIONS,
   ScreenViewportTransform,
+  snapRectToDevicePixels,
 } from "../src/capabilities/screen.ts";
 
 test("decodes 12-byte big-endian ScreenFrame header and JPEG payload", () => {
@@ -159,4 +162,67 @@ test("a locked desktop or monitor change discards queued and in-flight decoded f
   await Promise.resolve();
   assert.deepEqual(rendered, [3]);
   assert.deepEqual(closed, [1]);
+});
+
+test("screen subscribe enables ack flow control and decoder acks active frames only", async () => {
+  assert.deepEqual(buildScreenSubscribeCommand("s1", "native", 1), {
+    id: "s1",
+    cap: "screen",
+    action: "subscribe",
+    args: { preset: "native", display: "1", flow: "ack" },
+  });
+
+  const { ScreenDecoder } = await import("../src/capabilities/screen.ts");
+  const acked: number[] = [];
+  const release: Array<() => void> = [];
+  const decoder = new ScreenDecoder(
+    () => {},
+    frame => new Promise<ImageBitmap>((resolve, reject) => {
+      release.push(() => {
+        if (frame.seq === 2) reject(new Error("corrupt"));
+        else resolve({ close: () => {} } as ImageBitmap);
+      });
+    }),
+    seq => acked.push(seq),
+  );
+  const frame = (seq: number) => new Uint8Array([16,0,1,0,0,1,0,1,0,0,0,seq,255,216,255,217]);
+  decoder.push(frame(1));
+  decoder.push(frame(2));
+  release.shift()!();
+  await Promise.resolve();
+  await Promise.resolve();
+  release.shift()!();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(acked, [1, 2]);
+});
+
+test("snaps 4K desktop on 2800x1840 tablet to integer physical pixels and toggles exact 1:1 pixel zoom", () => {
+  const transform = new ScreenViewportTransform();
+  // Tablet physical screen: 2800x1840, dpr = 2.5 -> CSS viewport: 1120x736
+  const cssW = 1120;
+  const cssH = 736;
+  const devW = 2800;
+  const devH = 1840;
+
+  // At 100% fit, un-snapped physical top would be (1840 - 1575) / 2 = 132.5 (half-pixel blur).
+  const fitCss = transform.computeImageRect(cssW, cssH, 3840, 2160);
+  const fitDev = snapRectToDevicePixels(fitCss, cssW, cssH, devW, devH);
+  assert.deepEqual(fitDev, { left: 0, top: 133, width: 2800, height: 1575 });
+
+  // One-tap 1:1 zoom maps 1 PC pixel -> 1 tablet hardware pixel (exact 3840x2160).
+  assert.ok(Math.abs(computeOneToOneZoom(devW, devH, 3840, 2160) - 3840 / 2800) < 1e-9);
+  assert.equal(computeOneToOneZoom(devW, devH, 2560, 1440), 1);
+
+  assert.equal(transform.toggleOneToOneOrReset(devW, devH, 3840, 2160), true);
+  const oneToOneCss = transform.computeImageRect(cssW, cssH, 3840, 2160);
+  const oneToOneDev = snapRectToDevicePixels(oneToOneCss, cssW, cssH, devW, devH);
+  assert.equal(oneToOneDev.width, 3840);
+  assert.equal(oneToOneDev.height, 2160);
+  assert.equal(Number.isInteger(oneToOneDev.left), true);
+  assert.equal(Number.isInteger(oneToOneDev.top), true);
+
+  // Tapping again resets back to full-screen fit.
+  assert.equal(transform.toggleOneToOneOrReset(devW, devH, 3840, 2160), false);
+  assert.equal(transform.zoom, 1);
 });

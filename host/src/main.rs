@@ -159,5 +159,6 @@ async fn run(args: Vec<String>) -> std::io::Result<()> {
         }
     }
 
+    lan_control_host::lan_join::spawn_discovery_responder(state.clone());
     serve(listener, state).await
 }

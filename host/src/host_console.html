@@ -180,6 +180,58 @@
         max-height: 240px;
         overflow-y: auto;
       }
+      .sas-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: 2px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        background: #0d1626;
+        border: 1px solid #2b4c7e;
+        color: #93c5fd;
+        display: inline-block;
+      }
+      .join-pending-card {
+        border-color: #325895;
+        background: #111b2d;
+      }
+      .join-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px;
+      }
+      @media (max-width: 720px) {
+        .join-grid { grid-template-columns: 1fr; }
+      }
+      .join-pane {
+        background: #0f141e;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .join-input-row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .text-input {
+        background: #0b0e14;
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 7px 10px;
+        font-size: 13px;
+        min-width: 0;
+      }
+      .join-actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
       .hidden { display: none; }
     </style>
   </head>
@@ -197,6 +249,13 @@
 
       <div class="guide hidden" role="alert" id="console-error"></div>
       <div class="guide hidden" id="perm-guide"></div>
+      <section class="card join-pending-card hidden" id="pending-join-section" aria-live="polite">
+        <div class="transport-row">
+          <h2>有局域网电脑申请加入</h2>
+          <span class="badge warn">请核对双方 6 位核对码</span>
+        </div>
+        <div class="device-list" id="pending-join-list"></div>
+      </section>
       <details class="device-sub hidden" id="windows-help">
         <summary>Windows 连接与控制提示</summary>
         保持程序窗口打开。请在可信的专用网络中允许 LAN Control 通过防火墙，勿关闭防火墙。在不信任的 Wi-Fi 上请先配置 HTTPS。锁屏和系统安全提示期间暂停桌面操作，普通权限的程序无法控制以管理员身份运行的窗口。
@@ -270,6 +329,40 @@
         </section>
       </div>
 
+      <section class="card" aria-labelledby="lan-join-title">
+        <div class="transport-row">
+          <h2 id="lan-join-title">局域网电脑直连（免传链接）</h2>
+          <span class="badge" id="lan-join-window-badge">已关闭</span>
+        </div>
+        <div class="join-grid">
+          <div class="join-pane">
+            <div class="device-name">1. 让另一台电脑加入本机</div>
+            <div class="device-sub" id="lan-join-window-hint">
+              默认关闭。开启后 5 分钟内允许同局域网已运行 LAN Control 的电脑发现并申请加入，需核对 6 位核对码并由本机同意。
+            </div>
+            <div class="join-actions">
+              <button type="button" class="btn primary" id="btn-lan-join-open">开启允许加入（5 分钟）</button>
+              <button type="button" class="btn hidden" id="btn-lan-join-close">立即关闭</button>
+            </div>
+          </div>
+          <div class="join-pane">
+            <div class="device-name">2. 加入局域网内的另一台电脑</div>
+            <div class="device-sub">先在对方电脑控制台开启「允许加入」，再搜索或直接输入对方局域网 IP。</div>
+            <div class="join-input-row">
+              <button type="button" class="btn" id="btn-lan-discover">搜索局域网主机</button>
+            </div>
+            <div class="device-list" id="lan-discovered-list"></div>
+            <div class="join-input-row">
+              <input type="text" class="text-input" id="lan-join-ip" placeholder="对方 IP，如 192.168.1.7" style="flex:1 1 140px" />
+              <input type="number" class="text-input" id="lan-join-port" value="9845" min="1" max="65535" style="width:82px" aria-label="端口" />
+              <button type="button" class="btn primary" id="btn-lan-join-manual">申请加入</button>
+            </div>
+            <div class="device-sub" id="lan-join-feedback" role="status"></div>
+            <div class="device-row hidden" id="lan-outgoing-box" style="flex-direction:column;align-items:stretch"></div>
+          </div>
+        </div>
+      </section>
+
       <section class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
           <div>
@@ -293,7 +386,7 @@
 
     <script nonce="__SCRIPT_NONCE__">
       const consoleToken = document.querySelector('meta[name="console-token"]').content;
-      async function consoleFetch(url, options = {}) {
+      async function consoleFetch(url, options = {}, silentError = false) {
         const headers = new Headers(options.headers);
         headers.set("X-Console-Token", consoleToken);
         const response = await fetch(url, { ...options, headers });
@@ -303,7 +396,7 @@
           window.location.reload();
           return response;
         }
-        if (!response.ok) {
+        if (!response.ok && !silentError) {
           const message = document.getElementById("console-error");
           message.textContent = response.status === 403
             ? "控制台授权已过期，请刷新此页面。"
@@ -443,7 +536,346 @@
         }
 
         renderDevices(data);
+        renderLanJoin(data);
       }
+
+      let outgoingPollTimer = null;
+      let autoOpenedPairingUrl = null;
+
+      function joinErrorText(code) {
+        const map = {
+          join_window_closed: "对方未开启「允许局域网加入」，请先在对方电脑控制台点击开启。",
+          join_rate_limited: "申请过于频繁，请等 1 分钟后再试。",
+          join_queue_full: "对方待审批队列已满，请先在对方电脑处理现有申请。",
+          invalid_target_address: "请输入有效的私网 IPv4 地址和端口（例如 192.168.1.7）。",
+          https_mode_unsupported: "对方当前为 HTTPS 模式，请先按 HTTPS 指引导入证书并使用配对链接加入。",
+          target_unreachable_or_https: "无法通过 HTTP 连接对方主机（请确认地址、防火墙，或对方是否开启了 HTTPS 模式）。",
+          connect_timeout: "连接超时，请确认两台电脑在同一局域网且对方防火墙已放行。",
+          connect_failed: "连接失败，请核对对方 IP、端口并确认 LAN Control 正在运行。",
+          host_key_mismatch: "对方主机公钥与发现结果不一致，已中止连接，请确认局域网可信。",
+          host_fingerprint_mismatch: "对方主机指纹校验失败，已中止连接。",
+          approval_decrypt_failed: "批准响应解密失败，请重新发起加入申请。",
+        };
+        return map[code] || ("请求失败：" + code);
+      }
+
+      function renderLanJoin(data) {
+        const isHttps = data.mode !== "http";
+        const badge = byId("lan-join-window-badge");
+        const openBtn = byId("btn-lan-join-open");
+        const closeBtn = byId("btn-lan-join-close");
+        const hint = byId("lan-join-window-hint");
+
+        if (isHttps) {
+          badge.className = "badge";
+          badge.textContent = "HTTPS 模式需用链接";
+          openBtn.disabled = true;
+          openBtn.classList.remove("hidden");
+          closeBtn.classList.add("hidden");
+          hint.textContent = "当前为 HTTPS 安全模式，其他电脑请先信任证书后使用上方一次性配对链接加入。";
+        } else if (data.lanJoinOpen && data.lanJoinExpiresAtSec) {
+          const left = Math.max(0, data.lanJoinExpiresAtSec - Math.floor(Date.now() / 1000));
+          const mm = String(Math.floor(left / 60));
+          const ss = String(left % 60).padStart(2, "0");
+          badge.className = "badge ok";
+          badge.textContent = `允许加入中 · 剩余 ${mm}:${ss}`;
+          openBtn.disabled = false;
+          openBtn.textContent = "延长 5 分钟";
+          openBtn.classList.remove("hidden");
+          closeBtn.classList.remove("hidden");
+          hint.textContent = "本机正在等待同局域网电脑申请加入。收到申请后请务必核对 6 位核对码，再选择授权范围。";
+        } else {
+          badge.className = "badge";
+          badge.textContent = "已关闭";
+          openBtn.disabled = false;
+          openBtn.textContent = "开启允许加入（5 分钟）";
+          openBtn.classList.remove("hidden");
+          closeBtn.classList.add("hidden");
+          hint.textContent = "默认关闭。开启后 5 分钟内允许同局域网已运行 LAN Control 的电脑发现并申请加入，需核对 6 位核对码并由本机同意。";
+        }
+
+        const pending = data.pendingJoinRequests || [];
+        const pendingSection = byId("pending-join-section");
+        const pendingList = byId("pending-join-list");
+        pendingSection.classList.toggle("hidden", pending.length === 0);
+        const pendingSig = JSON.stringify(pending.map(r => [r.requestId, r.sasCode, r.peerIp, r.requesterName]));
+        if (pendingSig !== pendingList.dataset.signature) {
+          pendingList.dataset.signature = pendingSig;
+          pendingList.replaceChildren();
+          for (const req of pending) {
+            const row = document.createElement("div");
+            row.className = "device-row";
+            row.style.flexWrap = "wrap";
+
+            const meta = document.createElement("div");
+            meta.className = "device-meta";
+            const title = document.createElement("div");
+            title.className = "device-name";
+            title.textContent = `${req.requesterName} (${req.peerIp}) 申请加入本机`;
+            const sasLine = document.createElement("div");
+            sasLine.style.display = "flex";
+            sasLine.style.alignItems = "center";
+            sasLine.style.gap = "8px";
+            sasLine.style.marginTop = "4px";
+            const sasLabel = document.createElement("span");
+            sasLabel.className = "device-sub";
+            sasLabel.textContent = "核对码：";
+            const sasBadge = document.createElement("span");
+            sasBadge.className = "sas-code";
+            sasBadge.textContent = req.sasCode;
+            sasLine.append(sasLabel, sasBadge);
+            meta.append(title, sasLine);
+
+            const actions = document.createElement("div");
+            actions.className = "join-actions";
+
+            const approveTransfer = document.createElement("button");
+            approveTransfer.type = "button";
+            approveTransfer.className = "btn primary";
+            approveTransfer.textContent = "核对一致 · 同意（仅互传）";
+            approveTransfer.addEventListener("click", () => decideJoin(req.requestId, "approve", "transfer"));
+
+            const approveControl = document.createElement("button");
+            approveControl.type = "button";
+            approveControl.className = "btn";
+            approveControl.textContent = "同意（控制与互传）";
+            approveControl.addEventListener("click", () => decideJoin(req.requestId, "approve", "control"));
+
+            const rejectBtn = document.createElement("button");
+            rejectBtn.type = "button";
+            rejectBtn.className = "btn danger";
+            rejectBtn.textContent = "拒绝";
+            rejectBtn.addEventListener("click", () => decideJoin(req.requestId, "reject"));
+
+            actions.append(approveTransfer, approveControl, rejectBtn);
+            row.append(meta, actions);
+            pendingList.appendChild(row);
+          }
+        }
+
+        renderOutgoingJoin(data.outgoingJoin || null);
+      }
+
+      function renderOutgoingJoin(out) {
+        const box = byId("lan-outgoing-box");
+        if (!out) {
+          box.classList.add("hidden");
+          box.replaceChildren();
+          stopOutgoingPoll();
+          return;
+        }
+        box.classList.remove("hidden");
+        box.replaceChildren();
+
+        const title = document.createElement("div");
+        title.className = "device-name";
+        const sub = document.createElement("div");
+        sub.className = "device-sub";
+        const actions = document.createElement("div");
+        actions.className = "join-actions";
+
+        if (out.status === "pending") {
+          title.textContent = `等待 ${out.hostName} (${out.targetIp}:${out.targetPort}) 同意…`;
+          const sasWrap = document.createElement("div");
+          sasWrap.style.display = "flex";
+          sasWrap.style.alignItems = "center";
+          sasWrap.style.gap = "8px";
+          sasWrap.style.margin = "4px 0";
+          const sasText = document.createElement("span");
+          sasText.className = "device-sub";
+          sasText.textContent = "请核对对方屏幕 6 位码：";
+          const sasBadge = document.createElement("span");
+          sasBadge.className = "sas-code";
+          sasBadge.textContent = out.sasCode;
+          sasWrap.append(sasText, sasBadge);
+          sub.textContent = `对方主机指纹 · ${out.hostFingerprint}`;
+
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "btn danger";
+          cancelBtn.textContent = "取消申请";
+          cancelBtn.addEventListener("click", cancelOutgoingJoin);
+          actions.appendChild(cancelBtn);
+          box.append(title, sasWrap, sub, actions);
+          startOutgoingPoll();
+        } else if (out.status === "approved" && out.pairingUrl) {
+          stopOutgoingPoll();
+          const role = out.access === "control" ? "控制与互传" : "仅互传";
+          title.textContent = `已通过 ${out.hostName} 的审批（${role}）`;
+          sub.textContent = "一次性配对票据已通过加密通道接收，点击下方按钮即可直接打开对方页面完成配对。";
+
+          const openLink = document.createElement("button");
+          openLink.type = "button";
+          openLink.className = "btn primary";
+          openLink.textContent = "打开对方页面";
+          openLink.addEventListener("click", () => {
+            window.open(out.pairingUrl, "_blank", "noopener");
+          });
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "btn";
+          clearBtn.textContent = "清除记录";
+          clearBtn.addEventListener("click", cancelOutgoingJoin);
+          actions.append(openLink, clearBtn);
+          box.append(title, sub, actions);
+
+          if (autoOpenedPairingUrl !== out.pairingUrl) {
+            autoOpenedPairingUrl = out.pairingUrl;
+            window.open(out.pairingUrl, "_blank", "noopener");
+          }
+        } else {
+          stopOutgoingPoll();
+          title.textContent = out.status === "rejected"
+            ? `${out.hostName} 已拒绝本次加入申请`
+            : out.status === "expired"
+              ? `向 ${out.hostName} 发起的申请已过期`
+              : joinErrorText(out.error || "failed");
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "btn";
+          clearBtn.textContent = "关闭";
+          clearBtn.addEventListener("click", cancelOutgoingJoin);
+          actions.appendChild(clearBtn);
+          box.append(title, actions);
+        }
+      }
+
+      function startOutgoingPoll() {
+        if (outgoingPollTimer !== null) return;
+        outgoingPollTimer = setInterval(async () => {
+          try {
+            const resp = await consoleFetch("/api/host/lan-join/outgoing", {}, true);
+            if (!resp.ok) return;
+            const body = await resp.json();
+            renderOutgoingJoin(body.outgoing || null);
+          } catch {}
+        }, 1200);
+      }
+
+      function stopOutgoingPoll() {
+        if (outgoingPollTimer !== null) {
+          clearInterval(outgoingPollTimer);
+          outgoingPollTimer = null;
+        }
+      }
+
+      async function decideJoin(requestId, decision, access) {
+        const payload = access ? { requestId, decision, access } : { requestId, decision };
+        const resp = await consoleFetch("/api/host/lan-join/decision", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (resp.ok) render(await resp.json());
+      }
+
+      async function requestJoinTarget(targetIp, targetPort, expectedPubKey) {
+        const feedback = byId("lan-join-feedback");
+        feedback.textContent = "正在发起加密加入申请…";
+        autoOpenedPairingUrl = null;
+        const payload = { targetIp, targetPort };
+        if (expectedPubKey) payload.expectedPubKey = expectedPubKey;
+        try {
+          const resp = await consoleFetch("/api/host/lan-join/request", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          }, true);
+          const body = await resp.json().catch(() => ({}));
+          if (!resp.ok || !body.ok) {
+            feedback.textContent = joinErrorText(body.error || "request_failed");
+            return;
+          }
+          feedback.textContent = "";
+          renderOutgoingJoin(body.outgoing);
+        } catch {
+          feedback.textContent = "无法发起加入申请，请检查本机服务状态。";
+        }
+      }
+
+      async function cancelOutgoingJoin() {
+        stopOutgoingPoll();
+        autoOpenedPairingUrl = null;
+        await consoleFetch("/api/host/lan-join/cancel", { method: "POST" }, true).catch(() => {});
+        renderOutgoingJoin(null);
+      }
+
+      byId("btn-lan-join-open").addEventListener("click", async () => {
+        const resp = await consoleFetch("/api/host/lan-join/window", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ open: true }),
+        }, true);
+        if (resp.ok) render(await resp.json());
+      });
+
+      byId("btn-lan-join-close").addEventListener("click", async () => {
+        const resp = await consoleFetch("/api/host/lan-join/window", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ open: false }),
+        }, true);
+        if (resp.ok) render(await resp.json());
+      });
+
+      byId("btn-lan-discover").addEventListener("click", async () => {
+        const btn = byId("btn-lan-discover");
+        const list = byId("lan-discovered-list");
+        const feedback = byId("lan-join-feedback");
+        btn.disabled = true;
+        feedback.textContent = "正在搜索同局域网已开启「允许加入」的主机…";
+        list.replaceChildren();
+        try {
+          const resp = await consoleFetch("/api/host/lan-join/discover", { method: "POST" }, true);
+          const body = await resp.json().catch(() => ({}));
+          const hosts = body.hosts || [];
+          if (hosts.length === 0) {
+            feedback.textContent = "未发现开启「允许加入」的局域网主机。请确认对方已点击开启，或直接输入对方 IP。";
+            return;
+          }
+          feedback.textContent = `发现 ${hosts.length} 台局域网主机：`;
+          for (const h of hosts) {
+            const row = document.createElement("div");
+            row.className = "device-row";
+            const meta = document.createElement("div");
+            meta.className = "device-meta";
+            const name = document.createElement("div");
+            name.className = "device-name";
+            name.textContent = `${h.hostName} (${h.ip}:${h.port})`;
+            const sub = document.createElement("div");
+            sub.className = "device-sub";
+            sub.textContent = `指纹 ${h.hostFingerprint} · ${String(h.mode).toUpperCase()}`;
+            meta.append(name, sub);
+
+            const joinBtn = document.createElement("button");
+            joinBtn.type = "button";
+            joinBtn.className = "btn primary";
+            if (h.mode !== "http") {
+              joinBtn.disabled = true;
+              joinBtn.textContent = "HTTPS 请用链接";
+            } else {
+              joinBtn.textContent = "申请加入";
+              joinBtn.addEventListener("click", () => requestJoinTarget(h.ip, h.port, h.hostPubKey));
+            }
+            row.append(meta, joinBtn);
+            list.appendChild(row);
+          }
+        } catch {
+          feedback.textContent = "搜索失败，请直接输入对方局域网 IP。";
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      byId("btn-lan-join-manual").addEventListener("click", () => {
+        const ip = byId("lan-join-ip").value.trim();
+        const port = Number.parseInt(byId("lan-join-port").value, 10) || 9845;
+        if (!ip) {
+          byId("lan-join-feedback").textContent = "请先输入对方电脑的局域网 IP。";
+          return;
+        }
+        requestJoinTarget(ip, port, null);
+      });
 
       function renderTicket(data) {
         const busy = switching || issuing;

@@ -118,7 +118,7 @@ fn valid_device_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn sanitize_device_label(raw: &str) -> String {
+pub(crate) fn sanitize_device_label(raw: &str) -> String {
     // Strip direction overrides, marks and isolates while preserving normal
     // international labels (including emoji joined by a zero-width joiner).
     raw.trim()
@@ -158,7 +158,7 @@ struct EncryptedPairInnerPayload {
 pub(crate) struct PairingChallenge {
     secret: [u8; 32],
     host_pub: [u8; 32],
-    ticket: String,
+    tickets: Vec<String>,
 }
 
 pub(crate) struct VerifiedPairing {
@@ -187,28 +187,32 @@ impl PairingChallenge {
         let ecdh = x25519_ecdh(&self.secret, &client_pub)
             .map(Zeroizing::new)
             .map_err(|_| PairingError::CryptoHandshakeFailed)?;
-        let master = Zeroizing::new(derive_pairing_master_key(
-            &ecdh,
-            &self.ticket,
-            device_id,
-            &client_pub,
-            &self.host_pub,
-        ));
-        let key = Zeroizing::new(derive_subkey(&master, b"", "lan-pair-c2s-v1"));
         let aad = format!("pair-req-v1|{device_id}");
-        let (_, plain) = open_b64_token(&key, aad.as_bytes(), sealed)
-            .map_err(|_| PairingError::InvalidOrUsedTicket)?;
-        let plain = Zeroizing::new(plain);
-        let inner: EncryptedPairInnerPayload =
-            serde_json::from_slice(&plain).map_err(|_| PairingError::InvalidOrUsedTicket)?;
-        if inner.ticket != self.ticket {
-            return Err(PairingError::InvalidOrUsedTicket);
+        for ticket in &self.tickets {
+            let master = Zeroizing::new(derive_pairing_master_key(
+                &ecdh,
+                ticket,
+                device_id,
+                &client_pub,
+                &self.host_pub,
+            ));
+            let key = Zeroizing::new(derive_subkey(&master, b"", "lan-pair-c2s-v1"));
+            let Ok((_, plain)) = open_b64_token(&key, aad.as_bytes(), sealed) else {
+                continue;
+            };
+            let plain = Zeroizing::new(plain);
+            let Ok(inner) = serde_json::from_slice::<EncryptedPairInnerPayload>(&plain) else {
+                continue;
+            };
+            if inner.ticket == *ticket {
+                return Ok(VerifiedPairing {
+                    inner,
+                    id: device_id.to_owned(),
+                    master,
+                });
+            }
         }
-        Ok(VerifiedPairing {
-            inner,
-            id: device_id.to_owned(),
-            master,
-        })
+        Err(PairingError::InvalidOrUsedTicket)
     }
 }
 
@@ -221,6 +225,7 @@ pub struct PairingStore {
     sessions: HashMap<String, HashMap<String, sessions::LiveSession>>,
     retired_ids: BTreeSet<String>,
     active_ticket: Option<PairingTicket>,
+    ephemeral_tickets: Vec<PairingTicket>,
     ticket_access: Access,
     persistence_path: Option<PathBuf>,
 }
@@ -251,6 +256,7 @@ impl PairingStore {
             sessions: HashMap::new(),
             retired_ids: BTreeSet::new(),
             active_ticket: None,
+            ephemeral_tickets: Vec::new(),
             ticket_access: Access::default(),
             persistence_path: None,
         }
@@ -309,6 +315,7 @@ impl PairingStore {
     pub fn with_transport(mut self, transport: Transport) -> Self {
         self.sessions.clear();
         self.active_ticket = None;
+        self.ephemeral_tickets.clear();
         self.transport = transport;
         self
     }
@@ -325,7 +332,12 @@ impl PairingStore {
         }
         self.sessions.clear();
         self.active_ticket = None;
+        self.ephemeral_tickets.clear();
         Ok(true)
+    }
+
+    pub(crate) fn host_secret_key_copy(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.host_secret_key)
     }
 
     pub fn host_public_key(&self) -> [u8; 32] {
@@ -433,6 +445,27 @@ impl PairingStore {
         self.issue_ticket(code, now_sec, ttl_sec)
     }
 
+    /// Issues an independent, short-lived, single-use ticket for an approved LAN
+    /// computer direct-join request with the exact access chosen by the host user.
+    pub fn issue_direct_join_ticket(
+        &mut self,
+        access: Access,
+        now_sec: u64,
+        ttl_sec: u64,
+    ) -> PairingTicket {
+        self.ephemeral_tickets.retain(|t| now_sec < t.expires_at_sec);
+        while self.ephemeral_tickets.len() >= 4 {
+            self.ephemeral_tickets.remove(0);
+        }
+        let ticket = PairingTicket {
+            access,
+            code: format!("tkt_{}", base64url_encode(&random_bytes::<16>())),
+            expires_at_sec: now_sec.saturating_add(ttl_sec),
+        };
+        self.ephemeral_tickets.push(ticket.clone());
+        ticket
+    }
+
     /// Low-level direct ticket redemption helper (used in unit tests).
     pub fn redeem_ticket(
         &mut self,
@@ -457,17 +490,33 @@ impl PairingStore {
     }
 
     pub(crate) fn challenge(&self, now_sec: u64) -> Result<PairingChallenge, PairingError> {
-        let ticket = self
-            .active_ticket
-            .as_ref()
-            .ok_or(PairingError::InvalidOrUsedTicket)?;
-        if now_sec >= ticket.expires_at_sec {
-            return Err(PairingError::ExpiredTicket);
+        let mut tickets = Vec::with_capacity(1 + self.ephemeral_tickets.len());
+        let mut saw_expired = false;
+        if let Some(ticket) = &self.active_ticket {
+            if now_sec < ticket.expires_at_sec {
+                tickets.push(ticket.code.clone());
+            } else {
+                saw_expired = true;
+            }
+        }
+        for ticket in &self.ephemeral_tickets {
+            if now_sec < ticket.expires_at_sec {
+                tickets.push(ticket.code.clone());
+            } else {
+                saw_expired = true;
+            }
+        }
+        if tickets.is_empty() {
+            return Err(if saw_expired {
+                PairingError::ExpiredTicket
+            } else {
+                PairingError::InvalidOrUsedTicket
+            });
         }
         Ok(PairingChallenge {
             secret: self.host_secret_key,
             host_pub: self.host_public_key(),
-            ticket: ticket.code.clone(),
+            tickets,
         })
     }
 
@@ -479,14 +528,29 @@ impl PairingStore {
         let VerifiedPairing { inner, id, master } = verified;
         // Recheck the live ticket after verification. A refresh, another
         // phone's redemption or a revocation may have happened in the meantime.
-        let ticket = self
+        let (ticket_access, matched_ephemeral_idx) = if let Some(t) = self
             .active_ticket
             .as_ref()
             .filter(|t| t.code == inner.ticket)
-            .ok_or(PairingError::InvalidOrUsedTicket)?;
-        if now_sec >= ticket.expires_at_sec {
-            return Err(PairingError::ExpiredTicket);
-        }
+        {
+            if now_sec >= t.expires_at_sec {
+                return Err(PairingError::ExpiredTicket);
+            }
+            (t.access, None)
+        } else if let Some(idx) = self
+            .ephemeral_tickets
+            .iter()
+            .position(|t| t.code == inner.ticket)
+        {
+            let t = &self.ephemeral_tickets[idx];
+            if now_sec >= t.expires_at_sec {
+                self.ephemeral_tickets.remove(idx);
+                return Err(PairingError::ExpiredTicket);
+            }
+            (t.access, Some(idx))
+        } else {
+            return Err(PairingError::InvalidOrUsedTicket);
+        };
         if !valid_device_id(&id) {
             return Err(PairingError::CryptoHandshakeFailed);
         }
@@ -515,7 +579,7 @@ impl PairingStore {
             }
         }
         let trusted = TrustedDevice {
-            access: ticket.access,
+            access: ticket_access,
             mode: self.mode(),
             device_id: id.clone(),
             device_label: initial_label(&inner.device_label),
@@ -528,7 +592,12 @@ impl PairingStore {
             .map_err(|_| PairingError::PersistenceFailed)?;
         self.trusted_devices = updated;
         self.sessions.remove(&id);
-        self.active_ticket = None;
+        if let Some(idx) = matched_ephemeral_idx {
+            self.ephemeral_tickets.remove(idx);
+        } else {
+            self.active_ticket = None;
+        }
+        self.ephemeral_tickets.retain(|t| now_sec < t.expires_at_sec);
         Ok((trusted, master))
     }
 

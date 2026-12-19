@@ -952,6 +952,12 @@ body.screen-immersive .screen-mini-kb {
   white-space: nowrap;
 }
 
+.float-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
 .quality-popover {
   position: fixed;
   z-index: 130;

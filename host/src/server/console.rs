@@ -2,6 +2,11 @@ use super::{is_loopback_peer, AppState};
 use crate::{
     crypto::{base64url_encode, random_bytes},
     file_transfer::SharedFileEntry,
+    lan_join::{
+        discover_lan_hosts, OutgoingJoinView, PendingJoinView, APPROVED_TICKET_TTL_SEC,
+        DISCOVERY_UDP_PORT,
+    },
+    net_discovery::discover_system_lan_candidates,
     os_input::{check_input_permissions, PermissionStatus},
     pairing::{unix_now_sec, Access},
     peer_hub::FileShareOrigin,
@@ -41,6 +46,21 @@ pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             post(api_host_files_upload).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/host/files/reveal", post(api_host_files_reveal))
+        .route(
+            "/api/host/lan-join/window",
+            post(api_host_lan_join_window).layer(DefaultBodyLimit::max(128)),
+        )
+        .route(
+            "/api/host/lan-join/decision",
+            post(api_host_lan_join_decision).layer(DefaultBodyLimit::max(512)),
+        )
+        .route("/api/host/lan-join/discover", post(api_host_lan_join_discover))
+        .route(
+            "/api/host/lan-join/request",
+            post(api_host_lan_join_request).layer(DefaultBodyLimit::max(512)),
+        )
+        .route("/api/host/lan-join/outgoing", get(api_host_lan_join_outgoing))
+        .route("/api/host/lan-join/cancel", post(api_host_lan_join_cancel))
         .route_layer(middleware::from_fn_with_state(state, guard))
 }
 
@@ -147,6 +167,11 @@ struct HostConsoleStatusResponse {
     files: Vec<SharedFileEntry>,
     nics: Vec<HostNicOption>,
     devices: Vec<HostDeviceView>,
+    host_name: String,
+    lan_join_open: bool,
+    lan_join_expires_at_sec: Option<u64>,
+    pending_join_requests: Vec<PendingJoinView>,
+    outgoing_join: Option<OutgoingJoinView>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +234,10 @@ async fn build_host_status_payload(
     let files = state.files.list_files().await.unwrap_or_default();
     let files_dir = state.files.root_dir().display().to_string();
 
+    let lan_join_expires_at_sec = state.lan_join.window_expires_at(now);
+    let pending_join_requests = state.lan_join.list_pending(now);
+    let outgoing_join = state.lan_join.outgoing_view(now);
+
     HostConsoleStatusResponse {
         mode: policy.mode(),
         tls: policy.details(),
@@ -225,6 +254,11 @@ async fn build_host_status_payload(
         files,
         nics,
         devices,
+        host_name: state.lan_join.host_name().to_owned(),
+        lan_join_open: lan_join_expires_at_sec.is_some(),
+        lan_join_expires_at_sec,
+        pending_join_requests,
+        outgoing_join,
     }
 }
 
@@ -250,6 +284,7 @@ async fn api_host_mode(
     match updated {
         Ok(Ok(changed)) => {
             if changed {
+                state.lan_join.close_window();
                 state
                     .peers
                     .notify_peers_updated(state.collect_online_peers());
@@ -400,4 +435,119 @@ async fn api_host_files_reveal(State(state): State<Arc<AppState>>) -> Response {
         let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
     }
     Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LanJoinWindowReq {
+    open: bool,
+}
+
+async fn api_host_lan_join_window(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LanJoinWindowReq>,
+) -> Response {
+    if req.open && state.pairing.lock().expect("pairing lock").mode() != Mode::Http {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "https_mode_unsupported" })),
+        )
+            .into_response();
+    }
+    state.lan_join.set_window(req.open, unix_now_sec());
+    Json(build_host_status_payload(&state, None).await).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LanJoinDecisionReq {
+    request_id: String,
+    decision: String,
+    access: Option<Access>,
+}
+
+async fn api_host_lan_join_decision(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LanJoinDecisionReq>,
+) -> Response {
+    let approve = match req.decision.as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => return (StatusCode::BAD_REQUEST, "invalid_decision").into_response(),
+    };
+    // Default to least-privilege transfer-only access unless host explicitly picks control.
+    let access = req.access.unwrap_or(Access::Transfer);
+    let now = unix_now_sec();
+    let handled = state
+        .lan_join
+        .decide(&req.request_id, approve, access, now, |granted| {
+            let mut store = state.pairing.lock().expect("pairing lock");
+            let ticket = store.issue_direct_join_ticket(granted, now, APPROVED_TICKET_TTL_SEC);
+            (ticket.code, store.host_public_key_b64())
+        });
+    if !handled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "request_not_found" })),
+        )
+            .into_response();
+    }
+    Json(build_host_status_payload(&state, None).await).into_response()
+}
+
+async fn api_host_lan_join_discover(State(state): State<Arc<AppState>>) -> Response {
+    let own_pub = state
+        .pairing
+        .lock()
+        .expect("pairing lock")
+        .host_public_key_b64();
+    let nics = discover_system_lan_candidates();
+    let hosts = discover_lan_hosts(&own_pub, &nics, DISCOVERY_UDP_PORT).await;
+    Json(serde_json::json!({ "ok": true, "hosts": hosts })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LanJoinOutgoingReq {
+    target_ip: String,
+    target_port: Option<u16>,
+    expected_pub_key: Option<String>,
+}
+
+async fn api_host_lan_join_request(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LanJoinOutgoingReq>,
+) -> Response {
+    let Ok(ip) = req.target_ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "invalid_target_address" })),
+        )
+            .into_response();
+    };
+    let port = req.target_port.unwrap_or(9845);
+    match state
+        .lan_join
+        .start_outgoing(ip, port, req.expected_pub_key.as_deref())
+        .await
+    {
+        Ok(outgoing) => {
+            Json(serde_json::json!({ "ok": true, "outgoing": outgoing })).into_response()
+        }
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "ok": false, "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_host_lan_join_outgoing(State(state): State<Arc<AppState>>) -> Response {
+    let outgoing = state.lan_join.poll_outgoing().await;
+    Json(serde_json::json!({ "ok": true, "outgoing": outgoing })).into_response()
+}
+
+async fn api_host_lan_join_cancel(State(state): State<Arc<AppState>>) -> Response {
+    state.lan_join.cancel_outgoing();
+    Json(serde_json::json!({ "ok": true })).into_response()
 }

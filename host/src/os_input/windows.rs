@@ -181,6 +181,20 @@ impl OsInputSink {
         ))
     }
 
+    fn active_display_width(&self) -> f64 {
+        if let Some(rect) = self
+            .active_display_rect
+            .as_ref()
+            .and_then(|r| r.lock().ok())
+            .and_then(|r| *r)
+        {
+            if rect.width.is_finite() && rect.width > 0. {
+                return rect.width;
+            }
+        }
+        f64::from(unsafe { GetSystemMetrics(SM_CXSCREEN) })
+    }
+
     fn send_keys(&mut self, keys: Vec<KeyStroke>) {
         self.send(&keys.into_iter().map(key_input).collect::<Vec<_>>());
     }
@@ -192,7 +206,11 @@ impl InputSink for OsInputSink {
     }
 
     fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
-        self.send(&[mouse(MOUSEEVENTF_MOVE, dx, dy, 0)]);
+        let width = self.active_display_width();
+        let (sx, sy) = self.pointer.scale(dx, dy, width);
+        if sx != 0 || sy != 0 {
+            self.send(&[mouse(MOUSEEVENTF_MOVE, sx, sy, 0)]);
+        }
     }
 
     fn scroll_rel(&mut self, dx: i32, dy: i32) {
