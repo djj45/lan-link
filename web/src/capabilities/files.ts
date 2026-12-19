@@ -55,15 +55,6 @@ export function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export function buildFileUploadUrl(fileName: string, target = "all"): string {
-  const cleanTarget = target && target.trim().length > 0 ? target.trim() : "all";
-  return `/api/files/upload?name=${encodeURIComponent(fileName)}&target=${encodeURIComponent(cleanTarget)}`;
-}
-
-export function buildFileDownloadUrl(fileName: string, sessionToken: string): string {
-  return `/api/files/download/${encodeURIComponent(fileName)}?token=${encodeURIComponent(sessionToken)}`;
-}
-
 export function guessMimeTypeFromFileName(fileName: string): string {
   const lower = fileName.trim().toLowerCase();
   if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";

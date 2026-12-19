@@ -15,13 +15,20 @@ import {
   buildEncryptedWsConnect,
   computeReconnectDelayMs,
   detectMobileDeviceLabel,
-  encryptedJsonFetch,
   extractPairingFromHash,
   extractTicketFromHash,
-  performEncryptedPairing,
+  type ActiveSession,
   type QrPairingFragment,
   type StoredSession,
 } from "./protocol/session_client.ts";
+import {
+  clearStoredSession,
+  loadStoredSession,
+  pairFromQr,
+  saveStoredSession,
+  updateStoredSession,
+  verifyStoredSession,
+} from "./protocol/session_store.ts";
 import {
   TouchpadGestureEngine,
   type TouchpadGestureOutput,
@@ -61,8 +68,6 @@ import {
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
 
-const LEGACY_STORAGE_KEY = "lan_control_session_v1";
-const STORAGE_KEY = "lan_control_session_v2";
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
 
 function loadTouchpadPrefs(): Partial<TouchpadPreferences> {
@@ -83,62 +88,6 @@ function saveTouchpadPrefs(prefs: TouchpadPreferences): void {
   }
 }
 
-function consumeLegacyUnencryptedSession(): string | null {
-  try {
-    const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (raw) {
-      localStorage.removeItem(LEGACY_STORAGE_KEY);
-      const parsed = JSON.parse(raw) as { deviceId?: string };
-      return parsed.deviceId ?? "upgraded";
-    }
-  } catch {
-    // Ignore
-  }
-  return null;
-}
-
-function loadStoredSession(): StoredSession | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredSession>;
-    if (
-      parsed.deviceId &&
-      parsed.masterKeyB64 &&
-      parsed.deviceLabel &&
-      parsed.hostFingerprint
-    ) {
-      return parsed as StoredSession;
-    }
-  } catch {
-    // Ignore storage errors in private browsing
-  }
-  return null;
-}
-
-function saveStoredSession(session: StoredSession): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
-  } catch {
-    // Ignore private browsing storage quota errors
-  }
-}
-
-function clearStoredSession(): void {
-  try {
-    localStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // Ignore
-  }
-}
-
-function getOrCreateDeviceId(legacyDeviceId: string | null): string {
-  const existing = loadStoredSession()?.deviceId ?? (legacyDeviceId !== "upgraded" ? legacyDeviceId : null);
-  if (existing) return existing;
-  const rand = Math.random().toString(36).slice(2, 10);
-  return `rem_${rand}`;
-}
-
 class LanControlApp {
   private ws: WebSocket | null = null;
   private wsCipher: WsCipherSession | null = null;
@@ -151,7 +100,7 @@ class LanControlApp {
   private kbMode: KeyboardInputMode = "live";
   private readonly modifierBar = new StickyModifierBar();
   private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
-  private currentSession: StoredSession | null = null;
+  private currentSession: ActiveSession | null = null;
 
   private activePanelId = "pointer";
   private screenQuality: ScreenQualityName = "native";
@@ -175,6 +124,8 @@ class LanControlApp {
   private readonly connLabel = document.getElementById("conn-label")!;
   private readonly latencyPill = document.getElementById("latency-pill")!;
   private readonly e2eePill = document.getElementById("e2ee-pill")!;
+  private readonly securityDetails = document.getElementById("security-details") as HTMLDialogElement;
+  private readonly fingerprintEl = document.getElementById("host-fingerprint")!;
   private readonly banner = document.getElementById("pairing-banner")!;
 
   private readonly transferPanel = new TransferPanelController({
@@ -185,15 +136,15 @@ class LanControlApp {
       }
       this.sendCommand(cmd);
     },
-    getSession: () => this.currentSession ?? loadStoredSession(),
+    getSession: () => this.currentSession,
     onSessionUpdated: (updated) => {
-      this.currentSession = updated;
-      saveStoredSession(updated);
+      if (this.currentSession === updated) updateStoredSession(updated.pairing);
     },
     showBanner: (msg) => this.showBanner(msg),
   });
 
-  async boot(): Promise<void> {
+  async boot(rawHash: string): Promise<void> {
+    this.e2eePill.addEventListener("click", () => this.securityDetails.showModal());
     this.bindTabs();
     this.bindTouchpad();
     this.bindScreenViewer();
@@ -207,40 +158,37 @@ class LanControlApp {
     });
     this.transferPanel.bind();
 
-    const legacyDeviceId = consumeLegacyUnencryptedSession();
-    const rawHash = window.location.hash;
+    const { session: stored, reason } = loadStoredSession();
     const pairingFrag = extractPairingFromHash(rawHash);
     const bareTicket = !pairingFrag ? extractTicketFromHash(rawHash) : null;
 
-    if (pairingFrag || bareTicket) {
-      history.replaceState(null, "", window.location.pathname + window.location.search);
-    }
-
     if (bareTicket && !pairingFrag) {
       this.setConnectionState("disconnected", "需刷新二维码");
-      this.showBanner("检测到旧版明文二维码，请刷新电脑端二维码后重新扫码以启用端到端加密。");
+      this.showBanner("这是旧版配对码，请刷新电脑端二维码后重新扫码。");
       return;
     }
 
     if (pairingFrag) {
-      const paired = await this.redeemEncryptedQr(pairingFrag, legacyDeviceId);
+      const paired = await this.redeemEncryptedQr(pairingFrag, stored);
       if (paired) {
-        this.connectWebSocket(paired);
+        await this.resumeSession(paired);
         return;
       }
     }
 
-    const stored = loadStoredSession();
-    if (stored && (await this.verifyStoredSession(stored))) {
-      this.connectWebSocket(stored);
+    if (stored) {
+      await this.resumeSession(stored);
       return;
     }
 
     this.setConnectionState("disconnected", "未配对");
+    if (pairingFrag) return; // Keep the specific pairing error visible.
     this.showBanner(
-      legacyDeviceId
-        ? "已升级端到端加密（E2EE）安全协议，请重新扫描电脑端二维码完成加密配对。"
-        : "请使用手机相机扫描电脑端显示的加密配对二维码。",
+      reason === "invalid"
+        ? "手机上的配对记录已损坏，请重新扫描电脑端二维码。"
+        : reason === "legacy"
+          ? "配对协议已升级，请重新扫描电脑端二维码。"
+          : "请在可信局域网内使用手机相机扫描电脑端的配对二维码。",
     );
   }
 
@@ -257,9 +205,11 @@ class LanControlApp {
     this.connDot.className = `status-dot ${state === "disconnected" ? "" : state}`.trim();
     this.connLabel.textContent = text;
     if (state === "connected" && fingerprint) {
-      this.e2eePill.textContent = `🔒 ${fingerprint}`;
+      this.fingerprintEl.textContent = fingerprint;
       this.e2eePill.classList.remove("hidden");
     } else {
+      if (this.securityDetails.open) this.securityDetails.close();
+      this.fingerprintEl.textContent = "";
       this.e2eePill.classList.add("hidden");
     }
   }
@@ -276,22 +226,20 @@ class LanControlApp {
 
   private async redeemEncryptedQr(
     frag: QrPairingFragment,
-    legacyDeviceId: string | null,
+    stored: StoredSession | null,
   ): Promise<StoredSession | null> {
     this.setConnectionState("connecting", "正在加密握手…");
-    const deviceId = getOrCreateDeviceId(legacyDeviceId);
-    const deviceLabel = formatDistinctDeviceLabel(
-      detectMobileDeviceLabel(navigator.userAgent),
-      deviceId,
-    );
     try {
-      const res = await performEncryptedPairing(frag, deviceId, deviceLabel);
+      const res = await pairFromQr(frag, stored, (id) =>
+        formatDistinctDeviceLabel(detectMobileDeviceLabel(navigator.userAgent), id),
+      );
       if (!res.ok) {
-        const msg =
-          res.error === "mitm_verification_failed"
-            ? "端到端公钥校验失败（疑似非安全网络干扰），请靠近路由器并刷新二维码重试。"
-            : `配对票据无效或已过期（${res.error}），请重新扫码。`;
-        this.showBanner(msg);
+        const messages: Record<string, string> = {
+          state_save_failed: "电脑无法保存配对信息，请检查存储权限后重新扫码。",
+          pairing_busy: "配对请求较多，请等 10 秒后重新扫码。",
+          mitm_verification_failed: "未能验证电脑身份，请在可信局域网内刷新二维码后重试。",
+        };
+        this.showBanner(messages[res.error] ?? "配对码无效或已过期，请刷新电脑端二维码后重新扫码。");
         return null;
       }
       saveStoredSession(res.session);
@@ -303,37 +251,40 @@ class LanControlApp {
     }
   }
 
-  private async verifyStoredSession(session: StoredSession): Promise<boolean> {
-    try {
-      const res = await encryptedJsonFetch<{
-        ok?: boolean;
-        deviceLabel?: string;
-        hostFingerprint?: string;
-      }>(session, "GET", "/api/session/verify");
-      if (res.status === 401 || res.status === 403) {
-        clearStoredSession();
-        return false;
+  private scheduleReconnect(session: StoredSession): void {
+    const delay = computeReconnectDelayMs(this.reconnectAttempt++);
+    this.setConnectionState("connecting", "断线重连中…");
+    this.reconnectTimer = window.setTimeout(() => void this.resumeSession(session), delay);
+  }
+
+  private async resumeSession(session: StoredSession): Promise<void> {
+    const result = await verifyStoredSession(session);
+    if (result.status === "retry") {
+      this.scheduleReconnect(session);
+      return;
+    }
+    if (result.status === "valid") {
+      updateStoredSession(result.session.pairing);
+      try {
+        this.connectWebSocket(result.session);
+      } catch {
+        result.session.close();
+        this.scheduleReconnect(result.session.pairing);
       }
-      if (res.ok && res.data) {
-        if (res.data.hostFingerprint && res.data.hostFingerprint !== session.hostFingerprint) {
-          clearStoredSession();
-          return false;
-        }
-        if (res.data.deviceLabel && res.data.deviceLabel !== session.deviceLabel) {
-          session.deviceLabel = res.data.deviceLabel;
-          saveStoredSession(session);
-        }
-      }
-      return res.ok;
-    } catch {
-      // Temporary Wi-Fi blip: keep session key and let WS reconnect handle recovery
-      return true;
+      return;
+    }
+    this.currentSession = null;
+    if (result.status === "revoked") {
+      clearStoredSession(session);
+      this.setConnectionState("disconnected", "授权已失效");
+      this.showBanner("电脑端已解除授权或更换了主机密钥，请重新扫码配对。");
+    } else {
+      this.setConnectionState("disconnected", "连接验证失败");
+      this.showBanner("未能验证电脑身份，请确认网络可信后重新扫码。");
     }
   }
 
-  private connectWebSocket(session: StoredSession): void {
-    this.currentSession = session;
-    this.transferPanel.renderTransferTargets();
+  private connectWebSocket(session: ActiveSession): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -346,7 +297,18 @@ class LanControlApp {
     this.ws = ws;
     this.wsCipher = cipher;
 
+    const deadline = window.setTimeout(() => ws.close(), 15000);
+    const disconnect = () => {
+      session.close();
+      ws.close();
+    };
+    window.addEventListener("pagehide", disconnect, { once: true });
+
     ws.addEventListener("open", () => {
+      window.clearTimeout(deadline);
+      if (session.signal.aborted) return;
+      this.currentSession = session;
+      this.transferPanel.renderTransferTargets();
       this.reconnectAttempt = 0;
       this.setConnectionState("connected", "已加密连接", session.hostFingerprint);
       this.showBanner(null);
@@ -374,24 +336,20 @@ class LanControlApp {
       }
     });
 
-    ws.addEventListener("close", async () => {
+    ws.addEventListener("close", () => {
+      window.clearTimeout(deadline);
+      window.removeEventListener("pagehide", disconnect);
+      session.close();
       this.stopHeartbeat();
       this.ws = null;
       this.wsCipher = null;
-      const stillValid = await this.verifyStoredSession(session);
-      if (!stillValid) {
-        this.setConnectionState("disconnected", "授权已失效");
-        this.showBanner("电脑端已解除此手机授权或更换了主机密钥，请重新扫码配对。");
-        return;
-      }
-      const delay = computeReconnectDelayMs(this.reconnectAttempt);
-      this.reconnectAttempt += 1;
-      this.setConnectionState("connecting", "断线重连中…");
-      this.reconnectTimer = window.setTimeout(() => this.connectWebSocket(session), delay);
+      this.currentSession = null;
+      this.transferPanel.setOnlinePeers([]);
+      this.scheduleReconnect(session.pairing);
     });
   }
 
-  private onDecryptedTextFrame(rawText: string, session: StoredSession): void {
+  private onDecryptedTextFrame(rawText: string, session: ActiveSession): void {
     try {
       const msg = JSON.parse(rawText) as {
         type?: string;
@@ -411,8 +369,8 @@ class LanControlApp {
       } else if (msg.type === "peers_updated" && Array.isArray(msg.peers)) {
         const me = msg.peers.find((p) => p.deviceId === session.deviceId);
         if (me && me.deviceLabel !== session.deviceLabel) {
-          session.deviceLabel = me.deviceLabel;
-          saveStoredSession(session);
+          session.pairing.deviceLabel = me.deviceLabel;
+          updateStoredSession(session.pairing);
         }
         this.transferPanel.setOnlinePeers(msg.peers);
       } else if (msg.type === "peer_file_drop" && msg.file && msg.fromLabel) {
@@ -1365,7 +1323,7 @@ class LanControlApp {
       sendBtn.classList.toggle("hidden", !isBatch);
       imeInput.placeholder = isBatch
         ? "草稿模式：可自由编辑多行文字，点击下方「发送草稿」一次性加密上屏…"
-        : "实时模式：手机选词/语音上屏即刻端到端加密同步到电脑…";
+        : "实时模式下，手机选词或语音上屏后会立即加密发送到电脑…";
     });
 
     const flushBatchText = () => {
@@ -1481,5 +1439,6 @@ class LanControlApp {
   }
 }
 
-const app = new LanControlApp();
-void app.boot();
+export function boot(fragment: string): Promise<void> {
+  return new LanControlApp().boot(fragment);
+}

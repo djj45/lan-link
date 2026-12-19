@@ -7,6 +7,7 @@ import {
   formatDistinctDeviceLabel,
   formatFileProvenanceBadge,
   isPreviewableImageName,
+  resolveTransferTarget,
 } from "../src/capabilities/peers.ts";
 
 test("generates distinct default labels for multiple same-OS phones and filters self from targets", () => {
@@ -35,7 +36,7 @@ test("detects previewable photo extensions, formats provenance, and blocks non-H
 
   assert.equal(
     formatFileProvenanceBadge("rem_1", "小米 15", "rem_2", "iPhone 16", "rem_2"),
-    "小米 15 → 私发给你",
+    "小米 15 → 发给你",
   );
   assert.equal(
     formatFileProvenanceBadge("host", "💻 电脑端", undefined, undefined, "rem_2"),
@@ -48,4 +49,13 @@ test("detects previewable photo extensions, formats provenance, and blocks non-H
   );
   assert.equal(extractSafeHttpUrl("javascript:alert(document.cookie)"), null);
   assert.equal(extractSafeHttpUrl("data:text/html,<script>alert(1)</script>"), null);
+});
+
+test("an unavailable recipient never becomes a broadcast and host-only never routes to phones", () => {
+  const others = [{ deviceId: "phone", deviceLabel: "手机" }];
+  assert.equal(resolveTransferTarget("phone", others)?.phoneTarget, "phone");
+  assert.equal(resolveTransferTarget("phone", []), null);
+  assert.equal(resolveTransferTarget("", others), null);
+  assert.equal(resolveTransferTarget("host", others)?.phoneTarget, null);
+  assert.equal(resolveTransferTarget("all", others)?.phoneTarget, "all");
 });

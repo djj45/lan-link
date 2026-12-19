@@ -3,7 +3,7 @@ import {
   downloadEncryptedFileBlob,
   encryptedJsonFetch,
   uploadEncryptedFileWithProgress,
-  type StoredSession,
+  type ActiveSession,
 } from "../protocol/session_client.ts";
 import {
   buildClipboardPullCommand,
@@ -20,6 +20,7 @@ import {
   filterOtherOnlinePeers,
   formatFileProvenanceBadge,
   isPreviewableImageName,
+  resolveTransferTarget,
   type OnlinePeer,
   type TransferTargetId,
 } from "./peers.ts";
@@ -27,8 +28,8 @@ import {
 export interface TransferPanelHooks {
   nextReqId: () => string;
   sendCommand: (cmd: CommandEnvelope, onReply?: (data: string | undefined, ok: boolean) => void) => void;
-  getSession: () => StoredSession | null;
-  onSessionUpdated: (updated: StoredSession) => void;
+  getSession: () => ActiveSession | null;
+  onSessionUpdated: (updated: ActiveSession) => void;
   showBanner: (msg: string | null) => void;
 }
 
@@ -60,13 +61,12 @@ export class TransferPanelController {
     }
 
     const others = filterOtherOnlinePeers(this.onlinePeers, session?.deviceId ?? "");
-    if (
-      this.selectedTransferTarget !== "all" &&
-      this.selectedTransferTarget !== "host" &&
-      !others.some((p) => p.deviceId === this.selectedTransferTarget)
-    ) {
-      this.selectedTransferTarget = "all";
-    }
+    const target = resolveTransferTarget(this.selectedTransferTarget, others);
+    const textButton = document.getElementById("btn-peer-send-text") as HTMLButtonElement;
+    textButton.disabled = !target?.phoneTarget;
+    textButton.textContent = !target ? "收件手机已离线"
+      : target.id === "host" ? "已选仅传电脑"
+      : target.id === "all" ? "📲 发文字给所有在线手机" : `📲 发文字给 ${target.label}`;
 
     const pills = document.getElementById("transfer-target-pills");
     if (!pills) return;
@@ -75,7 +75,7 @@ export class TransferPanelController {
     const options: { id: TransferTargetId; label: string }[] = [
       {
         id: "all",
-        label: others.length > 0 ? `🌐 全部设备 (${others.length + 1})` : "🌐 电脑 + 所有手机",
+        label: "🌐 电脑 + 所有手机",
       },
       { id: "host", label: "💻 仅传电脑" },
       ...others.map((p) => ({ id: p.deviceId, label: `📱 ${p.deviceLabel}` })),
@@ -92,7 +92,7 @@ export class TransferPanelController {
 
     const hintEl = document.getElementById("upload-target-hint");
     if (hintEl) {
-      hintEl.textContent = `🔒 端到端加密传输 → 发送至：${this.currentTargetDisplayLabel()}`;
+      hintEl.textContent = target?.hint ?? "收件手机已离线，请等待它重新上线或选择其他收件人。";
     }
   }
 
@@ -118,7 +118,7 @@ export class TransferPanelController {
       if (files.length === 0) {
         const empty = document.createElement("span");
         empty.className = "card-label";
-        empty.textContent = "暂无文件。手机拍的照片或电脑放入 Downloads/LAN Control 的文件都会加密传输并显示在这里。";
+        empty.textContent = "暂无文件。可从电脑控制台拖入文件共享，或在手机上拍照上传。";
         container.appendChild(empty);
         return;
       }
@@ -172,7 +172,7 @@ export class TransferPanelController {
     const bodyEl = document.getElementById("peer-toast-body")!;
     const actionsEl = document.getElementById("peer-toast-actions")!;
 
-    senderEl.textContent = `🔒 来自 ${fromLabel} 的加密文件`;
+    senderEl.textContent = `来自 ${fromLabel} 的文件 · 经电脑转发`;
     bodyEl.textContent = `${file.name} (${formatFileSize(file.sizeBytes)})`;
     thumbEl.removeAttribute("src");
     thumbEl.classList.add("hidden");
@@ -216,7 +216,7 @@ export class TransferPanelController {
     const bodyEl = document.getElementById("peer-toast-body")!;
     const actionsEl = document.getElementById("peer-toast-actions")!;
 
-    senderEl.textContent = `🔒 来自 ${fromLabel} 的加密文字`;
+    senderEl.textContent = `来自 ${fromLabel} 的文字 · 经电脑转发`;
     thumbEl.removeAttribute("src");
     thumbEl.classList.add("hidden");
     bodyEl.textContent = text;
@@ -310,13 +310,6 @@ export class TransferPanelController {
     }
   }
 
-  private currentTargetDisplayLabel(): string {
-    if (this.selectedTransferTarget === "all") return "全部设备";
-    if (this.selectedTransferTarget === "host") return "仅电脑";
-    const found = this.onlinePeers.find((p) => p.deviceId === this.selectedTransferTarget);
-    return found ? found.deviceLabel : "全部设备";
-  }
-
   private bindClipboard(): void {
     const clipArea = document.getElementById("clipboard-text") as HTMLTextAreaElement;
     const statusEl = document.getElementById("clipboard-status")!;
@@ -356,8 +349,11 @@ export class TransferPanelController {
         flashStatus("尚未配对");
         return;
       }
-      const target =
-        this.selectedTransferTarget === "host" ? "all" : this.selectedTransferTarget;
+      const target = resolveTransferTarget(this.selectedTransferTarget, this.onlinePeers)?.phoneTarget;
+      if (!target) {
+        flashStatus("请先选择在线手机");
+        return;
+      }
       try {
         const res = await encryptedJsonFetch<{ ok: boolean }>(
           session,
@@ -418,6 +414,12 @@ export class TransferPanelController {
         return;
       }
 
+      // Pin the selected recipient for every file in this batch.
+      const target = resolveTransferTarget(this.selectedTransferTarget, this.onlinePeers);
+      if (!target) {
+        this.hooks.showBanner("收件手机已离线，请等待它重新上线或选择其他收件人。");
+        return;
+      }
       progressBox.classList.remove("hidden");
       let successCount = 0;
       let lastSavedName = "";
@@ -435,7 +437,7 @@ export class TransferPanelController {
           session,
           file,
           uploadName,
-          this.selectedTransferTarget,
+          target.id,
           (loaded, total) => {
             const pct = total > 0 ? Math.min(100, Math.round((loaded * 100) / total)) : 100;
             const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
@@ -443,7 +445,7 @@ export class TransferPanelController {
             fillBar.style.width = `${pct}%`;
             speedLabel.textContent = `${pct}% · ${mbps.toFixed(1)} MB/s`;
           },
-        );
+        ).catch(() => ({ ok: false as const, savedName: undefined }));
 
         if (result.ok) {
           successCount += 1;
@@ -456,12 +458,10 @@ export class TransferPanelController {
       }
 
       if (successCount > 0) {
-        const destName = this.currentTargetDisplayLabel();
-        fileLabel.textContent =
-          list.length === 1
-            ? `✓ 已加密发送至 ${destName}：${lastSavedName}`
-            : `✓ 已全部加密发送至 ${destName}（共 ${successCount} 个文件）`;
-        speedLabel.textContent = "完成";
+        fileLabel.textContent = list.length === 1
+          ? `✓ 已发送至 ${target.label}（${lastSavedName}）`
+          : `已发送至 ${target.label}（${successCount}/${list.length} 个文件）`;
+        speedLabel.textContent = successCount === list.length ? "完成" : "部分失败";
         void this.refreshSharedFilesList();
       }
     };
@@ -510,17 +510,17 @@ export class TransferPanelController {
           { label },
         );
         if (res.ok && res.data) {
-          const nextSession: StoredSession = {
-            ...session,
-            deviceLabel: res.data.deviceLabel ?? label,
-          };
-          this.hooks.onSessionUpdated(nextSession);
+          if (session !== this.hooks.getSession()) return;
+          session.pairing.deviceLabel = res.data.deviceLabel ?? label;
+          this.hooks.onSessionUpdated(session);
           renameBox.classList.add("hidden");
           this.renderTransferTargets();
+          return;
         }
       } catch {
-        // Ignore
+        // Keep the input available to retry.
       }
+      this.hooks.showBanner("未能保存设备名称，请检查电脑连接和存储权限后重试。");
     };
 
     document.getElementById("btn-save-device-name")!.addEventListener("click", () => {

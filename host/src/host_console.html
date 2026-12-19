@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="console-token" content="__CONSOLE_TOKEN__" />
     <title>LAN Control — 电脑端控制台</title>
     <style>
       :root {
@@ -117,8 +118,8 @@
         border-radius: 12px;
       }
       .device-meta { display: flex; flex-direction: column; gap: 4px; }
-      .device-name { font-weight: 600; font-size: 14px; }
-      .device-sub { font-size: 12px; color: var(--muted); }
+      .device-name { overflow-wrap: anywhere; font-weight: 600; font-size: 14px; }
+      .device-sub { font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
       .online-dot {
         display: inline-block;
         width: 8px;
@@ -166,18 +167,20 @@
       <header>
         <h1>LAN Control 电脑端控制台</h1>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <span class="badge ok" id="e2ee-badge">🔒 E2EE 端到端加密</span>
+          <span class="badge ok" id="e2ee-badge">🔒 手机与电脑之间加密</span>
           <span class="badge" id="perm-badge">正在检测系统权限…</span>
           <span class="badge" id="screen-perm-badge">正在检测录屏权限…</span>
           <button type="button" class="btn hidden" id="btn-req-screen-perm">请求录屏权限</button>
         </div>
       </header>
 
+      <div class="guide hidden" role="alert" id="console-error"></div>
       <div class="guide hidden" id="perm-guide"></div>
 
       <div class="grid">
         <section class="card">
           <h2>手机相机扫码配对</h2>
+          <div class="device-sub">请只在可信局域网内使用。HTTP 页面可能被篡改。扫码即可控制电脑，请勿分享二维码或链接。</div>
           <div class="nic-tabs" id="nic-tabs"></div>
           <div class="qr-box" id="qr-box">加载中…</div>
           <div class="url-box" id="pairing-url"></div>
@@ -196,7 +199,8 @@
       <section class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
           <div>
-            <h2>文件互传目录（手机拍照/传文件自动保存在此，放入此目录的文件手机可直接下载）</h2>
+            <h2>文件互传目录</h2>
+            <div class="device-sub">手机互传经过电脑，文件以明文保存在此。旧文件和直接放入目录的文件仅保留在电脑上。拖入下方区域可向所有已配对手机共享副本。</div>
             <div class="device-sub" id="files-dir-label" style="margin-top:4px"></div>
           </div>
           <div style="display:flex;gap:8px">
@@ -212,7 +216,28 @@
       </section>
     </div>
 
-    <script>
+    <script nonce="__SCRIPT_NONCE__">
+      const consoleToken = document.querySelector('meta[name="console-token"]').content;
+      async function consoleFetch(url, options = {}) {
+        const headers = new Headers(options.headers);
+        headers.set("X-Console-Token", consoleToken);
+        const response = await fetch(url, { ...options, headers });
+        // Renew a stale console after a Host restart. Never repeat a POST.
+        if (url === "/api/host/status" && response.status === 403 &&
+            await response.text() === "console_token_expired") {
+          window.location.reload();
+          return response;
+        }
+        if (!response.ok) {
+          const message = document.getElementById("console-error");
+          message.textContent = response.status === 403
+            ? "控制台授权已过期，请刷新此页面。"
+            : "操作失败，请检查本机存储状态后重试。";
+          message.classList.remove("hidden");
+        }
+        return response;
+      }
+
       let selectedNicIdx = 0;
       let latestState = null;
 
@@ -220,7 +245,7 @@
         latestState = data;
         const e2eeBadge = document.getElementById("e2ee-badge");
         if (e2eeBadge && data.hostFingerprint) {
-          e2eeBadge.textContent = `🔒 E2EE 已启用 · 指纹 ${data.hostFingerprint}`;
+          e2eeBadge.textContent = `🔒 手机与电脑之间加密 · 指纹 ${data.hostFingerprint}`;
         }
         const permBadge = document.getElementById("perm-badge");
         const permGuide = document.getElementById("perm-guide");
@@ -310,7 +335,7 @@
             revokeBtn.className = "btn danger";
             revokeBtn.textContent = "解除授权";
             revokeBtn.addEventListener("click", async () => {
-              const resp = await fetch("/api/host/revoke", {
+              const resp = await consoleFetch("/api/host/revoke", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ deviceId: dev.deviceId }),
@@ -353,35 +378,51 @@
         }
       }
 
+      let ticketRevision = 0;
       async function pollStatus() {
+        const revision = ticketRevision;
         try {
-          const resp = await fetch("/api/host/status");
-          if (resp.ok) render(await resp.json());
+          const resp = await consoleFetch("/api/host/status");
+          if (resp.ok) {
+            const data = await resp.json();
+            if (revision === ticketRevision) render(data);
+          }
         } catch {}
       }
 
       document.getElementById("btn-refresh-qr").addEventListener("click", async () => {
-        const resp = await fetch("/api/host/ticket", { method: "POST" });
-        if (resp.ok) render(await resp.json());
+        const button = document.getElementById("btn-refresh-qr");
+        button.disabled = true;
+        try {
+          const resp = await consoleFetch("/api/host/ticket", { method: "POST" });
+          if (resp.ok) {
+            const data = await resp.json();
+            ticketRevision += 1;
+            render(data);
+          }
+        } finally {
+          button.disabled = false;
+        }
       });
 
       document.getElementById("btn-req-screen-perm").addEventListener("click", async () => {
-        const resp = await fetch("/api/host/request-screen-permission", { method: "POST" });
+        const resp = await consoleFetch("/api/host/request-screen-permission", { method: "POST" });
         if (resp.ok) render(await resp.json());
       });
 
       document.getElementById("btn-reveal-finder").addEventListener("click", async () => {
-        await fetch("/api/host/files/reveal", { method: "POST" });
+        await consoleFetch("/api/host/files/reveal", { method: "POST" });
       });
 
       async function uploadHostFiles(fileList) {
         const statusEl = document.getElementById("host-upload-status");
         for (const file of Array.from(fileList)) {
           statusEl.textContent = `正在加入共享: ${file.name}…`;
-          await fetch(`/api/host/files/upload?name=${encodeURIComponent(file.name)}`, {
+          const response = await consoleFetch(`/api/host/files/upload?name=${encodeURIComponent(file.name)}`, {
             method: "POST",
             body: file,
           });
+          if (!response.ok) { statusEl.textContent = "文件未共享"; return; }
         }
         statusEl.textContent = "已加入共享！手机端「互传」页可直接下载";
         await pollStatus();

@@ -1,16 +1,21 @@
-use std::collections::HashMap;
-use std::fs;
+mod sessions;
+pub(crate) use sessions::InstallError;
+
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+use crate::storage::write_private_json;
 
 use crate::crypto::{
     base64url_decode, base64url_encode, derive_pairing_master_key, derive_subkey, hex_decode_32,
     hex_encode, host_pubkey_fingerprint, open_b64_token, random_bytes, x25519_base, x25519_ecdh,
 };
-
-const MAX_ACTIVE_TICKETS: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairingTicket {
@@ -18,14 +23,23 @@ pub struct PairingTicket {
     pub expires_at_sec: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
     pub device_id: String,
     pub device_label: String,
-    pub session_token: String,
     #[serde(default)]
     pub master_key_hex: String,
     pub paired_at_sec: u64,
+}
+
+impl std::fmt::Debug for TrustedDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedDevice")
+            .field("device_id", &self.device_id)
+            .field("device_label", &self.device_label)
+            .field("paired_at_sec", &self.paired_at_sec)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TrustedDevice {
@@ -46,8 +60,9 @@ pub struct TrustedDeviceSummary {
 pub enum PairingError {
     InvalidOrUsedTicket,
     ExpiredTicket,
-    UntrustedSession,
+    DeviceIdUnavailable,
     CryptoHandshakeFailed,
+    PersistenceFailed,
 }
 
 impl PairingError {
@@ -55,8 +70,9 @@ impl PairingError {
         match self {
             Self::InvalidOrUsedTicket => "invalid_or_used_ticket",
             Self::ExpiredTicket => "expired_ticket",
-            Self::UntrustedSession => "untrusted_session",
+            Self::DeviceIdUnavailable => "device_id_unavailable",
             Self::CryptoHandshakeFailed => "crypto_handshake_failed",
+            Self::PersistenceFailed => "state_save_failed",
         }
     }
 }
@@ -75,33 +91,114 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn valid_device_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !matches!(id, "host" | "all")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn sanitize_device_label(raw: &str) -> String {
-    let clean: String = raw
-        .trim()
+    // Strip direction overrides, marks and isolates while preserving normal
+    // international labels (including emoji joined by a zero-width joiner).
+    raw.trim()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+                )
+        })
         .take(36)
-        .collect();
-    if clean.is_empty() {
-        "Mobile Browser".to_string()
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn initial_label(raw: &str) -> String {
+    let label = sanitize_device_label(raw);
+    if label.is_empty() {
+        "Mobile Browser".into()
     } else {
-        clean
+        label
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Deserialize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EncryptedPairInnerPayload {
     ticket: String,
     device_label: String,
+    previous_proof: Option<String>,
+}
+
+// Copy only the handshake inputs so the CPU work does not hold the store lock.
+#[derive(ZeroizeOnDrop)]
+pub(crate) struct PairingChallenge {
+    secret: [u8; 32],
+    host_pub: [u8; 32],
+    ticket: String,
+}
+
+pub(crate) struct VerifiedPairing {
+    inner: EncryptedPairInnerPayload,
+    id: String,
+    master: Zeroizing<[u8; 32]>,
+}
+
+impl PairingChallenge {
+    pub(crate) fn verify(
+        &self,
+        device_id: &str,
+        client_pub_b64: &str,
+        sealed: &str,
+    ) -> Result<VerifiedPairing, PairingError> {
+        if !valid_device_id(device_id)
+            || client_pub_b64.len() != 43
+            || !(38..=2048).contains(&sealed.len())
+        {
+            return Err(PairingError::CryptoHandshakeFailed);
+        }
+        let client_pub: [u8; 32] = base64url_decode(client_pub_b64)
+            .map_err(|_| PairingError::CryptoHandshakeFailed)?
+            .try_into()
+            .map_err(|_| PairingError::CryptoHandshakeFailed)?;
+        let ecdh = x25519_ecdh(&self.secret, &client_pub)
+            .map(Zeroizing::new)
+            .map_err(|_| PairingError::CryptoHandshakeFailed)?;
+        let master = Zeroizing::new(derive_pairing_master_key(
+            &ecdh,
+            &self.ticket,
+            device_id,
+            &client_pub,
+            &self.host_pub,
+        ));
+        let key = Zeroizing::new(derive_subkey(&master, b"", "lan-pair-c2s-v1"));
+        let aad = format!("pair-req-v1|{device_id}");
+        let (_, plain) = open_b64_token(&key, aad.as_bytes(), sealed)
+            .map_err(|_| PairingError::InvalidOrUsedTicket)?;
+        let plain = Zeroizing::new(plain);
+        let inner: EncryptedPairInnerPayload =
+            serde_json::from_slice(&plain).map_err(|_| PairingError::InvalidOrUsedTicket)?;
+        if inner.ticket != self.ticket {
+            return Err(PairingError::InvalidOrUsedTicket);
+        }
+        Ok(VerifiedPairing {
+            inner,
+            id: device_id.to_owned(),
+            master,
+        })
+    }
 }
 
 pub struct PairingStore {
     host_secret_key: [u8; 32],
-    tickets: HashMap<String, PairingTicket>,
-    ticket_order: Vec<String>,
+    host_public_key: OnceLock<[u8; 32]>,
     trusted_devices: HashMap<String, TrustedDevice>,
-    next_token_seq: u64,
+    sessions: HashMap<String, HashMap<String, sessions::LiveSession>>,
+    retired_ids: BTreeSet<String>,
     active_ticket: Option<PairingTicket>,
     persistence_path: Option<PathBuf>,
 }
@@ -115,56 +212,86 @@ impl Default for PairingStore {
 #[derive(Serialize, Deserialize, Default)]
 struct PersistedPairingData {
     #[serde(default)]
-    host_secret_key_hex: String,
+    host_secret_key_hex: Option<String>,
     devices: Vec<TrustedDevice>,
-    next_token_seq: u64,
+    #[serde(default)]
+    retired_ids: BTreeSet<String>,
 }
 
 impl PairingStore {
     pub fn new() -> Self {
         Self {
             host_secret_key: random_bytes::<32>(),
-            tickets: HashMap::new(),
-            ticket_order: Vec::new(),
+            host_public_key: OnceLock::new(),
             trusted_devices: HashMap::new(),
-            next_token_seq: 0,
+            sessions: HashMap::new(),
+            retired_ids: BTreeSet::new(),
             active_ticket: None,
             persistence_path: None,
         }
     }
 
-    pub fn load_with_persistence(path: impl AsRef<Path>) -> Self {
-        let path_buf = path.as_ref().to_path_buf();
+    pub fn load_with_persistence(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
         let mut store = Self {
-            persistence_path: Some(path_buf.clone()),
+            persistence_path: Some(path.to_owned()),
             ..Self::new()
         };
-        let mut needs_resave = true;
-        if let Ok(raw) = fs::read_to_string(&path_buf) {
-            if let Ok(parsed) = serde_json::from_str::<PersistedPairingData>(&raw) {
-                store.next_token_seq = parsed.next_token_seq;
-                if let Ok(sk) = hex_decode_32(&parsed.host_secret_key_hex) {
-                    store.host_secret_key = sk;
-                    needs_resave = false;
-                }
-                for dev in parsed.devices {
-                    // Enforce E2EE invariant: only load devices possessing a valid 256-bit master key
-                    if dev.master_key_bytes().is_some() {
-                        store.trusted_devices.insert(dev.device_id.clone(), dev);
-                    } else {
-                        needs_resave = true;
-                    }
-                }
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                store.save_devices(&store.trusted_devices, &store.retired_ids)?;
+                return Ok(store);
+            }
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a regular pairing state file",
+                ))
+            }
+            Ok(_) => {}
+        }
+        let file = fs::File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if file.metadata()?.permissions().mode() & 0o7777 != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
         }
-        if needs_resave {
-            store.save_if_configured();
+        let parsed: PersistedPairingData = serde_json::from_reader(file)?;
+        store.retired_ids = parsed.retired_ids;
+        // Pre-encryption state has no key fields at all. Only these devices need a new scan.
+        if parsed.host_secret_key_hex.is_none()
+            && parsed.devices.iter().all(|d| d.master_key_hex.is_empty())
+        {
+            store.save_devices(&store.trusted_devices, &store.retired_ids)?;
+            return Ok(store);
         }
-        store
+        store.host_secret_key =
+            hex_decode_32(parsed.host_secret_key_hex.as_deref().unwrap_or_default())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Host key"))?;
+        for mut dev in parsed.devices {
+            dev.device_label = initial_label(&dev.device_label);
+            if !valid_device_id(&dev.device_id)
+                || store.retired_ids.contains(&dev.device_id)
+                || dev.master_key_bytes().is_none()
+                || store.trusted_devices.contains_key(&dev.device_id)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid trusted device state",
+                ));
+            }
+            store.trusted_devices.insert(dev.device_id.clone(), dev);
+        }
+        Ok(store)
     }
 
     pub fn host_public_key(&self) -> [u8; 32] {
-        x25519_base(&self.host_secret_key)
+        *self
+            .host_public_key
+            .get_or_init(|| x25519_base(&self.host_secret_key))
     }
 
     pub fn host_public_key_b64(&self) -> String {
@@ -182,25 +309,22 @@ impl PairingStore {
         )
     }
 
-    fn save_if_configured(&self) {
+    fn save_devices(
+        &self,
+        devices: &HashMap<String, TrustedDevice>,
+        retired_ids: &BTreeSet<String>,
+    ) -> io::Result<()> {
         let Some(path) = &self.persistence_path else {
-            return;
+            return Ok(());
         };
-        let payload = PersistedPairingData {
-            host_secret_key_hex: hex_encode(&self.host_secret_key),
-            devices: self.trusted_devices.values().cloned().collect(),
-            next_token_seq: self.next_token_seq,
-        };
-        let Ok(serialized) = serde_json::to_string_pretty(&payload) else {
-            return;
-        };
-        if fs::write(path, serialized).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-            }
-        }
+        write_private_json(
+            path,
+            &PersistedPairingData {
+                host_secret_key_hex: Some(hex_encode(&self.host_secret_key)),
+                devices: devices.values().cloned().collect(),
+                retired_ids: retired_ids.clone(),
+            },
+        )
     }
 
     pub fn issue_ticket(
@@ -209,30 +333,18 @@ impl PairingStore {
         now_sec: u64,
         ttl_sec: u64,
     ) -> PairingTicket {
-        // Prune expired tickets & cap active ticket pool so encrypted handshake stays O(1)
-        self.tickets.retain(|_, t| now_sec <= t.expires_at_sec);
-        self.ticket_order
-            .retain(|k| self.tickets.contains_key(k.as_str()));
-        while self.ticket_order.len() >= MAX_ACTIVE_TICKETS {
-            let oldest = self.ticket_order.remove(0);
-            self.tickets.remove(&oldest);
-        }
-
-        let code_str = code.into();
+        // An explicit refresh retires the previous QR even if it was never scanned.
         let ticket = PairingTicket {
-            code: code_str.clone(),
+            code: code.into(),
             expires_at_sec: now_sec.saturating_add(ttl_sec),
         };
-        self.ticket_order.retain(|k| k != &code_str);
-        self.ticket_order.push(code_str.clone());
-        self.tickets.insert(code_str, ticket.clone());
         self.active_ticket = Some(ticket.clone());
         ticket
     }
 
     pub fn current_or_issue_ticket(&mut self, now_sec: u64, ttl_sec: u64) -> PairingTicket {
         if let Some(existing) = &self.active_ticket {
-            if self.tickets.contains_key(&existing.code) && now_sec < existing.expires_at_sec {
+            if now_sec < existing.expires_at_sec {
                 return existing.clone();
             }
         }
@@ -252,48 +364,92 @@ impl PairingStore {
         device_label: impl Into<String>,
         now_sec: u64,
     ) -> Result<TrustedDevice, PairingError> {
-        let master_key = random_bytes::<32>();
-        self.redeem_ticket_with_key(code, device_id.into(), device_label.into(), master_key, now_sec)
+        self.commit_pairing(
+            VerifiedPairing {
+                inner: EncryptedPairInnerPayload {
+                    ticket: code.to_owned(),
+                    device_label: device_label.into(),
+                    previous_proof: None,
+                },
+                id: device_id.into(),
+                master: Zeroizing::new(random_bytes()),
+            },
+            now_sec,
+        )
+        .map(|(dev, _)| dev)
     }
 
-    fn redeem_ticket_with_key(
-        &mut self,
-        code: &str,
-        device_id_str: String,
-        raw_label: String,
-        master_key: [u8; 32],
-        now_sec: u64,
-    ) -> Result<TrustedDevice, PairingError> {
+    pub(crate) fn challenge(&self, now_sec: u64) -> Result<PairingChallenge, PairingError> {
         let ticket = self
-            .tickets
-            .remove(code)
+            .active_ticket
+            .as_ref()
             .ok_or(PairingError::InvalidOrUsedTicket)?;
-        self.ticket_order.retain(|k| k != code);
-        if self.active_ticket.as_ref().map(|t| t.code.as_str()) == Some(code) {
-            self.active_ticket = None;
-        }
-
-        if now_sec > ticket.expires_at_sec {
+        if now_sec >= ticket.expires_at_sec {
             return Err(PairingError::ExpiredTicket);
         }
-
-        self.next_token_seq += 1;
-        let session_token = format!("tok_{}_{}", self.next_token_seq, hex_encode(&random_bytes::<24>()));
-        let trusted = TrustedDevice {
-            device_id: device_id_str.clone(),
-            device_label: sanitize_device_label(&raw_label),
-            session_token,
-            master_key_hex: hex_encode(&master_key),
-            paired_at_sec: now_sec,
-        };
-        self.trusted_devices
-            .insert(device_id_str, trusted.clone());
-        self.save_if_configured();
-        Ok(trusted)
+        Ok(PairingChallenge {
+            secret: self.host_secret_key,
+            host_pub: self.host_public_key(),
+            ticket: ticket.code.clone(),
+        })
     }
 
-    /// Zero-plaintext QR-bound X25519 + ChaCha20-Poly1305 pairing handshake.
-    /// Neither the pairing ticket nor the derived 256-bit master key is ever transmitted in cleartext.
+    pub(crate) fn commit_pairing(
+        &mut self,
+        verified: VerifiedPairing,
+        now_sec: u64,
+    ) -> Result<(TrustedDevice, Zeroizing<[u8; 32]>), PairingError> {
+        let VerifiedPairing { inner, id, master } = verified;
+        // Recheck the live ticket after verification. A refresh, another
+        // phone's redemption or a revocation may have happened in the meantime.
+        let ticket = self
+            .active_ticket
+            .as_ref()
+            .filter(|t| t.code == inner.ticket)
+            .ok_or(PairingError::InvalidOrUsedTicket)?;
+        if now_sec >= ticket.expires_at_sec {
+            return Err(PairingError::ExpiredTicket);
+        }
+        if !valid_device_id(&id) {
+            return Err(PairingError::CryptoHandshakeFailed);
+        }
+        if self.retired_ids.contains(&id) {
+            return Err(PairingError::DeviceIdUnavailable);
+        }
+        if let Some(previous) = self.trusted_devices.get(&id) {
+            // A fresh QR authorizes a new device. Keeping a previous identity
+            // also requires its old key, bound to this new handshake.
+            let old = previous
+                .master_key_bytes()
+                .map(Zeroizing::new)
+                .ok_or(PairingError::DeviceIdUnavailable)?;
+            let proof = inner
+                .previous_proof
+                .as_deref()
+                .ok_or(PairingError::DeviceIdUnavailable)?;
+            let key = Zeroizing::new(derive_subkey(&old, &master[..], "lan-pair-renew-v1"));
+            let (_, plain) = open_b64_token(&key, id.as_bytes(), proof)
+                .map_err(|_| PairingError::DeviceIdUnavailable)?;
+            if !plain.is_empty() {
+                return Err(PairingError::DeviceIdUnavailable);
+            }
+        }
+        let trusted = TrustedDevice {
+            device_id: id.clone(),
+            device_label: initial_label(&inner.device_label),
+            master_key_hex: hex_encode(&master[..]),
+            paired_at_sec: now_sec,
+        };
+        let mut updated = self.trusted_devices.clone();
+        updated.insert(id.clone(), trusted.clone());
+        self.save_devices(&updated, &self.retired_ids)
+            .map_err(|_| PairingError::PersistenceFailed)?;
+        self.trusted_devices = updated;
+        self.sessions.remove(&id);
+        self.active_ticket = None;
+        Ok((trusted, master))
+    }
+
     pub fn redeem_encrypted_pair_request(
         &mut self,
         device_id: &str,
@@ -301,91 +457,60 @@ impl PairingStore {
         sealed_b64: &str,
         now_sec: u64,
     ) -> Result<(TrustedDevice, [u8; 32]), PairingError> {
-        let trimmed_id = device_id.trim();
-        if trimmed_id.is_empty() || trimmed_id.len() > 64 {
-            return Err(PairingError::CryptoHandshakeFailed);
-        }
-        let client_pub_vec =
-            base64url_decode(client_pub_b64).map_err(|_| PairingError::CryptoHandshakeFailed)?;
-        let client_pub: [u8; 32] = client_pub_vec
-            .try_into()
-            .map_err(|_| PairingError::CryptoHandshakeFailed)?;
-
-        let ecdh = x25519_ecdh(&self.host_secret_key, &client_pub)
-            .map_err(|_| PairingError::CryptoHandshakeFailed)?;
-        let host_pub = self.host_public_key();
-        let aad_req = format!("pair-req-v1|{trimmed_id}");
-
-        let mut matched: Option<(String, String, [u8; 32])> = None;
-        for candidate in self.tickets.values() {
-            let master = derive_pairing_master_key(
-                &ecdh,
-                &candidate.code,
-                trimmed_id,
-                &client_pub,
-                &host_pub,
-            );
-            let pair_c2s = derive_subkey(&master, b"", "lan-pair-c2s-v1");
-            if let Ok((_nonce, plain)) = open_b64_token(&pair_c2s, aad_req.as_bytes(), sealed_b64) {
-                if let Ok(inner) = serde_json::from_slice::<EncryptedPairInnerPayload>(&plain) {
-                    if inner.ticket == candidate.code {
-                        matched = Some((candidate.code.clone(), inner.device_label, master));
-                        break;
-                    }
-                }
-            }
-        }
-
-        let Some((matched_code, device_label, master_key)) = matched else {
-            return Err(PairingError::InvalidOrUsedTicket);
-        };
-
-        let trusted = self.redeem_ticket_with_key(
-            &matched_code,
-            trimmed_id.to_string(),
-            device_label,
-            master_key,
-            now_sec,
-        )?;
-        Ok((trusted, master_key))
+        let verified = self
+            .challenge(now_sec)?
+            .verify(device_id, client_pub_b64, sealed_b64)?;
+        self.commit_pairing(verified, now_sec)
+            .map(|(device, key)| (device, *key))
     }
 
-    pub fn verify_session(&self, session_token: &str) -> Result<&TrustedDevice, PairingError> {
-        self.trusted_devices
-            .values()
-            .find(|d| d.session_token == session_token)
-            .ok_or(PairingError::UntrustedSession)
+    // The share directory can outlive a pairing database (for example when
+    // starting the Host in another working directory). Old grants must not
+    // become claimable by a new phone which happens to submit the same ID.
+    pub(crate) fn reserve_unpaired_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        for id in ids {
+            if valid_device_id(&id) && !self.trusted_devices.contains_key(&id) {
+                self.retired_ids.insert(id);
+            }
+        }
     }
 
     pub fn get_trusted_device(&self, device_id: &str) -> Option<&TrustedDevice> {
         self.trusted_devices.get(device_id)
     }
 
-    pub fn revoke_device(&mut self, device_id: &str) -> bool {
-        let removed = self.trusted_devices.remove(device_id).is_some();
-        if removed {
-            self.save_if_configured();
+    pub fn revoke_device(&mut self, device_id: &str) -> io::Result<bool> {
+        let mut updated = self.trusted_devices.clone();
+        if updated.remove(device_id).is_none() {
+            return Ok(false);
         }
-        removed
+        // File grants refer to device IDs. Never assign a revoked ID to a new phone.
+        let mut retired = self.retired_ids.clone();
+        retired.insert(device_id.to_owned());
+        self.save_devices(&updated, &retired)?;
+        self.retired_ids = retired;
+        self.trusted_devices = updated;
+        self.sessions.remove(device_id);
+        Ok(true)
     }
 
-    pub fn rename_device(&mut self, device_id: &str, new_label: &str) -> Option<String> {
-        let trimmed = new_label.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let clean_label: String = trimmed
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(36)
-            .collect();
+    pub fn rename_device(
+        &mut self,
+        device_id: &str,
+        new_label: &str,
+    ) -> io::Result<Option<String>> {
+        let clean_label = sanitize_device_label(new_label);
         if clean_label.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let dev = self.trusted_devices.get_mut(device_id)?;
+        let mut updated = self.trusted_devices.clone();
+        let Some(dev) = updated.get_mut(device_id) else {
+            return Ok(None);
+        };
         dev.device_label = clean_label.clone();
-        self.save_if_configured();
-        Some(clean_label)
+        self.save_devices(&updated, &self.retired_ids)?;
+        self.trusted_devices = updated;
+        Ok(Some(clean_label))
     }
 
     pub fn device_label(&self, device_id: &str) -> Option<String> {

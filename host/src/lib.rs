@@ -8,3 +8,4 @@ pub mod peer_hub;
 pub mod qr;
 pub mod screen_stream;
 pub mod server;
+mod storage;

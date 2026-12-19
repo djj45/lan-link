@@ -1,67 +1,23 @@
-use std::sync::{Arc, Mutex};
+#[path = "support/connection.rs"]
+mod connection;
+#[path = "support/renew.rs"]
+mod renew;
+mod support;
+use support::SharedRecordingSink;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use lan_control_host::capabilities::{
-    CapabilityRegistry, InputSink, MouseButton, PointerFrame, PointerOp, SystemAction,
-};
+use lan_control_host::capabilities::{CapabilityRegistry, PointerFrame, PointerOp};
 use lan_control_host::crypto::{
     base64url_encode, build_lancry1_header, derive_lancry1_key, derive_pairing_master_key,
-    derive_subkey, encrypt_lancry1_chunk, open_b64_token, seal_b64_token, x25519_base,
-    x25519_ecdh, Lancry1StreamDecryptor, WsCipherSession, WS_KIND_BINARY, WS_KIND_TEXT,
+    derive_subkey, encrypt_lancry1_chunk, open_b64_token, seal_b64_token, x25519_base, x25519_ecdh,
+    Lancry1StreamDecryptor, WsCipherSession, WS_KIND_BINARY, WS_KIND_TEXT,
 };
 use lan_control_host::pairing::{unix_now_ms, PairingStore};
 use lan_control_host::server::{build_router, AppState};
-
-#[derive(Clone, Default)]
-struct SharedRecordingSink {
-    events: Arc<Mutex<Vec<String>>>,
-}
-
-impl SharedRecordingSink {
-    fn snapshot(&self) -> Vec<String> {
-        self.events.lock().expect("events lock").clone()
-    }
-}
-
-impl InputSink for SharedRecordingSink {
-    fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
-        self.events.lock().unwrap().push(format!("move:{dx},{dy}"));
-    }
-    fn scroll_rel(&mut self, dx: i32, dy: i32) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("scroll:{dx},{dy}"));
-    }
-    fn mouse_click(&mut self, button: MouseButton) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("click:{button:?}"));
-    }
-    fn set_mouse_button(&mut self, button: MouseButton, pressed: bool) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("button:{button:?}:{pressed}"));
-    }
-    fn insert_unicode_text(&mut self, text: &str) {
-        self.events.lock().unwrap().push(format!("ime:{text}"));
-    }
-    fn press_key_combo(&mut self, modifiers: &[String], key: &str) {
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("combo:[{}]+{key}", modifiers.join("+")));
-    }
-    fn trigger_system_action(&mut self, action: SystemAction) {
-        self.events.lock().unwrap().push(format!("sys:{action:?}"));
-    }
-}
 
 async fn raw_http_request_bytes(
     addr: std::net::SocketAddr,
@@ -127,11 +83,26 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     // 1. Serves embedded zero-install PWA index, compiled crypto/transfer JS assets, and /host console
     let (host_status, host_html) = raw_http_request(
         addr,
-        "GET /host HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /host HTTP/1.1\r\nHost: localhost:9845\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert_eq!(host_status, 200);
-    assert!(host_html.contains("E2EE 端到端加密"));
+    assert!(host_html.contains("手机与电脑之间加密"));
+    assert!(host_html.contains("可信局域网"));
+    let (status, remote) = raw_http_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(remote.contains("电脑会解密转发") && remote.contains("HTTP 页面"));
+    let (status, store_js) = raw_http_request(
+        addr,
+        "GET /assets/protocol/session_store.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(store_js.contains("verifyStoredSession"));
 
     let (crypto_js_status, crypto_js) = raw_http_request(
         addr,
@@ -149,8 +120,7 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     assert_eq!(transfer_js_status, 200);
 
     // 2. Unauthenticated or legacy plaintext WebSocket connection is rejected
-    let unauth_ws =
-        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=forged")).await;
+    let unauth_ws = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=forged")).await;
     assert!(unauth_ws.is_err(), "legacy/forged token must be rejected");
 
     // 3. Perform Mutual QR-Bound X25519 + ChaCha20-Poly1305 Pairing
@@ -158,16 +128,10 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     let client_sk = [0x37u8; 32];
     let client_pk = x25519_base(&client_sk);
     let ecdh = x25519_ecdh(&client_sk, &host_pub).unwrap();
-    let master_key = derive_pairing_master_key(
-        &ecdh,
-        "tkt_e2ee_live",
-        device_id,
-        &client_pk,
-        &host_pub,
-    );
+    let master_key =
+        derive_pairing_master_key(&ecdh, "tkt_e2ee_live", device_id, &client_pk, &host_pub);
     let pair_c2s = derive_subkey(&master_key, b"", "lan-pair-c2s-v1");
     let pair_s2c = derive_subkey(&master_key, b"", "lan-pair-s2c-v1");
-    let http_key = derive_subkey(&master_key, b"", "lan-http-v1");
 
     let sealed_pair_req = seal_b64_token(
         &pair_c2s,
@@ -199,14 +163,28 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     assert_eq!(replay_status, 401);
 
     // 4. Open E2EE WebSocket Control Session & verify handshake replay is blocked
+    let keys = connection::negotiate(
+        &build_router(state.clone()),
+        device_id,
+        &state.epoch,
+        &master_key,
+    )
+    .await;
+    let sid = keys.id();
+    let http_key = *keys.http_key();
+    let ws_auth_key = derive_subkey(keys.ws_key(), b"", "lan-ws-auth-v3");
     let conn_salt = [0x55u8; 16];
     let ws_claim = serde_json::json!({
-        "tsMs": unix_now_ms(),
+        "tsMs": unix_now_ms(), "epoch": state.epoch,
         "connSalt": base64url_encode(&conn_salt),
     })
     .to_string();
-    let ws_auth = seal_b64_token(&http_key, b"ws-auth-v1|iphone-16", ws_claim.as_bytes());
-    let ws_url = format!("ws://{addr}/ws?device={device_id}&auth={ws_auth}");
+    let ws_auth = seal_b64_token(
+        &ws_auth_key,
+        format!("ws-auth-v3|{device_id}|{sid}").as_bytes(),
+        ws_claim.as_bytes(),
+    );
+    let ws_url = format!("ws://{addr}/ws?device={device_id}&sid={sid}&auth={ws_auth}");
 
     let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
         .await
@@ -219,7 +197,7 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
         "replayed WebSocket auth token must be rejected"
     );
 
-    let mut client_cipher = WsCipherSession::new_client(&master_key, &conn_salt);
+    let mut client_cipher = WsCipherSession::new_client(keys.ws_key(), &conn_salt);
 
     // Encrypted fast binary path: 9-byte PointerFrame wrapped in ChaCha20-Poly1305
     let ptr_frame = PointerFrame {
@@ -239,7 +217,7 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
         "id": "c1",
         "cap": "keyboard",
         "action": "ime_commit",
-        "args": { "text": "端到端加密不怕公共WiFi" }
+        "args": { "text": "测试中文输入和标点。" }
     })
     .to_string();
     let enc_cmd = client_cipher.seal_frame(WS_KIND_TEXT, cmd.as_bytes());
@@ -266,13 +244,31 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     assert!(got_ack, "expected encrypted ack for c1");
     assert_eq!(
         recorder.snapshot(),
-        vec!["move:24,-11", "ime:端到端加密不怕公共WiFi"]
+        vec!["move:24,-11", "ime:测试中文输入和标点。"]
     );
 
     // 5. Encrypted LANCRY1 File Upload & Download round-trip (zero plaintext on wire)
     let secret_file_bytes = b"Top-secret contract PDF payload over public coffee-shop Wi-Fi";
+    let up_auth = seal_b64_token(
+        &http_key,
+        format!("http-auth-v3|{device_id}|{sid}").as_bytes(),
+        serde_json::json!({
+            "tsMs": unix_now_ms(), "epoch": state.epoch,
+            "method": "POST",
+            "path": "/api/files/upload"
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let up_exchange = derive_subkey(&http_key, up_auth.as_bytes(), "lan-http-exchange-v2");
+    let sealed_meta = seal_b64_token(
+        &up_exchange,
+        b"file-upload-meta-v2|iphone-16",
+        br#"{"name":"secret_contract.pdf","target":"host"}"#,
+    );
+    let up_key = derive_subkey(&up_exchange, sealed_meta.as_bytes(), "lan-file-upload-v2");
     let upload_salt = [0x77u8; 16];
-    let upload_skey = derive_lancry1_key(&http_key, &upload_salt, device_id);
+    let upload_skey = derive_lancry1_key(&up_key, &upload_salt, device_id);
     let mut upload_wire = Vec::new();
     upload_wire.extend_from_slice(&build_lancry1_header(&upload_salt));
     upload_wire.extend_from_slice(&encrypt_lancry1_chunk(
@@ -282,24 +278,8 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
         secret_file_bytes,
     ));
 
-    let sealed_meta = seal_b64_token(
-        &http_key,
-        b"file-upload-meta-v1|iphone-16",
-        br#"{"name":"secret_contract.pdf","target":"host"}"#,
-    );
-    let up_auth = seal_b64_token(
-        &http_key,
-        b"http-auth-v1|iphone-16",
-        serde_json::json!({
-            "tsMs": unix_now_ms(),
-            "method": "POST",
-            "path": "/api/files/upload"
-        })
-        .to_string()
-        .as_bytes(),
-    );
     let up_head = format!(
-        "POST /api/files/upload?meta={sealed_meta} HTTP/1.1\r\nHost: localhost\r\nX-Lan-Device: {device_id}\r\nX-Lan-Auth: {up_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/files/upload?meta={sealed_meta} HTTP/1.1\r\nHost: localhost\r\nX-Lan-Device: {device_id}\r\nX-Lan-Session: {sid}\r\nX-Lan-Auth: {up_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         upload_wire.len()
     );
     let (up_code, _) = raw_http_request_bytes(addr, &up_head, &upload_wire).await;
@@ -308,23 +288,24 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     // Download via sealed POST /api/files/download and decrypt LANCRY1 response stream
     let dl_auth = seal_b64_token(
         &http_key,
-        b"http-auth-v1|iphone-16",
+        format!("http-auth-v3|{device_id}|{sid}").as_bytes(),
         serde_json::json!({
-            "tsMs": unix_now_ms(),
+            "tsMs": unix_now_ms(), "epoch": state.epoch,
             "method": "POST",
             "path": "/api/files/download"
         })
         .to_string()
         .as_bytes(),
     );
+    let dl_exchange = derive_subkey(&http_key, dl_auth.as_bytes(), "lan-http-exchange-v2");
     let dl_req_sealed = seal_b64_token(
-        &http_key,
-        b"http-req-v1|iphone-16|/api/files/download",
+        &dl_exchange,
+        b"http-req-v2|iphone-16|/api/files/download",
         br#"{"name":"secret_contract.pdf"}"#,
     );
     let dl_body_json = serde_json::json!({ "sealed": dl_req_sealed }).to_string();
     let dl_head = format!(
-        "POST /api/files/download HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Lan-Device: {device_id}\r\nX-Lan-Auth: {dl_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/files/download HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Lan-Device: {device_id}\r\nX-Lan-Session: {sid}\r\nX-Lan-Auth: {dl_auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         dl_body_json.len()
     );
     let (dl_code, dl_wire_raw) =
@@ -332,7 +313,8 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     assert_eq!(dl_code, 200);
     // Note: Hyper chunked transfer encoding on streaming response — decode HTTP chunks if chunked
     let dl_lancry = decode_http_chunked_if_needed(&dl_wire_raw);
-    let mut dec = Lancry1StreamDecryptor::new(http_key, device_id);
+    let dl_key = derive_subkey(&dl_exchange, b"secret_contract.pdf", "lan-file-download-v2");
+    let mut dec = Lancry1StreamDecryptor::new(dl_key, device_id);
     let mut downloaded_plain = Vec::new();
     for chunk in dec.push_bytes(&dl_lancry).expect("decrypt download") {
         downloaded_plain.extend_from_slice(&chunk);
@@ -343,7 +325,7 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     // 6. Sending an unencrypted plaintext WS frame or revoked command terminates session immediately
     {
         let mut store = state.pairing.lock().unwrap();
-        assert!(store.revoke_device(device_id));
+        assert!(store.revoke_device(device_id).unwrap());
     }
     let post_revoke = client_cipher.seal_frame(
         WS_KIND_TEXT,
@@ -379,4 +361,89 @@ fn decode_http_chunked_if_needed(raw: &[u8]) -> Vec<u8> {
         pos += chunk_len + 2;
     }
     out
+}
+
+#[tokio::test]
+async fn revoke_and_repair_close_idle_sessions_and_release_screen_without_heartbeat() {
+    use tokio::time::{timeout, Duration};
+    let mut pairing = PairingStore::new();
+    let id = "phone";
+    let issue = |db: &mut PairingStore| {
+        let ticket = db.issue_random_ticket(10, 300);
+        db.redeem_ticket(&ticket.code, id, "Phone", 11).unwrap()
+    };
+    let mut dev = issue(&mut pairing);
+    let state = AppState::new(
+        pairing,
+        CapabilityRegistry::with_defaults(),
+        Box::new(SharedRecordingSink::default()),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    for replace in [true, false] {
+        let master = dev.master_key_bytes().unwrap();
+        let keys =
+            connection::negotiate(&build_router(state.clone()), id, &state.epoch, &master).await;
+        let sid = keys.id();
+        let key = derive_subkey(keys.ws_key(), b"", "lan-ws-auth-v3");
+        let salt = [42u8; 16];
+        let claim = serde_json::json!({"tsMs": unix_now_ms(), "epoch": state.epoch, "connSalt": base64url_encode(&salt)});
+        let auth = seal_b64_token(
+            &key,
+            format!("ws-auth-v3|{id}|{sid}").as_bytes(),
+            claim.to_string().as_bytes(),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws?device={id}&sid={sid}&auth={auth}"
+        ))
+        .await
+        .unwrap();
+        let mut cipher = WsCipherSession::new_client(keys.ws_key(), &salt);
+        let cmd = br#"{"id":"sub","cap":"screen","action":"subscribe","args":{}}"#;
+        ws.send(WsMessage::Binary(
+            cipher.seal_frame(WS_KIND_TEXT, cmd).into(),
+        ))
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Binary(wire))) = ws.next().await {
+                let (_, plain) = cipher.open_frame(&wire).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+                if json["id"] == "sub" {
+                    return;
+                }
+            }
+            panic!("missing subscribe ack");
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.screen.subscriber_count(), 1);
+        assert_eq!(state.collect_online_peers().len(), 1);
+        {
+            let mut db = state.pairing.lock().unwrap();
+            if replace {
+                dev = renew::renew_pairing(&mut db, id);
+            } else {
+                assert!(db.revoke_device(id).unwrap());
+            }
+        }
+        assert!(state.collect_online_peers().is_empty());
+        state.screen.inject_test_frame(&[1, 2, 3], 640, 480);
+        state.peers.notify_peers_updated(vec![]);
+        let next = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("no heartbeat needed");
+        assert!(matches!(next, Some(Ok(WsMessage::Close(_))) | None));
+        assert_eq!(state.screen.subscriber_count(), 0);
+    }
+    server.abort();
 }

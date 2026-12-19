@@ -1,9 +1,12 @@
+mod console;
+mod pair;
+mod session;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
-use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -14,36 +17,41 @@ use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use zeroize::Zeroizing;
 
 use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink};
 use crate::crypto::{
     base64url_decode, build_lancry1_header, derive_lancry1_key, derive_subkey,
-    encrypt_lancry1_chunk, open_b64_token, random_bytes, seal_b64_token, CryptoError,
-    Lancry1StreamDecryptor, ReplayGuard, WsCipherSession, LANCRY1_DEFAULT_CHUNK_SIZE,
-    WS_KIND_BINARY, WS_KIND_TEXT,
+    encrypt_lancry1_chunk, http_exchange_key, open_b64_token, random_bytes, seal_b64_token,
+    ws_auth_key, CryptoError, Lancry1StreamDecryptor, ReplayGuard, WsCipherSession,
+    LANCRY1_DEFAULT_CHUNK_SIZE, WS_KIND_BINARY, WS_KIND_TEXT,
 };
-use crate::file_transfer::{default_transfer_dir, FileTransferStore, SharedFileEntry};
-use crate::net_discovery::discover_system_lan_candidates;
-use crate::os_input::{check_input_permissions, PermissionStatus};
-use crate::pairing::{unix_now_ms, unix_now_sec, PairingStore};
+use crate::file_transfer::{default_transfer_dir, FileTransferStore};
+use crate::pairing::{unix_now_ms, PairingStore};
 use crate::peer_hub::{FileShareOrigin, OnlinePeerInfo, PeerBusEvent, PeerHub};
-use crate::qr::render_svg_qr;
 use crate::screen_stream::{
-    check_screen_capture_permission, request_screen_capture_permission, LogicalDisplayRect,
-    ScreenFrame, ScreenQualityPreset, ScreenStreamConfig, ScreenStreamManager,
+    check_screen_capture_permission, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
+    ScreenStreamConfig, ScreenStreamManager,
 };
 
 const INDEX_HTML: &str = include_str!("../../web/dist/index.html");
-const HOST_CONSOLE_HTML: &str = include_str!("./host_console.html");
 const STYLES_CSS: &str = include_str!("../../web/dist/styles.css");
 const MANIFEST_JSON: &str = include_str!("../../web/dist/manifest.webmanifest");
 
+const CRYPTO_NOTICES: &str = include_str!("../../web/dist/vendor/lan-crypto/LICENSES.txt");
+const CRYPTO_MODULE_JS: &str = include_str!("../../web/dist/vendor/lan-crypto/lan_crypto.js");
+const CRYPTO_MODULE_WASM: &[u8] =
+    include_bytes!("../../web/dist/vendor/lan-crypto/lan_crypto_bg.wasm");
+
+const ASSET_BOOTSTRAP_JS: &str = include_str!("../../web/dist/assets/bootstrap.js");
 const ASSET_APP_JS: &str = include_str!("../../web/dist/assets/app.js");
 const ASSET_CRYPTO_JS: &str = include_str!("../../web/dist/assets/protocol/crypto.js");
 const ASSET_FRAMES_JS: &str = include_str!("../../web/dist/assets/protocol/frames.js");
 const ASSET_SESSION_CLIENT_JS: &str =
     include_str!("../../web/dist/assets/protocol/session_client.js");
+const ASSET_SESSION_STORE_JS: &str =
+    include_str!("../../web/dist/assets/protocol/session_store.js");
 const ASSET_REGISTRY_JS: &str = include_str!("../../web/dist/assets/capabilities/registry.js");
 const ASSET_TOUCHPAD_JS: &str = include_str!("../../web/dist/assets/capabilities/touchpad.js");
 const ASSET_KEYBOARD_JS: &str = include_str!("../../web/dist/assets/capabilities/keyboard.js");
@@ -63,8 +71,11 @@ pub struct AppState {
     pub files: FileTransferStore,
     pub peers: PeerHub,
     pub replay_guard: ReplayGuard,
-    pub active_sessions: Mutex<HashMap<String, usize>>,
+    pub epoch: String,
     pub port: u16,
+    console_token: String,
+    pairing_limits: pair::PairingLimits,
+    handshake_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -76,8 +87,9 @@ impl AppState {
         let rect = Arc::new(Mutex::new(None));
         let screen = Arc::new(ScreenStreamManager::new_headless_for_test(rect));
         let test_dir = std::env::temp_dir().join(format!(
-            "lan_control_test_files_{}",
-            std::process::id()
+            "lan_control_test_files_{}_{}",
+            std::process::id(),
+            crate::crypto::hex_encode(&random_bytes::<8>())
         ));
         Self::with_port_screen_and_files(
             pairing,
@@ -108,44 +120,40 @@ impl AppState {
     }
 
     pub fn with_port_screen_and_files(
-        pairing: PairingStore,
+        mut pairing: PairingStore,
         capabilities: CapabilityRegistry,
         sink: Box<dyn InputSink + Send>,
         screen: Arc<ScreenStreamManager>,
         files: FileTransferStore,
         port: u16,
     ) -> Arc<Self> {
+        let peers = PeerHub::with_directory(files.root_dir());
+        pairing.reserve_unpaired_ids(peers.file_grant_participants());
         Arc::new(Self {
             pairing: Mutex::new(pairing),
+            pairing_limits: pair::PairingLimits::new(),
+            handshake_slots: Arc::new(Semaphore::new(4)),
             capabilities,
             sink: Mutex::new(sink),
             screen,
+            peers,
             files,
-            peers: PeerHub::new(),
             replay_guard: ReplayGuard::new(),
-            active_sessions: Mutex::new(HashMap::new()),
+            epoch: crate::crypto::base64url_encode(&random_bytes::<16>()),
+            console_token: crate::crypto::base64url_encode(&random_bytes::<32>()),
             port,
         })
     }
 
     pub fn collect_online_peers(&self) -> Vec<OnlinePeerInfo> {
-        let online_ids: Vec<String> = {
-            let active = self.active_sessions.lock().expect("active_sessions lock");
-            active
-                .iter()
-                .filter(|(_, &count)| count > 0)
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
         let store = self.pairing.lock().expect("pairing lock");
-        let mut peers: Vec<OnlinePeerInfo> = online_ids
+        let mut peers: Vec<OnlinePeerInfo> = store
+            .list_devices()
             .into_iter()
-            .map(|id| {
-                let label = store.device_label(&id).unwrap_or_else(|| id.clone());
-                OnlinePeerInfo {
-                    device_id: id,
-                    device_label: label,
-                }
+            .filter(|d| store.active_connections(&d.device_id) > 0)
+            .map(|d| OnlinePeerInfo {
+                device_id: d.device_id,
+                device_label: d.device_label,
             })
             .collect();
         peers.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -166,7 +174,7 @@ impl AppState {
 }
 
 pub fn is_loopback_peer(addr: SocketAddr) -> bool {
-    addr.ip().is_loopback()
+    addr.ip() == std::net::Ipv4Addr::LOCALHOST || addr.ip() == std::net::Ipv6Addr::LOCALHOST
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -175,8 +183,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/styles.css", get(serve_styles))
         .route("/manifest.webmanifest", get(serve_manifest))
         .route("/assets/{*path}", get(serve_js_asset))
+        .route(
+            "/vendor/lan-crypto/LICENSES.txt",
+            get(async || static_response("text/plain; charset=utf-8", CRYPTO_NOTICES)),
+        )
+        .route(
+            "/vendor/lan-crypto/lan_crypto.js",
+            get(async || {
+                static_response("application/javascript; charset=utf-8", CRYPTO_MODULE_JS)
+            }),
+        )
+        .route(
+            "/vendor/lan-crypto/lan_crypto_bg.wasm",
+            get(async || static_response("application/wasm", CRYPTO_MODULE_WASM)),
+        )
         .route("/api/health", get(api_health))
-        .route("/api/pair", post(api_pair))
+        .route(
+            "/api/pair",
+            post(pair::api_pair).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/session/epoch", get(api_session_epoch))
+        .route(
+            "/api/session/open",
+            post(session::open).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/session/verify", get(api_verify_session))
         .route("/api/peers", get(api_peers_list))
         .route("/api/peers/text", post(api_peers_send_text))
@@ -188,24 +218,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/files/download", post(api_files_download))
         .route("/ws", get(ws_upgrade))
-        // Loopback-only Host Console & management endpoints
-        .route("/host", get(serve_host_console))
-        .route("/api/host/status", get(api_host_status))
-        .route("/api/host/ticket", post(api_host_refresh_ticket))
-        .route("/api/host/revoke", post(api_host_revoke_device))
-        .route(
-            "/api/host/request-screen-permission",
-            post(api_host_request_screen_permission),
-        )
-        .route(
-            "/api/host/files/upload",
-            post(api_host_files_upload).layer(DefaultBodyLimit::disable()),
-        )
-        .route("/api/host/files/reveal", post(api_host_files_reveal))
+        .merge(console::routes(state.clone()))
         .with_state(state)
 }
 
-fn static_response(content_type: &'static str, body: &'static str) -> Response {
+fn static_response(content_type: &'static str, body: impl IntoResponse) -> Response {
     (
         StatusCode::OK,
         [
@@ -231,10 +248,12 @@ async fn serve_manifest() -> Response {
 
 async fn serve_js_asset(Path(path): Path<String>) -> Response {
     let asset = match path.as_str() {
+        "bootstrap.js" => Some(ASSET_BOOTSTRAP_JS),
         "app.js" => Some(ASSET_APP_JS),
         "protocol/crypto.js" => Some(ASSET_CRYPTO_JS),
         "protocol/frames.js" => Some(ASSET_FRAMES_JS),
         "protocol/session_client.js" => Some(ASSET_SESSION_CLIENT_JS),
+        "protocol/session_store.js" => Some(ASSET_SESSION_STORE_JS),
         "capabilities/registry.js" => Some(ASSET_REGISTRY_JS),
         "capabilities/touchpad.js" => Some(ASSET_TOUCHPAD_JS),
         "capabilities/keyboard.js" => Some(ASSET_KEYBOARD_JS),
@@ -253,256 +272,6 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
     }
 }
 
-async fn serve_host_console(ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
-    if !is_loopback_peer(peer) {
-        return (
-            StatusCode::FORBIDDEN,
-            "Host Console is restricted to 127.0.0.1 / ::1",
-        )
-            .into_response();
-    }
-    static_response("text/html; charset=utf-8", HOST_CONSOLE_HTML)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HostNicOption {
-    interface_name: String,
-    ip: String,
-    pairing_url: String,
-    qr_svg: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HostDeviceView {
-    device_id: String,
-    device_label: String,
-    paired_at_sec: u64,
-    online: bool,
-    active_connections: usize,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HostConsoleStatusResponse {
-    ok: bool,
-    port: u16,
-    e2ee_enabled: bool,
-    host_fingerprint: String,
-    ticket_code: String,
-    ticket_expires_at_sec: u64,
-    permissions: PermissionStatus,
-    screen_subscribers: usize,
-    files_dir: String,
-    files: Vec<SharedFileEntry>,
-    nics: Vec<HostNicOption>,
-    devices: Vec<HostDeviceView>,
-}
-
-async fn build_host_status_payload(
-    state: &AppState,
-    force_new_ticket: bool,
-) -> HostConsoleStatusResponse {
-    let now = unix_now_sec();
-    let (ticket, summaries, host_fp, host_pk_b64) = {
-        let mut store = state.pairing.lock().expect("pairing lock");
-        let t = if force_new_ticket {
-            store.issue_random_ticket(now, 1800)
-        } else {
-            store.current_or_issue_ticket(now, 1800)
-        };
-        (
-            t,
-            store.list_devices(),
-            store.host_fingerprint(),
-            store.host_public_key_b64(),
-        )
-    };
-
-    let devices: Vec<HostDeviceView> = {
-        let active_map = state.active_sessions.lock().expect("active_sessions lock");
-        summaries
-            .into_iter()
-            .map(|d| {
-                let count = active_map.get(&d.device_id).copied().unwrap_or(0);
-                HostDeviceView {
-                    device_id: d.device_id,
-                    device_label: d.device_label,
-                    paired_at_sec: d.paired_at_sec,
-                    online: count > 0,
-                    active_connections: count,
-                }
-            })
-            .collect()
-    };
-
-    let candidates = discover_system_lan_candidates();
-    let mut nics: Vec<HostNicOption> = candidates
-        .into_iter()
-        .map(|c| {
-            let ip_str = c.ip.to_string();
-            let url = format!(
-                "http://{}:{}/#ticket={}&pk={}",
-                ip_str, state.port, ticket.code, host_pk_b64
-            );
-            let svg = render_svg_qr(&url).unwrap_or_default();
-            HostNicOption {
-                interface_name: c.interface_name,
-                ip: ip_str,
-                pairing_url: url,
-                qr_svg: svg,
-            }
-        })
-        .collect();
-
-    if nics.is_empty() {
-        let url = format!(
-            "http://127.0.0.1:{}/#ticket={}&pk={}",
-            state.port, ticket.code, host_pk_b64
-        );
-        let svg = render_svg_qr(&url).unwrap_or_default();
-        nics.push(HostNicOption {
-            interface_name: "lo0".to_string(),
-            ip: "127.0.0.1".to_string(),
-            pairing_url: url,
-            qr_svg: svg,
-        });
-    }
-
-    let files = state.files.list_files().await.unwrap_or_default();
-    let files_dir = state.files.root_dir().display().to_string();
-
-    HostConsoleStatusResponse {
-        ok: true,
-        port: state.port,
-        e2ee_enabled: true,
-        host_fingerprint: host_fp,
-        ticket_code: ticket.code,
-        ticket_expires_at_sec: ticket.expires_at_sec,
-        permissions: check_input_permissions(),
-        screen_subscribers: state.screen.subscriber_count(),
-        files_dir,
-        files,
-        nics,
-        devices,
-    }
-}
-
-async fn api_host_status(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if !is_loopback_peer(peer) {
-        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
-    }
-    Json(build_host_status_payload(&state, false).await).into_response()
-}
-
-async fn api_host_refresh_ticket(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if !is_loopback_peer(peer) {
-        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
-    }
-    Json(build_host_status_payload(&state, true).await).into_response()
-}
-
-async fn api_host_request_screen_permission(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if !is_loopback_peer(peer) {
-        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
-    }
-    let _ = request_screen_capture_permission();
-    Json(build_host_status_payload(&state, false).await).into_response()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RevokeDeviceRequest {
-    device_id: String,
-}
-
-async fn api_host_revoke_device(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<RevokeDeviceRequest>,
-) -> Response {
-    if !is_loopback_peer(peer) {
-        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
-    }
-    {
-        let mut store = state.pairing.lock().expect("pairing lock");
-        store.revoke_device(&req.device_id);
-    }
-    state
-        .peers
-        .notify_peers_updated(state.collect_online_peers());
-    Json(build_host_status_payload(&state, false).await).into_response()
-}
-
-async fn api_host_files_upload(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<HashMap<String, String>>,
-    body: Body,
-) -> Response {
-    if !is_loopback_peer(peer) {
-        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
-    }
-    let raw_name = params.get("name").cloned().unwrap_or_default();
-    match state.files.save_stream(&raw_name, body.into_data_stream()).await {
-        Ok(entry) => {
-            state.peers.record_and_announce_file(
-                entry.clone(),
-                FileShareOrigin {
-                    from_device_id: "host".to_string(),
-                    from_label: "💻 电脑端".to_string(),
-                    target_device_id: None,
-                    target_label: None,
-                },
-            );
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "file": entry })),
-            )
-                .into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": err.as_code() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_host_files_reveal(
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    if !is_loopback_peer(peer) {
-        return (StatusCode::FORBIDDEN, "loopback_only").into_response();
-    }
-    let dir = state.files.root_dir().to_path_buf();
-    let _ = std::fs::create_dir_all(&dir);
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(&dir).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
-    }
-    Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })).into_response()
-}
-
 // ============================================================================
 // E2EE Authenticated & Encrypted Mobile HTTP Helpers
 // ============================================================================
@@ -510,6 +279,8 @@ async fn api_host_files_reveal(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HttpAuthClaim {
+    #[serde(default)]
+    epoch: String,
     ts_ms: u64,
     method: String,
     path: String,
@@ -523,8 +294,31 @@ pub struct SealedEnvelope {
 struct AuthenticatedDeviceContext {
     device_id: String,
     device_label: String,
-    http_key: [u8; 32],
+    exchange_key: Zeroizing<[u8; 32]>,
+    revoked: watch::Receiver<()>,
     host_fingerprint: String,
+}
+
+type AuthFailure = (StatusCode, &'static str);
+const UNTRUSTED: AuthFailure = (StatusCode::UNAUTHORIZED, "untrusted_session");
+
+fn check_freshness(
+    state: &AppState,
+    device_id: &str,
+    epoch: &str,
+    nonce: [u8; 12],
+    ts_ms: u64,
+) -> Result<(), AuthFailure> {
+    if epoch != state.epoch {
+        return Err((StatusCode::CONFLICT, "host_epoch_changed"));
+    }
+    state
+        .replay_guard
+        .verify_fresh_and_record(device_id, nonce, ts_ms, unix_now_ms())
+        .map_err(|e| match e {
+            CryptoError::ReplayCacheFull => (StatusCode::TOO_MANY_REQUESTS, e.as_code()),
+            _ => (StatusCode::CONFLICT, e.as_code()),
+        })
 }
 
 fn authenticate_http_request(
@@ -532,36 +326,49 @@ fn authenticate_http_request(
     headers: &HeaderMap,
     expected_method: &str,
     expected_path: &str,
-) -> Option<AuthenticatedDeviceContext> {
-    let device_id = headers.get("x-lan-device")?.to_str().ok()?.trim();
-    let auth_b64 = headers.get("x-lan-auth")?.to_str().ok()?.trim();
-    if device_id.is_empty() || auth_b64.is_empty() {
-        return None;
-    }
-
-    let (device_label, master_key, host_fingerprint) = {
-        let store = state.pairing.lock().expect("pairing lock");
-        let dev = store.get_trusted_device(device_id)?;
-        let mk = dev.master_key_bytes()?;
-        (dev.device_label.clone(), mk, store.host_fingerprint())
+) -> Result<AuthenticatedDeviceContext, AuthFailure> {
+    let read = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(UNTRUSTED)
     };
-
-    let http_key = derive_subkey(&master_key, b"", "lan-http-v1");
-    let aad = format!("http-auth-v1|{device_id}");
-    let (nonce, plain) = open_b64_token(&http_key, aad.as_bytes(), auth_b64).ok()?;
-    let claim: HttpAuthClaim = serde_json::from_slice(&plain).ok()?;
+    let device_id = read("x-lan-device")?;
+    let auth_b64 = read("x-lan-auth")?;
+    let sid = read("x-lan-session")?;
+    let (device_label, http_key, host_fingerprint, revoked) = {
+        let store = state.pairing.lock().expect("pairing lock");
+        let dev = store.get_trusted_device(device_id).ok_or(UNTRUSTED)?;
+        let (keys, revoked) = store.session_access(device_id, sid).ok_or(UNTRUSTED)?;
+        (
+            dev.device_label.clone(),
+            Zeroizing::new(*keys.http_key()),
+            store.host_fingerprint(),
+            revoked,
+        )
+    };
+    let aad = format!("http-auth-v3|{device_id}|{sid}");
+    let (nonce, plain) =
+        open_b64_token(&http_key, aad.as_bytes(), auth_b64).map_err(|_| UNTRUSTED)?;
+    let claim: HttpAuthClaim = serde_json::from_slice(&plain).map_err(|_| UNTRUSTED)?;
     if claim.method != expected_method || claim.path != expected_path {
-        return None;
+        return Err(UNTRUSTED);
     }
-    state
-        .replay_guard
-        .verify_fresh_and_record(device_id, nonce, claim.ts_ms, unix_now_ms())
-        .ok()?;
+    check_freshness(state, device_id, &claim.epoch, nonce, claim.ts_ms)?;
 
-    Some(AuthenticatedDeviceContext {
-        device_id: device_id.to_string(),
+    // The authenticated header includes the unique request nonce, boot epoch,
+    // timestamp, method and path. Both directions use this exchange only.
+    let exchange_key = Zeroizing::new(http_exchange_key(&http_key, auth_b64));
+    if revoked.has_changed().is_err() {
+        return Err(UNTRUSTED);
+    }
+    Ok(AuthenticatedDeviceContext {
+        revoked,
+        device_id: device_id.to_owned(),
         device_label,
-        http_key,
+        exchange_key,
         host_fingerprint,
     })
 }
@@ -571,8 +378,8 @@ fn open_sealed_http_json<T: DeserializeOwned>(
     path: &str,
     env: &SealedEnvelope,
 ) -> Result<T, CryptoError> {
-    let aad = format!("http-req-v1|{}|{path}", ctx.device_id);
-    let (_nonce, plain) = open_b64_token(&ctx.http_key, aad.as_bytes(), &env.sealed)?;
+    let aad = format!("http-req-v2|{}|{path}", ctx.device_id);
+    let (_nonce, plain) = open_b64_token(&ctx.exchange_key, aad.as_bytes(), &env.sealed)?;
     serde_json::from_slice(&plain).map_err(|_| CryptoError::InvalidEncoding)
 }
 
@@ -582,16 +389,20 @@ fn seal_http_json_response<T: Serialize>(
     path: &str,
     payload: &T,
 ) -> Response {
+    if ctx.revoked.has_changed().is_err() {
+        return UNTRUSTED.into_response();
+    }
     let plain = serde_json::to_vec(payload).expect("serialize response");
-    let aad = format!("http-resp-v1|{}|{path}", ctx.device_id);
-    let sealed = seal_b64_token(&ctx.http_key, aad.as_bytes(), &plain);
+    let aad = format!("http-resp-v2|{}|{path}", ctx.device_id);
+    let sealed = seal_b64_token(&ctx.exchange_key, aad.as_bytes(), &plain);
     (status, Json(SealedEnvelope { sealed })).into_response()
 }
 
 async fn api_peers_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let path = "/api/peers";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "GET", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "GET", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let peers = state.collect_online_peers();
     seal_http_json_response(
@@ -618,18 +429,24 @@ async fn api_device_rename(
     Json(env): Json<SealedEnvelope>,
 ) -> Response {
     let path = "/api/device/rename";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "POST", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "POST", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let Ok(req) = open_sealed_http_json::<RenameDeviceRequest>(&ctx, path, &env) else {
         return (StatusCode::BAD_REQUEST, "decryption_failed").into_response();
     };
     let updated = {
         let mut store = state.pairing.lock().expect("pairing lock");
+        if ctx.revoked.has_changed().is_err() {
+            return UNTRUSTED.into_response();
+        }
         store.rename_device(&ctx.device_id, &req.label)
     };
-    let Some(new_label) = updated else {
-        return (StatusCode::BAD_REQUEST, "invalid_label").into_response();
+    let new_label = match updated {
+        Ok(Some(label)) => label,
+        Ok(None) => return (StatusCode::BAD_REQUEST, "invalid_label").into_response(),
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "state_save_failed").into_response(),
     };
     state
         .peers
@@ -648,8 +465,7 @@ async fn api_device_rename(
 
 #[derive(Deserialize)]
 struct SendPeerTextRequest {
-    #[serde(default)]
-    target: Option<String>,
+    target: String,
     text: String,
 }
 
@@ -659,8 +475,9 @@ async fn api_peers_send_text(
     Json(env): Json<SealedEnvelope>,
 ) -> Response {
     let path = "/api/peers/text";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "POST", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "POST", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let Ok(req) = open_sealed_http_json::<SendPeerTextRequest>(&ctx, path, &env) else {
         return (StatusCode::BAD_REQUEST, "decryption_failed").into_response();
@@ -668,19 +485,40 @@ async fn api_peers_send_text(
     if req.text.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "empty_text").into_response();
     }
+    if ctx.revoked.has_changed().is_err() {
+        return UNTRUSTED.into_response();
+    }
+    if req.target != "all"
+        && (req.target == "host"
+            || req.target == ctx.device_id
+            || state
+                .pairing
+                .lock()
+                .expect("pairing lock")
+                .active_connections(&req.target)
+                == 0)
+    {
+        return (StatusCode::BAD_REQUEST, "invalid_recipient").into_response();
+    }
     state.peers.send_peer_text(
         ctx.device_id.clone(),
         ctx.device_label.clone(),
-        req.target,
+        Some(req.target),
         req.text,
     );
-    seal_http_json_response(StatusCode::OK, &ctx, path, &serde_json::json!({ "ok": true }))
+    seal_http_json_response(
+        StatusCode::OK,
+        &ctx,
+        path,
+        &serde_json::json!({ "ok": true }),
+    )
 }
 
 async fn api_files_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let path = "/api/files/list";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "GET", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "GET", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let raw_files = state.files.list_files().await.unwrap_or_default();
     let files = state
@@ -697,8 +535,7 @@ async fn api_files_list(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 #[derive(Deserialize)]
 struct EncryptedUploadMeta {
     name: String,
-    #[serde(default)]
-    target: Option<String>,
+    target: String,
 }
 
 async fn api_files_upload(
@@ -708,15 +545,16 @@ async fn api_files_upload(
     body: Body,
 ) -> Response {
     let path = "/api/files/upload";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "POST", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "POST", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let Some(meta_b64) = params.get("meta") else {
         return (StatusCode::BAD_REQUEST, "missing_encrypted_meta").into_response();
     };
-    let meta_aad = format!("file-upload-meta-v1|{}", ctx.device_id);
+    let meta_aad = format!("file-upload-meta-v2|{}", ctx.device_id);
     let Ok((_meta_nonce, meta_plain)) =
-        open_b64_token(&ctx.http_key, meta_aad.as_bytes(), meta_b64)
+        open_b64_token(&ctx.exchange_key, meta_aad.as_bytes(), meta_b64)
     else {
         return (StatusCode::BAD_REQUEST, "invalid_encrypted_meta").into_response();
     };
@@ -724,20 +562,22 @@ async fn api_files_upload(
         return (StatusCode::BAD_REQUEST, "malformed_upload_meta").into_response();
     };
 
-    let target_param = upload_meta
-        .target
-        .filter(|t| !t.is_empty() && t != "all");
-    let target_label = target_param.as_deref().and_then(|tid| {
-        if tid == "host" {
-            Some("💻 电脑端".to_string())
-        } else {
+    // Only the explicit "all" destination grants access to every phone.
+    let (target_param, target_label) = match upload_meta.target.as_str() {
+        "all" => (None, None),
+        "host" => (Some(upload_meta.target), Some("💻 电脑端".to_string())),
+        id => {
             let store = state.pairing.lock().expect("pairing lock");
-            store.device_label(tid)
+            let Some(label) = store.device_label(id) else {
+                return (StatusCode::BAD_REQUEST, "invalid_recipient").into_response();
+            };
+            (Some(upload_meta.target), Some(label))
         }
-    });
+    };
 
     let raw_stream = body.into_data_stream();
-    let decryptor = Lancry1StreamDecryptor::new(ctx.http_key, ctx.device_id.clone());
+    let upload_key = derive_subkey(&ctx.exchange_key, meta_b64.as_bytes(), "lan-file-upload-v2");
+    let decryptor = Lancry1StreamDecryptor::new(upload_key, ctx.device_id.clone());
     let decrypted_stream = futures_util::stream::unfold(
         (raw_stream, decryptor, VecDeque::<Bytes>::new(), false),
         |(mut net_stream, mut dec, mut pending, mut done)| async move {
@@ -765,10 +605,7 @@ async fn api_files_upload(
                     },
                     Some(Err(net_err)) => {
                         done = true;
-                        return Some((
-                            Err(net_err.to_string()),
-                            (net_stream, dec, pending, done),
-                        ));
+                        return Some((Err(net_err.to_string()), (net_stream, dec, pending, done)));
                     }
                     None => {
                         done = true;
@@ -785,21 +622,36 @@ async fn api_files_upload(
         },
     );
 
-    match state
-        .files
-        .save_stream(&upload_meta.name, Box::pin(decrypted_stream))
-        .await
-    {
+    let mut revoked = ctx.revoked.clone();
+    let saved = tokio::select! {
+        biased;
+        _ = revoked.changed() => return UNTRUSTED.into_response(),
+        result = state.files.save_stream(&upload_meta.name, Box::pin(decrypted_stream)) => result,
+    };
+    match saved {
         Ok(entry) => {
-            state.peers.record_and_announce_file(
-                entry.clone(),
-                FileShareOrigin {
-                    from_device_id: ctx.device_id.clone(),
-                    from_label: ctx.device_label.clone(),
-                    target_device_id: target_param,
-                    target_label,
-                },
-            );
+            if revoked.has_changed().is_err() {
+                return UNTRUSTED.into_response();
+            }
+            if state
+                .peers
+                .record_and_announce_file(
+                    entry.clone(),
+                    FileShareOrigin {
+                        from_device_id: ctx.device_id.clone(),
+                        from_label: ctx.device_label.clone(),
+                        target_device_id: target_param,
+                        target_label,
+                    },
+                )
+                .is_err()
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "file_permissions_unavailable",
+                )
+                    .into_response();
+            }
             seal_http_json_response(
                 StatusCode::OK,
                 &ctx,
@@ -826,26 +678,45 @@ async fn api_files_download(
     Json(env): Json<SealedEnvelope>,
 ) -> Response {
     let path = "/api/files/download";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "POST", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "POST", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     let Ok(req) = open_sealed_http_json::<EncryptedDownloadRequest>(&ctx, path, &env) else {
         return (StatusCode::BAD_REQUEST, "decryption_failed").into_response();
     };
 
-    let (safe_name, _file_len, file) = match state.files.open_for_download(&req.name).await {
-        Ok(v) => v,
-        Err(err) => return (StatusCode::NOT_FOUND, err.as_code()).into_response(),
+    let missing = || (StatusCode::NOT_FOUND, "file_not_found").into_response();
+    if !state
+        .peers
+        .can_device_access_file(&req.name, &ctx.device_id)
+    {
+        return missing();
+    }
+    let Ok((safe_name, _, file)) = state.files.open_for_download(&req.name).await else {
+        return missing();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return missing();
     };
     if !state
         .peers
-        .can_device_access_file(&safe_name, &ctx.device_id)
+        .permits_open_file(&safe_name, &ctx.device_id, &meta)
     {
-        return (StatusCode::FORBIDDEN, "access_denied_for_device").into_response();
+        return missing();
     }
 
     let stream_salt = random_bytes::<16>();
-    let stream_key = derive_lancry1_key(&ctx.http_key, &stream_salt, &ctx.device_id);
+    let download_key = Zeroizing::new(derive_subkey(
+        &ctx.exchange_key,
+        req.name.as_bytes(),
+        "lan-file-download-v2",
+    ));
+    let stream_key = Zeroizing::new(derive_lancry1_key(
+        &download_key,
+        &stream_salt,
+        &ctx.device_id,
+    ));
 
     let encrypted_stream = futures_util::stream::unfold(
         (file, stream_key, stream_salt, 0u64, 0u8),
@@ -884,6 +755,10 @@ async fn api_files_download(
         },
     );
 
+    let mut revoked = ctx.revoked;
+    let encrypted_stream = encrypted_stream.take_until(async move {
+        let _ = revoked.changed().await;
+    });
     let mut resp = Response::new(Body::from_stream(encrypted_stream));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
@@ -893,99 +768,35 @@ async fn api_files_download(
     resp
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct HealthResponse {
-    ok: bool,
-    e2ee: bool,
-    capabilities: Vec<&'static str>,
-    permissions: PermissionStatus,
+async fn api_health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true, "e2ee": true }))
 }
 
-async fn api_health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        ok: true,
-        e2ee: true,
-        capabilities: state.capabilities.registered_names(),
-        permissions: check_input_permissions(),
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EncryptedPairRequest {
-    device_id: String,
-    client_pub_key: String,
-    sealed: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct EncryptedPairResponse {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sealed: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'static str>,
-}
-
-async fn api_pair(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<EncryptedPairRequest>,
-) -> (StatusCode, Json<EncryptedPairResponse>) {
-    let now = unix_now_sec();
-    let result = {
-        let mut store = state.pairing.lock().expect("pairing lock");
-        let host_fp = store.host_fingerprint();
-        let res = store.redeem_encrypted_pair_request(
-            &req.device_id,
-            &req.client_pub_key,
-            &req.sealed,
-            now,
-        );
-        if res.is_ok() {
-            // Immediately pre-issue a fresh ticket so Phone #2 / #3 can scan right away
-            let _ = store.current_or_issue_ticket(now, 1800);
-        }
-        res.map(|(trusted, master_key)| (trusted, master_key, host_fp))
-    };
-
-    match result {
-        Ok((trusted, master_key, host_fp)) => {
-            let pair_s2c = derive_subkey(&master_key, b"", "lan-pair-s2c-v1");
-            let inner = serde_json::json!({
-                "deviceId": trusted.device_id,
-                "deviceLabel": trusted.device_label,
-                "hostFingerprint": host_fp,
-                "capabilities": state.capabilities.registered_names(),
-            });
-            let plain = serde_json::to_vec(&inner).expect("pair resp json");
-            let aad = format!("pair-resp-v1|{}", trusted.device_id);
-            let sealed = seal_b64_token(&pair_s2c, aad.as_bytes(), &plain);
-            (
-                StatusCode::OK,
-                Json(EncryptedPairResponse {
-                    ok: true,
-                    sealed: Some(sealed),
-                    error: None,
-                }),
-            )
-        }
-        Err(err) => (
-            StatusCode::UNAUTHORIZED,
-            Json(EncryptedPairResponse {
-                ok: false,
-                sealed: None,
-                error: Some(err.as_code()),
-            }),
-        ),
-    }
+async fn api_session_epoch(State(state): State<Arc<AppState>>) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], state.epoch.clone()).into_response()
 }
 
 async fn api_verify_session(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    // A still-open v2 page treats 401 as revocation and deletes the stored
+    // pairing before the user can refresh. Never accept a legacy token.
+    if !headers.contains_key("x-lan-session")
+        && headers.contains_key("x-lan-device")
+        && headers.contains_key("x-lan-auth")
+    {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            [
+                (header::UPGRADE, "lan-control/3"),
+                (header::CONNECTION, "Upgrade"),
+            ],
+            "reload_required",
+        )
+            .into_response();
+    }
     let path = "/api/session/verify";
-    let Some(ctx) = authenticate_http_request(&state, &headers, "GET", path) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let ctx = match authenticate_http_request(&state, &headers, "GET", path) {
+        Ok(ctx) => ctx,
+        Err(err) => return err.into_response(),
     };
     seal_http_json_response(
         StatusCode::OK,
@@ -1004,6 +815,7 @@ async fn api_verify_session(State(state): State<Arc<AppState>>, headers: HeaderM
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WsHandshakeAuthClaim {
+    epoch: String,
     ts_ms: u64,
     conn_salt: String,
 }
@@ -1019,30 +831,26 @@ async fn ws_upgrade(
         return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
     }
 
-    let master_key = {
+    let Some(sid) = params.get("sid") else {
+        return UNTRUSTED.into_response();
+    };
+    let (ws_key, revoked) = {
         let store = state.pairing.lock().expect("pairing lock");
-        store
-            .get_trusted_device(&device_id)
-            .and_then(|d| d.master_key_bytes())
+        let Some((keys, revoked)) = store.session_access(&device_id, sid) else {
+            return UNTRUSTED.into_response();
+        };
+        (Zeroizing::new(*keys.ws_key()), revoked)
     };
-    let Some(master_key) = master_key else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
-    };
-
-    let http_key = derive_subkey(&master_key, b"", "lan-http-v1");
-    let aad = format!("ws-auth-v1|{device_id}");
-    let Ok((nonce, plain)) = open_b64_token(&http_key, aad.as_bytes(), &auth_b64) else {
-        return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
+    let auth_key = Zeroizing::new(ws_auth_key(&ws_key));
+    let aad = format!("ws-auth-v3|{device_id}|{sid}");
+    let Ok((nonce, plain)) = open_b64_token(&auth_key, aad.as_bytes(), &auth_b64) else {
+        return UNTRUSTED.into_response();
     };
     let Ok(claim) = serde_json::from_slice::<WsHandshakeAuthClaim>(&plain) else {
         return (StatusCode::UNAUTHORIZED, "untrusted_session").into_response();
     };
-    if state
-        .replay_guard
-        .verify_fresh_and_record(&device_id, nonce, claim.ts_ms, unix_now_ms())
-        .is_err()
-    {
-        return (StatusCode::UNAUTHORIZED, "replayed_ws_handshake").into_response();
+    if let Err(err) = check_freshness(&state, &device_id, &claim.epoch, nonce, claim.ts_ms) {
+        return err.into_response();
     }
     let Ok(salt_vec) = base64url_decode(&claim.conn_salt) else {
         return (StatusCode::UNAUTHORIZED, "invalid_conn_salt").into_response();
@@ -1051,11 +859,26 @@ async fn ws_upgrade(
         return (StatusCode::UNAUTHORIZED, "invalid_conn_salt").into_response();
     };
 
-    let cipher = WsCipherSession::new_host(&master_key, &conn_salt);
+    if !state
+        .pairing
+        .lock()
+        .expect("pairing lock")
+        .claim_control(&device_id, sid)
+    {
+        return UNTRUSTED.into_response();
+    }
+    let presence = PresenceGuard {
+        state: state.clone(),
+        device: device_id.clone(),
+        sid: sid.clone(),
+    };
+    let cipher = WsCipherSession::new_host(&ws_key, &conn_salt);
 
     ws.max_message_size(32 * 1024 * 1024)
         .max_frame_size(32 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_control_session(socket, device_id, cipher, state))
+        .on_upgrade(move |socket| {
+            handle_control_session(socket, device_id, cipher, state, revoked, presence)
+        })
 }
 
 #[derive(Deserialize)]
@@ -1083,39 +906,20 @@ fn format_capability_error(err: CapabilityError) -> String {
     }
 }
 
-struct ActiveSessionGuard {
+// Also released if the WebSocket upgrade itself fails.
+struct PresenceGuard {
     state: Arc<AppState>,
-    device_id: String,
+    device: String,
+    sid: String,
 }
 
-impl ActiveSessionGuard {
-    fn new(state: Arc<AppState>, device_id: String) -> Self {
-        {
-            let mut active = state.active_sessions.lock().expect("active_sessions lock");
-            *active.entry(device_id.clone()).or_insert(0) += 1;
-        }
-        state
-            .peers
-            .notify_peers_updated(state.collect_online_peers());
-        Self { state, device_id }
-    }
-}
-
-impl Drop for ActiveSessionGuard {
+impl Drop for PresenceGuard {
     fn drop(&mut self) {
-        {
-            let mut active = self
-                .state
-                .active_sessions
-                .lock()
-                .expect("active_sessions lock");
-            if let Some(count) = active.get_mut(&self.device_id) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    active.remove(&self.device_id);
-                }
-            }
-        }
+        self.state
+            .pairing
+            .lock()
+            .expect("pairing lock")
+            .remove_session(&self.device, &self.sid, false);
         self.state
             .peers
             .notify_peers_updated(self.state.collect_online_peers());
@@ -1197,13 +1001,19 @@ async fn wait_for_next_screen_frame(
 }
 
 async fn send_encrypted_ws(
+    revoked: &mut watch::Receiver<()>,
     socket: &mut WebSocket,
     cipher: &mut WsCipherSession,
     kind: u8,
     payload: &[u8],
 ) -> bool {
     let wire = cipher.seal_frame(kind, payload);
-    socket.send(Message::Binary(wire.into())).await.is_ok()
+    tokio::select! {
+        biased;
+        _ = revoked.changed() => false,
+        result = tokio::time::timeout(std::time::Duration::from_secs(30),
+            socket.send(Message::Binary(wire.into()))) => matches!(result, Ok(Ok(()))),
+    }
 }
 
 async fn handle_control_session(
@@ -1211,9 +1021,13 @@ async fn handle_control_session(
     device_id: String,
     mut cipher: WsCipherSession,
     state: Arc<AppState>,
+    mut revoked: watch::Receiver<()>,
+    _presence: PresenceGuard,
 ) {
+    state
+        .peers
+        .notify_peers_updated(state.collect_online_peers());
     let mut peer_rx = state.peers.subscribe();
-    let _session_guard = ActiveSessionGuard::new(state.clone(), device_id.clone());
     let mut screen_guard = ScreenSubGuard::new(state.screen.clone());
     let mut screen_rx: Option<watch::Receiver<Option<Arc<ScreenFrame>>>> = None;
 
@@ -1221,29 +1035,34 @@ async fn handle_control_session(
     if let Ok(init_peers) = serde_json::to_string(&PeerBusEvent::PeersUpdated {
         peers: state.collect_online_peers(),
     }) {
-        if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_TEXT, init_peers.as_bytes()).await {
+        if !send_encrypted_ws(
+            &mut revoked,
+            &mut socket,
+            &mut cipher,
+            WS_KIND_TEXT,
+            init_peers.as_bytes(),
+        )
+        .await
+        {
             return;
         }
     }
 
+    // Sleeping phones can lose connectivity without a TCP close. Reconnect
+    // with a fresh handshake after 90 seconds without authenticated input.
+    const IDLE: std::time::Duration = std::time::Duration::from_secs(90);
+    let idle = tokio::time::sleep(IDLE);
+    tokio::pin!(idle);
     loop {
         tokio::select! {
+            _ = &mut idle => break,
+            _ = revoked.changed() => break,
             maybe_msg = socket.recv() => {
                 let Some(Ok(msg)) = maybe_msg else {
                     break;
                 };
 
-                let still_trusted = {
-                    let store = state.pairing.lock().expect("pairing lock");
-                    store
-                        .get_trusted_device(&device_id)
-                        .and_then(|d| d.master_key_bytes())
-                        .is_some()
-                };
-                if !still_trusted {
-                    let _ = socket.send(Message::Close(None)).await;
-                    break;
-                }
+                if revoked.has_changed().is_err() { break; }
 
                 match msg {
                     Message::Binary(wire_bytes) => {
@@ -1253,8 +1072,10 @@ async fn handle_control_session(
                             break;
                         };
 
+                        idle.as_mut().reset(tokio::time::Instant::now() + IDLE);
                         if kind == WS_KIND_BINARY {
                             let mut sink = state.sink.lock().expect("sink lock");
+                            if revoked.has_changed().is_err() { break; }
                             let _ = state.capabilities.handle_pointer_bytes(&plain, &mut **sink);
                         } else if kind == WS_KIND_TEXT {
                             let Ok(text) = std::str::from_utf8(&plain) else {
@@ -1263,7 +1084,7 @@ async fn handle_control_session(
                             match serde_json::from_str::<IncomingTextEnvelope>(text) {
                                 Ok(IncomingTextEnvelope::Ping { r#type, ts }) if r#type == "ping" => {
                                     let pong = serde_json::json!({ "type": "pong", "ts": ts }).to_string();
-                                    if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_TEXT, pong.as_bytes()).await {
+                                    if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_TEXT, pong.as_bytes()).await {
                                         break;
                                     }
                                 }
@@ -1294,12 +1115,12 @@ async fn handle_control_session(
                                             error: None,
                                         };
                                         if let Ok(json) = serde_json::to_string(&ack) {
-                                            if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_TEXT, json.as_bytes()).await {
+                                            if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_TEXT, json.as_bytes()).await {
                                                 break;
                                             }
                                         }
                                         if let Some(frame) = initial_frame {
-                                            if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
+                                            if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
                                                 break;
                                             }
                                         }
@@ -1308,6 +1129,7 @@ async fn handle_control_session(
 
                                     let dispatch_res = {
                                         let mut sink = state.sink.lock().expect("sink lock");
+                                        if revoked.has_changed().is_err() { break; }
                                         state.capabilities.dispatch(&cmd, &mut **sink)
                                     };
                                     let ack = match dispatch_res {
@@ -1325,7 +1147,7 @@ async fn handle_control_session(
                                         },
                                     };
                                     if let Ok(json) = serde_json::to_string(&ack) {
-                                        if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_TEXT, json.as_bytes()).await {
+                                        if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_TEXT, json.as_bytes()).await {
                                             break;
                                         }
                                     }
@@ -1336,7 +1158,7 @@ async fn handle_control_session(
                                         "error": "malformed_text_frame"
                                     })
                                     .to_string();
-                                    let _ = send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_TEXT, err_msg.as_bytes()).await;
+                                    let _ = send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_TEXT, err_msg.as_bytes()).await;
                                 }
                             }
                         }
@@ -1351,19 +1173,27 @@ async fn handle_control_session(
                 }
             }
             Some(frame) = wait_for_next_screen_frame(&mut screen_rx) => {
-                if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
+                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
                     break;
                 }
             }
             Ok(peer_ev) = peer_rx.recv() => {
                 if peer_ev.should_deliver_to(&device_id) {
                     if let Ok(json) = serde_json::to_string(&peer_ev) {
-                        if !send_encrypted_ws(&mut socket, &mut cipher, WS_KIND_TEXT, json.as_bytes()).await {
+                        if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_TEXT, json.as_bytes()).await {
                             break;
                         }
                     }
                 }
             }
         }
+    }
+    if revoked.has_changed().is_err() {
+        drop(screen_guard);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            socket.send(Message::Close(None)),
+        )
+        .await;
     }
 }

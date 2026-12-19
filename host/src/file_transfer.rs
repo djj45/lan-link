@@ -73,7 +73,7 @@ fn split_stem_and_ext(name: &str) -> (&str, Option<&str>) {
 /// Resolves a non-colliding destination path inside `dir` (e.g. `photo.jpg` -> `photo (1).jpg`).
 pub fn resolve_unique_dest_path(dir: &Path, safe_name: &str) -> PathBuf {
     let initial = dir.join(safe_name);
-    if !initial.exists() {
+    if std::fs::symlink_metadata(&initial).is_err() {
         return initial;
     }
     let (stem, ext) = split_stem_and_ext(safe_name);
@@ -83,11 +83,14 @@ pub fn resolve_unique_dest_path(dir: &Path, safe_name: &str) -> PathBuf {
             None => format!("{stem} ({idx})"),
         };
         let candidate = dir.join(candidate_name);
-        if !candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
-    dir.join(format!("{stem}_{}", crate::pairing::unix_now_sec()))
+    dir.join(format!(
+        "{stem}_{}",
+        crate::crypto::hex_encode(&crate::crypto::random_bytes::<8>())
+    ))
 }
 
 pub fn default_transfer_dir() -> PathBuf {
@@ -136,66 +139,43 @@ impl FileTransferStore {
             .await
             .map_err(|e| FileTransferError::Io(e.to_string()))?;
 
-        let final_path = resolve_unique_dest_path(&self.root_dir, &safe_name);
-        let final_name = final_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&safe_name)
-            .to_string();
-
-        let part_name = format!(
-            ".uploading_{}_{}.part",
-            std::process::id(),
-            crate::pairing::unix_now_sec()
-        );
-        let temp_path = self.root_dir.join(part_name);
-
-        let mut file = tokio::fs::File::create(&temp_path)
-            .await
+        let (temp, handle) = crate::storage::StagedFile::create(&self.root_dir)
             .map_err(|e| FileTransferError::Io(e.to_string()))?;
+        let mut file = tokio::fs::File::from_std(handle);
 
         let mut total_bytes: u64 = 0;
         while let Some(chunk_res) = stream.next().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = tokio::fs::remove_file(&temp_path).await;
-                    return Err(FileTransferError::Io(err.to_string()));
-                }
-            };
+            let chunk = chunk_res.map_err(|e| FileTransferError::Io(e.to_string()))?;
             let bytes = chunk.as_ref();
             total_bytes = total_bytes.saturating_add(bytes.len() as u64);
             if total_bytes > MAX_UPLOAD_BYTES {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return Err(FileTransferError::PayloadTooLarge);
             }
             if let Err(err) = file.write_all(bytes).await {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return Err(FileTransferError::Io(err.to_string()));
             }
         }
 
         if let Err(err) = file.flush().await {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(FileTransferError::Io(err.to_string()));
         }
         drop(file);
 
-        // Re-check destination uniqueness right before atomic rename in case of concurrent uploads
-        let target_path = if final_path.exists() {
-            resolve_unique_dest_path(&self.root_dir, &final_name)
-        } else {
-            final_path
+        // A hard link publishes the completed file without replacing a concurrent
+        // upload. The staging name is removed by StagedFile on every return path.
+        let target_path = loop {
+            let dest = resolve_unique_dest_path(&self.root_dir, &safe_name);
+            match tokio::fs::hard_link(&temp.0, &dest).await {
+                Ok(()) => break dest,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(FileTransferError::Io(e.to_string())),
+            }
         };
         let saved_name = target_path
             .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&final_name)
-            .to_string();
-
-        tokio::fs::rename(&temp_path, &target_path)
-            .await
-            .map_err(|e| FileTransferError::Io(e.to_string()))?;
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
 
         Ok(SharedFileEntry {
             name: saved_name,
@@ -242,7 +222,11 @@ impl FileTransferStore {
         }
 
         // Most recently modified files first
-        items.sort_by(|a, b| b.modified_sec.cmp(&a.modified_sec).then_with(|| a.name.cmp(&b.name)));
+        items.sort_by(|a, b| {
+            b.modified_sec
+                .cmp(&a.modified_sec)
+                .then_with(|| a.name.cmp(&b.name))
+        });
         Ok(items)
     }
 
@@ -255,7 +239,7 @@ impl FileTransferStore {
             return Err(FileTransferError::InvalidFileName);
         }
         let path = self.root_dir.join(&safe_name);
-        let meta = tokio::fs::metadata(&path)
+        let meta = tokio::fs::symlink_metadata(&path)
             .await
             .map_err(|_| FileTransferError::FileNotFound)?;
         if !meta.is_file() {

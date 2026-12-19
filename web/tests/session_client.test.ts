@@ -1,8 +1,8 @@
 import test from "node:test";
+import { session as active, http, ws } from "./support/session.ts";
 import assert from "node:assert/strict";
 
 import {
-  base64urlEncode,
   openB64Token,
   utf8Decode,
   utf8Encode,
@@ -18,7 +18,6 @@ import {
   detectMobileDeviceLabel,
   extractPairingFromHash,
   extractTicketFromHash,
-  type StoredSession,
 } from "../src/protocol/session_client.ts";
 
 test("extracts single-use Pairing Ticket and Host X25519 Public Key from URL hash fragment", () => {
@@ -38,20 +37,15 @@ test("extracts single-use Pairing Ticket and Host X25519 Public Key from URL has
 });
 
 test("builds AEAD-authenticated HTTP headers and directional WebSocket cipher handshakes", () => {
-  const masterKey = new Uint8Array(32).fill(0x5a);
-  const session: StoredSession = {
-    deviceId: "rem_phone1",
-    deviceLabel: "iPhone · 1234",
-    masterKeyB64: base64urlEncode(masterKey),
-    hostFingerprint: "A1B2·C3D4",
-  };
+  const session = active("rem_phone1");
 
   const headers = buildEncryptedAuthHeaders(session, "POST", "/api/peers/text");
   assert.equal(headers["X-Lan-Device"], "rem_phone1");
-  const httpKey = deriveSubkey(masterKey, new Uint8Array(0), "lan-http-v1");
+  assert.equal(headers["X-Lan-Session"], session.id);
   const authPlain = JSON.parse(
-    utf8Decode(openB64Token(httpKey, "http-auth-v1|rem_phone1", headers["X-Lan-Auth"]!)),
-  ) as { tsMs: number; method: string; path: string };
+    utf8Decode(openB64Token(http, `http-auth-v3|rem_phone1|${session.id}`, headers["X-Lan-Auth"]!)),
+  ) as { epoch: string; tsMs: number; method: string; path: string };
+  assert.equal(authPlain.epoch, session.epoch);
   assert.equal(authPlain.method, "POST");
   assert.equal(authPlain.path, "/api/peers/text");
 
@@ -62,11 +56,14 @@ test("builds AEAD-authenticated HTTP headers and directional WebSocket cipher ha
   );
   const parsedUrl = new URL(url);
   assert.equal(parsedUrl.searchParams.get("device"), "rem_phone1");
+  assert.equal(parsedUrl.searchParams.get("sid"), session.id);
+  const wsAuthKey = deriveSubkey(ws, new Uint8Array(), "lan-ws-auth-v3");
   const wsAuth = parsedUrl.searchParams.get("auth")!;
   const wsClaim = JSON.parse(
-    utf8Decode(openB64Token(httpKey, "ws-auth-v1|rem_phone1", wsAuth)),
-  ) as { tsMs: number; connSalt: string };
-  const hostCipher = WsCipherSession.newHost(masterKey, base64urlDecode(wsClaim.connSalt));
+    utf8Decode(openB64Token(wsAuthKey, `ws-auth-v3|rem_phone1|${session.id}`, wsAuth)),
+  ) as { epoch: string; tsMs: number; connSalt: string };
+  assert.equal(wsClaim.epoch, session.epoch);
+  const hostCipher = WsCipherSession.newHost(ws, base64urlDecode(wsClaim.connSalt));
 
   const wire = clientCipher.sealFrame(WS_KIND_TEXT, utf8Encode('{"type":"ping","ts":99}'));
   const opened = hostCipher.openFrame(wire);

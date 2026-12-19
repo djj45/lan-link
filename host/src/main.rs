@@ -10,7 +10,7 @@ use lan_control_host::qr::render_terminal_qr;
 use lan_control_host::server::{build_router, AppState};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let should_open_console = args.iter().any(|a| a == "--open");
 
@@ -20,7 +20,13 @@ async fn main() {
         .unwrap_or(9845);
 
     let perms = check_input_permissions();
-    let mut pairing = PairingStore::load_with_persistence(".lan-control-state.json");
+    let mut pairing =
+        PairingStore::load_with_persistence(".lan-control-state.json").map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("Cannot load .lan-control-state.json: {e}"),
+            )
+        })?;
     let ticket = pairing.current_or_issue_ticket(unix_now_sec(), 1800);
     let host_fp = pairing.host_fingerprint();
     let sample_lan_urls: Vec<(String, std::net::Ipv4Addr, String)> =
@@ -49,12 +55,15 @@ async fn main() {
     let console_url = format!("http://127.0.0.1:{port}/host");
     println!("====================================================");
     println!("  LAN Control Host listening on 0.0.0.0:{port}");
-    println!("  E2EE Security     : X25519 + ChaCha20-Poly1305 (FP {host_fp})");
+    println!("  Phone ↔ Host encryption · X25519 + ChaCha20-Poly1305 · {host_fp}");
     println!("  Local Host Console: {console_url}");
     println!("  Shared Files Dir  : {files_dir_display}");
     println!("====================================================");
     if perms.accessibility_granted {
-        println!("[OK] Input control permission: GRANTED ({})", perms.platform);
+        println!(
+            "[OK] Input control permission: GRANTED ({})",
+            perms.platform
+        );
     } else if let Some(guide) = perms.guidance {
         println!("[WARN] Input control permission NOT granted!");
         println!("       {guide}");
@@ -68,7 +77,7 @@ async fn main() {
 
     if let Some((iface, ip, pairing_url)) = sample_lan_urls.first() {
         println!("\nPrimary Wi-Fi/LAN Interface: {iface} ({ip})");
-        println!("Scan E2EE QR code with your phone camera (same Wi-Fi):\n");
+        println!("Use a trusted LAN. HTTP pages can be modified in transit.\nScan this code with your phone camera on the same Wi-Fi.\n");
         if let Ok(qr) = render_terminal_qr(pairing_url) {
             println!("{qr}");
         }
@@ -96,4 +105,5 @@ async fn main() {
     )
     .await
     .expect("server error");
+    Ok(())
 }

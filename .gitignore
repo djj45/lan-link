@@ -10,6 +10,9 @@ Thumbs.db
 *.pem
 *.key
 .lan-control-state.json
+.lan-control-shares.json
+.lan-control-*.tmp
+/received_files/
 
 # Rust
 /target/

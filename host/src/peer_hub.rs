@@ -1,7 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use serde::Serialize;
+use crate::storage::write_private_json;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 use tokio::sync::broadcast;
 
 use crate::file_transfer::SharedFileEntry;
@@ -13,12 +19,12 @@ pub struct OnlinePeerInfo {
     pub device_label: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileShareOrigin {
     pub from_device_id: String,
     pub from_label: String,
-    /// `None` = visible to Host & all paired phones; `Some("host")` = Host-only; `Some(peer_id)` = private between sender & target phone.
+    /// `None` = visible to Host & all paired phones; `Some("host")` = Host-only; `Some(peer_id)` = Host, sender and target phone only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,9 +98,53 @@ impl PeerBusEvent {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct FileIdentity {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileIdentity {
+    fn read(meta: &fs::Metadata) -> io::Result<Self> {
+        if !meta.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(meta),
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct FileGrant {
+    origin: FileShareOrigin,
+    identity: Option<FileIdentity>,
+}
+
+impl FileGrant {
+    fn permits(&self, id: &str) -> bool {
+        self.origin.from_device_id == id
+            || match self.origin.target_device_id.as_deref() {
+                None => true,
+                Some("host") => false,
+                Some(target) => target == id,
+            }
+    }
+}
+
+type Grants = HashMap<String, FileGrant>;
+const SHARE_INDEX: &str = ".lan-control-shares.json";
+
 pub struct PeerHub {
     tx: broadcast::Sender<PeerBusEvent>,
-    file_origins: Mutex<HashMap<String, FileShareOrigin>>,
+    directory: Option<PathBuf>,
+    // A corrupt index stays closed and is never overwritten by a later upload.
+    file_origins: Mutex<io::Result<Grants>>,
 }
 
 impl Default for PeerHub {
@@ -108,8 +158,37 @@ impl PeerHub {
         let (tx, _) = broadcast::channel(128);
         Self {
             tx,
-            file_origins: Mutex::new(HashMap::new()),
+            directory: None,
+            file_origins: Mutex::new(Ok(Grants::new())),
         }
+    }
+
+    pub fn with_directory(dir: &Path) -> Self {
+        let grants = match fs::read(dir.join(SHARE_INDEX)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Grants::new()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = &grants {
+            eprintln!("Cannot load file permissions: {e}");
+        }
+        Self {
+            directory: Some(dir.to_owned()),
+            file_origins: Mutex::new(grants),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn file_grant_participants(&self) -> HashSet<String> {
+        let state = self.file_origins.lock().expect("file_origins lock");
+        let mut ids = HashSet::new();
+        if let Ok(grants) = state.as_ref() {
+            for grant in grants.values() {
+                ids.insert(grant.origin.from_device_id.clone());
+                ids.extend(grant.origin.target_device_id.iter().cloned());
+            }
+        }
+        ids
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PeerBusEvent> {
@@ -123,21 +202,32 @@ impl PeerHub {
     pub fn record_and_announce_file(
         &self,
         file: SharedFileEntry,
-        origin: FileShareOrigin,
-    ) {
-        let target_opt = origin
-            .target_device_id
-            .clone()
-            .filter(|t| !t.is_empty() && t != "all");
+        mut origin: FileShareOrigin,
+    ) -> io::Result<()> {
+        origin.target_device_id = origin.target_device_id.filter(|t| t != "all");
+        let target_opt = origin.target_device_id.clone();
         {
-            let mut map = self.file_origins.lock().expect("file_origins lock");
-            map.insert(
+            let mut state = self.file_origins.lock().expect("file_origins lock");
+            let grants = state
+                .as_mut()
+                .map_err(|_| io::Error::other("unavailable file permissions"))?;
+            let identity = self
+                .directory
+                .as_ref()
+                .map(|dir| FileIdentity::read(&fs::symlink_metadata(dir.join(&file.name))?))
+                .transpose()?;
+            let mut updated = grants.clone();
+            updated.insert(
                 file.name.clone(),
-                FileShareOrigin {
-                    target_device_id: target_opt.clone(),
-                    ..origin.clone()
+                FileGrant {
+                    origin: origin.clone(),
+                    identity,
                 },
             );
+            if let Some(dir) = &self.directory {
+                write_private_json(&dir.join(SHARE_INDEX), &updated)?;
+            }
+            *grants = updated;
         }
 
         // Only push phone toast if not strictly "host"-only
@@ -149,6 +239,7 @@ impl PeerHub {
                 file,
             });
         }
+        Ok(())
     }
 
     pub fn send_peer_text(
@@ -158,7 +249,7 @@ impl PeerHub {
         target_id: Option<String>,
         text: String,
     ) {
-        let clean_target = target_id.filter(|t| !t.is_empty() && t != "all");
+        let clean_target = target_id.filter(|t| t != "all");
         let _ = self.tx.send(PeerBusEvent::PeerTextDrop {
             from_id,
             from_label,
@@ -167,56 +258,58 @@ impl PeerHub {
         });
     }
 
-    /// Checks if `viewer_device_id` is authorized to see/download `file_name`.
-    /// Files dropped directly in Mac Finder (no recorded origin) or targeted to `all` (`None`) are visible to all paired phones.
-    /// Files targeted to `"host"` are only on the Mac; files targeted to `peer_b` are visible only to `sender` and `peer_b`.
-    pub fn can_device_access_file(&self, file_name: &str, viewer_device_id: &str) -> bool {
-        let map = self.file_origins.lock().expect("file_origins lock");
-        let Some(origin) = map.get(file_name) else {
-            return true;
-        };
-        if origin.from_device_id == viewer_device_id {
-            return true;
+    // Legacy files, manually copied files and same-name replacements have no
+    // implied grant. A Host Console upload explicitly shares a new copy.
+    fn visible_origin(
+        &self,
+        name: &str,
+        viewer: &str,
+        opened: Option<&fs::Metadata>,
+    ) -> Option<FileShareOrigin> {
+        let state = self.file_origins.lock().expect("file_origins lock");
+        let grant = state.as_ref().ok()?.get(name)?;
+        if !grant.permits(viewer) {
+            return None;
         }
-        match origin.target_device_id.as_deref() {
-            None | Some("all") => true,
-            Some("host") => false,
-            Some(target) => target == viewer_device_id,
+        if let Some(dir) = &self.directory {
+            let current = match opened {
+                Some(meta) => FileIdentity::read(meta),
+                None => FileIdentity::read(&fs::symlink_metadata(dir.join(name)).ok()?),
+            }
+            .ok()?;
+            if grant.identity.as_ref()? != &current {
+                return None;
+            }
         }
+        Some(grant.origin.clone())
+    }
+
+    pub fn can_device_access_file(&self, name: &str, viewer: &str) -> bool {
+        self.visible_origin(name, viewer, None).is_some()
+    }
+
+    pub(crate) fn permits_open_file(&self, name: &str, viewer: &str, meta: &fs::Metadata) -> bool {
+        self.visible_origin(name, viewer, Some(meta)).is_some()
     }
 
     pub fn annotate_files_for_device(
         &self,
         files: Vec<SharedFileEntry>,
-        viewer_device_id: &str,
+        viewer: &str,
     ) -> Vec<AnnotatedSharedFile> {
-        let map = self.file_origins.lock().expect("file_origins lock");
         files
             .into_iter()
-            .filter(|f| {
-                let Some(origin) = map.get(&f.name) else {
-                    return true;
-                };
-                if origin.from_device_id == viewer_device_id {
-                    return true;
-                }
-                match origin.target_device_id.as_deref() {
-                    None | Some("all") => true,
-                    Some("host") => false,
-                    Some(target) => target == viewer_device_id,
-                }
-            })
-            .map(|f| {
-                let origin = map.get(&f.name);
-                AnnotatedSharedFile {
+            .filter_map(|f| {
+                let origin = self.visible_origin(&f.name, viewer, None)?;
+                Some(AnnotatedSharedFile {
                     name: f.name,
                     size_bytes: f.size_bytes,
                     modified_sec: f.modified_sec,
-                    from_device_id: origin.map(|o| o.from_device_id.clone()),
-                    from_label: origin.map(|o| o.from_label.clone()),
-                    target_device_id: origin.and_then(|o| o.target_device_id.clone()),
-                    target_label: origin.and_then(|o| o.target_label.clone()),
-                }
+                    from_device_id: Some(origin.from_device_id),
+                    from_label: Some(origin.from_label),
+                    target_device_id: origin.target_device_id,
+                    target_label: origin.target_label,
+                })
             })
             .collect()
     }

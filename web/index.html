@@ -9,6 +9,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <title>LAN Control</title>
+    <link rel="modulepreload" href="/assets/app.js" />
+    <link rel="license" href="/vendor/lan-crypto/LICENSES.txt" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
@@ -20,12 +22,24 @@
           <span class="brand-title" id="conn-label">未连接</span>
         </div>
         <div class="topbar-meta">
-          <span class="latency-pill hidden" id="e2ee-pill" title="X25519 + ChaCha20-Poly1305 端到端加密保护中">🔒 E2EE</span>
+          <button type="button" class="latency-pill hidden" id="e2ee-pill" aria-haspopup="dialog" aria-controls="security-details">🔒 连接详情</button>
           <span class="latency-pill" id="latency-pill">-- ms</span>
         </div>
       </header>
 
-      <div class="banner hidden" id="pairing-banner"></div>
+      <dialog id="security-details" aria-labelledby="security-title">
+        <h2 id="security-title">手机与电脑之间的传输已加密</h2>
+        <p>已启用前向保密。每次连接都会协商新的临时密钥。</p>
+        <p>可在电脑控制台核对主机指纹</p>
+        <code id="host-fingerprint" dir="ltr"></code>
+        <p>请只在可信局域网内使用。手机加载的 HTTP 页面可能被网络中的人篡改。</p>
+        <p>手机互传时，电脑会解密转发文字和文件。文件以明文保存在电脑上。</p>
+        <form method="dialog">
+          <button class="action-btn primary">关闭</button>
+        </form>
+      </dialog>
+
+      <div class="banner hidden" id="pairing-banner" role="status"></div>
 
       <div class="peer-drop-toast hidden" id="peer-drop-toast" role="alert">
         <div class="peer-toast-header">
@@ -229,12 +243,12 @@
                 />
                 <button type="button" class="chip-toggle active" id="btn-save-device-name">保存</button>
               </div>
-              <span class="card-label">发送目标（另一台手机扫电脑控制台二维码即可加入互传）：</span>
+              <span class="card-label">发送目标 · 其他手机扫码后可加入互传</span>
               <div class="target-pills" id="transfer-target-pills"></div>
             </div>
 
             <div class="card">
-              <span class="card-label" id="upload-target-hint">拍照或选文件 → 发送至全部设备</span>
+              <span class="card-label" id="upload-target-hint">文件经电脑转发并以明文保存在电脑上。</span>
               <div class="capture-hero-grid">
                 <label class="capture-hero-btn camera-hero" for="input-camera-capture">
                   <span class="hero-icon">📷</span>
@@ -343,6 +357,6 @@
       </nav>
     </div>
 
-    <script type="module" src="/assets/app.js"></script>
+    <script type="module" src="/assets/bootstrap.js"></script>
   </body>
 </html>

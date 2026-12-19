@@ -25,7 +25,7 @@ function compileTsTree(currentSrc, currentOut) {
       const stripped = stripTypeScriptTypes(rawTs, { mode: "strip" });
       // Rewrite relative `.ts` module specifiers to `.js` for browser ES Modules
       const browserJs = stripped.replace(
-        /(from\s+["']\.[^"']*?)\.ts(["'])/g,
+        /((?:from\s+|import\(\s*)["']\.[^"']*?)\.ts(["'])/g,
         "$1.js$2",
       );
       const outName = entry.name.slice(0, -3) + ".js";
@@ -35,6 +35,11 @@ function compileTsTree(currentSrc, currentOut) {
 }
 
 ensureCleanDir(distDir);
+const cryptoDir = "vendor/lan-crypto";
+fs.mkdirSync(path.join(distDir, cryptoDir), { recursive: true });
+for (const file of ["lan_crypto.js", "lan_crypto_bg.wasm", "LICENSES.txt"]) {
+  fs.copyFileSync(path.join(webRoot, cryptoDir, file), path.join(distDir, cryptoDir, file));
+}
 for (const staticFile of ["index.html", "styles.css", "manifest.webmanifest"]) {
   const full = path.join(webRoot, staticFile);
   if (fs.existsSync(full)) {

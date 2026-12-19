@@ -2,8 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  buildFileDownloadUrl,
-  buildFileUploadUrl,
   formatFileSize,
   normalizeUploadFileName,
 } from "../src/capabilities/files.ts";
@@ -32,21 +30,8 @@ test("renames generic mobile camera capture names with chronological timestamp w
   );
 });
 
-test("formats file sizes and encodes UTF-8 upload/download URLs", () => {
+test("formats file sizes", () => {
   assert.equal(formatFileSize(512), "512 B");
   assert.equal(formatFileSize(2048), "2.0 KB");
   assert.equal(formatFileSize(5 * 1024 * 1024), "5.00 MB");
-
-  assert.equal(
-    buildFileUploadUrl("白板拍照.jpg"),
-    `/api/files/upload?name=${encodeURIComponent("白板拍照.jpg")}&target=all`,
-  );
-  assert.equal(
-    buildFileUploadUrl("私发照片.jpg", "rem_9b2d"),
-    `/api/files/upload?name=${encodeURIComponent("私发照片.jpg")}&target=rem_9b2d`,
-  );
-  assert.equal(
-    buildFileDownloadUrl("白板拍照.jpg", "tok_123"),
-    `/api/files/download/${encodeURIComponent("白板拍照.jpg")}?token=tok_123`,
-  );
 });

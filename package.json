@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Zero-install LAN phone-to-PC remote control (TypeScript PWA + Rust Host)",
   "scripts": {
+    "build:crypto": "node scripts/build-crypto.mjs",
     "build": "node scripts/build-web.mjs",
     "test": "node scripts/build-web.mjs && node --test web/tests/*.test.ts"
   }

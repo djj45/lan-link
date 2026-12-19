@@ -1,10 +1,9 @@
 use lan_control_host::crypto::{
     base64url_decode, base64url_encode, build_lancry1_header, chacha20_poly1305_open,
     chacha20_poly1305_seal, derive_lancry1_key, derive_pairing_master_key, encrypt_lancry1_chunk,
-    hex_decode, hex_decode_32, hex_encode, hkdf_sha256, host_pubkey_fingerprint,
-    Lancry1StreamDecryptor, ReplayGuard, WsCipherSession, CryptoError, WS_KIND_BINARY,
-    WS_KIND_TEXT,
-    x25519, x25519_base, x25519_ecdh,
+    hex_decode, hex_decode_32, hex_encode, hkdf_sha256, host_pubkey_fingerprint, x25519,
+    x25519_base, x25519_ecdh, CryptoError, Lancry1StreamDecryptor, ReplayGuard, WsCipherSession,
+    WS_KIND_BINARY, WS_KIND_TEXT,
 };
 
 #[test]
@@ -115,9 +114,10 @@ fn matches_cross_language_protocol_vectors_and_enforces_replay_and_truncation_gu
         hex_decode_32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f").unwrap();
 
     let fp = host_pubkey_fingerprint(&host_pub);
-    assert_eq!(fp.chars().count(), 9);
+    assert_eq!(fp, "3EA8·D1A3·796D·D8A7");
 
-    let master = derive_pairing_master_key(&ecdh, "tkt_interop_01", "rem_test1", &client_pub, &host_pub);
+    let master =
+        derive_pairing_master_key(&ecdh, "tkt_interop_01", "rem_test1", &client_pub, &host_pub);
     let conn_salt: [u8; 16] = *b"0123456789abcdef";
 
     let mut client_ws = WsCipherSession::new_client(&master, &conn_salt);
@@ -147,7 +147,9 @@ fn matches_cross_language_protocol_vectors_and_enforces_replay_and_truncation_gu
     // ReplayGuard rejects duplicate nonces and stale timestamps
     let guard = ReplayGuard::new();
     let n1 = [7u8; 12];
-    assert!(guard.verify_fresh_and_record("rem_test1", n1, 100_000, 100_500).is_ok());
+    assert!(guard
+        .verify_fresh_and_record("rem_test1", n1, 100_000, 100_500)
+        .is_ok());
     assert_eq!(
         guard.verify_fresh_and_record("rem_test1", n1, 100_000, 100_600),
         Err(CryptoError::ReplayOrOutOfOrder)
@@ -163,7 +165,12 @@ fn matches_cross_language_protocol_vectors_and_enforces_replay_and_truncation_gu
     let stream_key = derive_lancry1_key(&http_key, &stream_salt, "rem_test1");
     let mut wire_stream = Vec::new();
     wire_stream.extend_from_slice(&build_lancry1_header(&stream_salt));
-    wire_stream.extend_from_slice(&encrypt_lancry1_chunk(&stream_key, 0, false, b"Hello encrypted "));
+    wire_stream.extend_from_slice(&encrypt_lancry1_chunk(
+        &stream_key,
+        0,
+        false,
+        b"Hello encrypted ",
+    ));
     wire_stream.extend_from_slice(&encrypt_lancry1_chunk(&stream_key, 1, true, b"LAN world!"));
 
     // Truncated stream (missing last chunk) must be rejected at finish()
@@ -189,4 +196,36 @@ fn matches_cross_language_protocol_vectors_and_enforces_replay_and_truncation_gu
         assert!(!enc.contains('='));
         assert_eq!(base64url_decode(&enc).unwrap(), sample);
     }
+}
+
+#[test]
+fn replay_cache_never_discards_a_live_request_when_full() {
+    let guard = ReplayGuard::new();
+    for n in 0u32..4096 {
+        let mut nonce = [0; 12];
+        nonce[..4].copy_from_slice(&n.to_be_bytes());
+        guard
+            .verify_fresh_and_record("phone", nonce, 500_000, 500_000)
+            .unwrap();
+    }
+    assert_eq!(
+        guard.verify_fresh_and_record("phone", [255; 12], 500_000, 500_000),
+        Err(CryptoError::ReplayCacheFull)
+    );
+    assert_eq!(
+        guard.verify_fresh_and_record("phone", [0; 12], 500_000, 500_000),
+        Err(CryptoError::ReplayOrOutOfOrder)
+    );
+    assert!(guard
+        .verify_fresh_and_record("phone", [255; 12], 800_001, 800_001)
+        .is_ok());
+}
+
+#[test]
+fn accepts_only_canonical_unpadded_base64url() {
+    for raw in ["+w", "/w", "AA=", "AA==", "AB", "AAB", "a", "A A", "=="] {
+        assert!(base64url_decode(raw).is_err(), "{raw}");
+    }
+    assert_eq!(base64url_decode("-w").unwrap(), [251]);
+    assert_eq!(base64url_decode("_w").unwrap(), [255]);
 }

@@ -35,6 +35,7 @@ fn main() {
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     emit_rerun_recursive(&manifest_dir.join("../web/src"));
+    emit_rerun_recursive(&manifest_dir.join("../web/vendor/lan-crypto"));
     let script_path = manifest_dir.join("../scripts/build-web.mjs");
 
     let status = Command::new(find_node_binary())
@@ -57,7 +58,10 @@ fn main() {
             .arg(&obj_path)
             .status()
             .expect("failed to invoke clang for macos_screen_capture.m");
-        assert!(clang_status.success(), "clang failed compiling macos_screen_capture.m");
+        assert!(
+            clang_status.success(),
+            "clang failed compiling macos_screen_capture.m"
+        );
 
         let _ = std::fs::remove_file(&lib_path);
         let ar_status = Command::new("ar")
@@ -66,7 +70,10 @@ fn main() {
             .arg(&obj_path)
             .status()
             .expect("failed to invoke ar for libmacos_screen_capture.a");
-        assert!(ar_status.success(), "ar failed archiving libmacos_screen_capture.a");
+        assert!(
+            ar_status.success(),
+            "ar failed archiving libmacos_screen_capture.a"
+        );
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=macos_screen_capture");

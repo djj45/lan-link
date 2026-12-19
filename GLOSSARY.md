@@ -19,15 +19,17 @@ A short-lived, single-use credential presented by a **Host** (typically via QR c
 _Avoid_: Invite link, OTP, QR token, room code
 
 **Trusted Device**:
-A paired **Remote** recognized by the **Host** across reconnects until explicitly revoked by the desktop user.
+A paired **Remote** recognized by the **Host** across reconnects until explicitly revoked by the desktop user. A new scan can renew the same identity only with proof of the previous pairing key.
 _Avoid_: Peer, paired client, authorized device
 
-**E2EE Session Key**:
-A 256-bit shared symmetric master secret derived locally on a **Trusted Device** and the **Host** via QR-bound `X25519` ECDH + `HKDF-SHA256`, never transmitted over the network and used to authenticate and encrypt all **Control Session** frames and file/peer transfers via `ChaCha20-Poly1305`.
-_Avoid_: Bearer token, password, API secret
+**Pairing Key**
+A persistent 256-bit credential established by QR-bound X25519 and HKDF-SHA256. A **Trusted Device** and the **Host** use it to authenticate a fresh Noise handshake on each connection and to prove identity during renewal.
 
-**Control Session**:
-An active, authenticated live connection between one **Trusted Device** and the **Host**.
+**Session Keys**
+Temporary keys derived after a Noise NNpsk0 handshake with fresh X25519 keys on both endpoints. HTTP exchanges and WebSocket frames use separate keys. Only the **Remote** and the **Host** share them. The Host decrypts transfers before forwarding them. Use a trusted LAN because the Remote loads over HTTP.
+
+**Control Session**
+One authenticated live connection between a **Trusted Device** and the **Host**. Closing it invalidates the associated HTTP transfers and session keys. Reconnecting performs a fresh handshake automatically.
 _Avoid_: Socket, channel, room
 
 **Host Console**:
@@ -53,7 +55,7 @@ A binary display snapshot pushed from the **Host** to subscribed **Remote** sess
 _Avoid_: Video chunk, screenshot packet, mirror buffer
 
 **Peer Drop**:
-A real-time transfer of a file, camera photo, or text snippet from one **Trusted Device** to another specific **Trusted Device** (or all online peers) routed through the **Host** over shared Wi-Fi.
+A file, camera photo or text snippet sent through the **Host** to a specific **Trusted Device** or to all devices. The Host stores files in plaintext. A shared file remains available to all paired devices, including future ones. Text notifications reach online recipients only.
 _Avoid_: Chat message, P2P packet, relay payload
 
 **Deck**:

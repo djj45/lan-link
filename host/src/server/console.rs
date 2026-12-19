@@ -1,0 +1,319 @@
+use super::{is_loopback_peer, AppState};
+use crate::{
+    crypto::{base64url_encode, random_bytes},
+    file_transfer::SharedFileEntry,
+    net_discovery::discover_system_lan_candidates,
+    os_input::{check_input_permissions, PermissionStatus},
+    pairing::unix_now_sec,
+    peer_hub::FileShareOrigin,
+    qr::render_svg_qr,
+    screen_stream::request_screen_capture_permission,
+};
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
+    http::{header, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
+
+pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/host", get(serve_host_console))
+        .route("/api/host/status", get(api_host_status))
+        .route("/api/host/ticket", post(api_host_refresh_ticket))
+        .route("/api/host/revoke", post(api_host_revoke_device))
+        .route(
+            "/api/host/request-screen-permission",
+            post(api_host_request_screen_permission),
+        )
+        .route(
+            "/api/host/files/upload",
+            post(api_host_files_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/host/files/reveal", post(api_host_files_reveal))
+        .route_layer(middleware::from_fn_with_state(state, guard))
+}
+
+async fn guard(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let deny = || (StatusCode::FORBIDDEN, "console_access_denied").into_response();
+    if !is_loopback_peer(peer) {
+        return deny();
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+        return deny();
+    };
+    let allowed = ["127.0.0.1", "localhost", "[::1]"].iter().any(|name| {
+        host.eq_ignore_ascii_case(&format!("{name}:{}", state.port))
+            || (state.port == 80 && host.eq_ignore_ascii_case(name))
+    });
+    if !allowed {
+        return deny();
+    }
+    let page = request.uri().path() == "/host";
+    let origin = format!("http://{host}");
+    match headers.get(header::ORIGIN) {
+        Some(value) if value != origin.as_str() => return deny(),
+        None if request.method() == Method::POST => return deny(),
+        _ => {}
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        if site != "same-origin" && !(page && site == "none") {
+            return deny();
+        }
+    }
+    if !page {
+        let Some(token) = headers.get("x-console-token") else {
+            return deny();
+        };
+        if token != state.console_token.as_str() {
+            return (StatusCode::FORBIDDEN, "console_token_expired").into_response();
+        }
+    }
+    let mut response = next.run(request).await;
+    let h = response.headers_mut();
+    h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    h.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    response
+}
+
+async fn serve_host_console(State(state): State<Arc<AppState>>) -> Response {
+    let nonce = base64url_encode(&random_bytes::<18>());
+    let html = include_str!("../host_console.html")
+        .replace("__CONSOLE_TOKEN__", &state.console_token)
+        .replace("__SCRIPT_NONCE__", &nonce);
+    let csp = format!("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    ([(header::CONTENT_SECURITY_POLICY, csp)], Html(html)).into_response()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostNicOption {
+    interface_name: String,
+    ip: String,
+    pairing_url: String,
+    qr_svg: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostDeviceView {
+    device_id: String,
+    device_label: String,
+    paired_at_sec: u64,
+    online: bool,
+    active_connections: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostConsoleStatusResponse {
+    ok: bool,
+    port: u16,
+    e2ee_enabled: bool,
+    host_fingerprint: String,
+    ticket_code: String,
+    ticket_expires_at_sec: u64,
+    permissions: PermissionStatus,
+    screen_subscribers: usize,
+    files_dir: String,
+    files: Vec<SharedFileEntry>,
+    nics: Vec<HostNicOption>,
+    devices: Vec<HostDeviceView>,
+}
+
+async fn build_host_status_payload(
+    state: &AppState,
+    force_new_ticket: bool,
+) -> HostConsoleStatusResponse {
+    let now = unix_now_sec();
+    let (ticket, devices, host_fp, host_pk_b64) = {
+        let mut store = state.pairing.lock().expect("pairing lock");
+        let t = if force_new_ticket {
+            store.issue_random_ticket(now, 1800)
+        } else {
+            store.current_or_issue_ticket(now, 1800)
+        };
+        let devices = store
+            .list_devices()
+            .into_iter()
+            .map(|d| {
+                let count = store.active_connections(&d.device_id);
+                HostDeviceView {
+                    device_id: d.device_id,
+                    device_label: d.device_label,
+                    paired_at_sec: d.paired_at_sec,
+                    online: count > 0,
+                    active_connections: count,
+                }
+            })
+            .collect();
+        (
+            t,
+            devices,
+            store.host_fingerprint(),
+            store.host_public_key_b64(),
+        )
+    };
+
+    let candidates = discover_system_lan_candidates();
+    let mut nics: Vec<HostNicOption> = candidates
+        .into_iter()
+        .map(|c| {
+            let ip_str = c.ip.to_string();
+            let url = format!(
+                "http://{}:{}/#ticket={}&pk={}",
+                ip_str, state.port, ticket.code, host_pk_b64
+            );
+            let svg = render_svg_qr(&url).unwrap_or_default();
+            HostNicOption {
+                interface_name: c.interface_name,
+                ip: ip_str,
+                pairing_url: url,
+                qr_svg: svg,
+            }
+        })
+        .collect();
+
+    if nics.is_empty() {
+        let url = format!(
+            "http://127.0.0.1:{}/#ticket={}&pk={}",
+            state.port, ticket.code, host_pk_b64
+        );
+        let svg = render_svg_qr(&url).unwrap_or_default();
+        nics.push(HostNicOption {
+            interface_name: "lo0".to_string(),
+            ip: "127.0.0.1".to_string(),
+            pairing_url: url,
+            qr_svg: svg,
+        });
+    }
+
+    let files = state.files.list_files().await.unwrap_or_default();
+    let files_dir = state.files.root_dir().display().to_string();
+
+    HostConsoleStatusResponse {
+        ok: true,
+        port: state.port,
+        e2ee_enabled: true,
+        host_fingerprint: host_fp,
+        ticket_code: ticket.code,
+        ticket_expires_at_sec: ticket.expires_at_sec,
+        permissions: check_input_permissions(),
+        screen_subscribers: state.screen.subscriber_count(),
+        files_dir,
+        files,
+        nics,
+        devices,
+    }
+}
+
+async fn api_host_status(State(state): State<Arc<AppState>>) -> Response {
+    Json(build_host_status_payload(&state, false).await).into_response()
+}
+
+async fn api_host_refresh_ticket(State(state): State<Arc<AppState>>) -> Response {
+    Json(build_host_status_payload(&state, true).await).into_response()
+}
+
+async fn api_host_request_screen_permission(State(state): State<Arc<AppState>>) -> Response {
+    let _ = request_screen_capture_permission();
+    Json(build_host_status_payload(&state, false).await).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevokeDeviceRequest {
+    device_id: String,
+}
+
+async fn api_host_revoke_device(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RevokeDeviceRequest>,
+) -> Response {
+    {
+        let mut store = state.pairing.lock().expect("pairing lock");
+        if store.revoke_device(&req.device_id).is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "state_save_failed").into_response();
+        }
+    }
+    state
+        .peers
+        .notify_peers_updated(state.collect_online_peers());
+    Json(build_host_status_payload(&state, false).await).into_response()
+}
+
+async fn api_host_files_upload(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+    body: Body,
+) -> Response {
+    let raw_name = params.get("name").cloned().unwrap_or_default();
+    match state
+        .files
+        .save_stream(&raw_name, body.into_data_stream())
+        .await
+    {
+        Ok(entry) => {
+            if state
+                .peers
+                .record_and_announce_file(
+                    entry.clone(),
+                    FileShareOrigin {
+                        from_device_id: "host".to_string(),
+                        from_label: "💻 电脑端".to_string(),
+                        target_device_id: None,
+                        target_label: None,
+                    },
+                )
+                .is_err()
+            {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "file_permissions_unavailable",
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "file": entry })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.as_code() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_host_files_reveal(State(state): State<Arc<AppState>>) -> Response {
+    let dir = state.files.root_dir().to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(&dir).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+    Json(serde_json::json!({ "ok": true, "dir": dir.display().to_string() })).into_response()
+}
