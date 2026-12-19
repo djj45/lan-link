@@ -31,6 +31,7 @@ import {
 } from "./protocol/session_store.ts";
 import {
   bindDesktopMouse,
+  eventTimeMs,
   TouchpadGestureEngine,
   type TouchpadGestureOutput,
   type TouchpadPreferences,
@@ -53,26 +54,51 @@ import {
 import { TransferPanelController } from "./capabilities/transfer_ui.ts";
 import {
   renderScreenHelp,
+  bindScreenInputViewport,
   buildNormDragCommand,
+  buildNormMoveCommand,
   buildNormTapCommand,
   buildScreenSubscribeCommand,
   buildScreenUnsubscribeCommand,
+  DIRECT_TOUCH_DRAG_HOLD_MS,
+  DIRECT_TOUCH_RIGHT_CLICK_MS,
+  DirectTouchGestureEngine,
   ScreenCanvasView,
   ScreenDecoder,
   FullscreenStateController,
-  physicalDeltaToLogical,
   physicalPointToLogical,
   resolveEffectiveRotation,
   SCREEN_QUALITY_OPTIONS,
   ScreenViewportTransform,
   toLogicalViewportSize,
   type DecodedScreenFrame,
+  type DirectTouchOutput,
+  type ScreenInputController,
   type ScreenQualityName,
   type ScreenRotationDeg,
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
 
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
+const SCREEN_PREFS_KEY = "lan_control_screen_prefs_v1";
+
+function loadStretchFillPref(): boolean {
+  try {
+    const raw = localStorage.getItem(SCREEN_PREFS_KEY);
+    if (raw) return Boolean((JSON.parse(raw) as { stretchFill?: boolean }).stretchFill);
+  } catch {
+    // Ignore
+  }
+  return false;
+}
+
+function saveStretchFillPref(stretchFill: boolean): void {
+  try {
+    localStorage.setItem(SCREEN_PREFS_KEY, JSON.stringify({ stretchFill }));
+  } catch {
+    // Ignore
+  }
+}
 
 function loadTouchpadPrefs(): Partial<TouchpadPreferences> {
   try {
@@ -111,7 +137,7 @@ class LanControlApp {
   private screenDisplayIdx = 0;
   private screenDisplayCount = 1;
   private screenTouchMode: ScreenTouchMode = "direct";
-  private readonly screenTransform = new ScreenViewportTransform();
+  private readonly screenTransform = new ScreenViewportTransform(loadStretchFillPref());
   private readonly overlayTrackpad = new TouchpadGestureEngine(loadTouchpadPrefs());
   private latestBitmap: ImageBitmap | null = null;
   private latestFrameW = 0;
@@ -133,6 +159,7 @@ class LanControlApp {
     (seq) => this.sendScreenAck(seq),
   );
   private readonly fsCtrl = new FullscreenStateController();
+  private screenInputCtrl: ScreenInputController | null = null;
   private pushedFullscreenHistory = false;
   private preferredPortraitRot: 90 | 270 = 90;
 
@@ -195,6 +222,14 @@ class LanControlApp {
       const paired = await this.redeemEncryptedQr(pairingFrag, stored);
       if (paired) {
         await this.resumeSession(paired);
+        return;
+      }
+      // If another tab in the same browser redeemed this single-use ticket
+      // moments earlier, pick up the freshly saved session instead of failing.
+      const concurrent = loadStoredSession().session ?? stored;
+      if (concurrent && concurrent.hostPublicKey === pairingFrag.hostPubKey) {
+        this.showBanner(null);
+        await this.resumeSession(concurrent);
         return;
       }
     }
@@ -728,18 +763,14 @@ class LanControlApp {
     const qualityBtn = document.getElementById("btn-screen-quality")!;
     const displayBtn = document.getElementById("btn-screen-display")!;
     const resetZoomBtn = document.getElementById("btn-screen-reset-zoom")!;
-    const kbToggleBtn = document.getElementById("btn-screen-kb-toggle")!;
     const fullscreenBtn = document.getElementById("btn-screen-fullscreen")!;
     const floatMenuToggle = document.getElementById("btn-float-menu-toggle")!;
     const floatMenu = document.getElementById("screen-float-menu")!;
     const floatModeBtn = document.getElementById("btn-float-mode")!;
     const floatQualityBtn = document.getElementById("btn-float-quality")!;
-    const floatKbBtn = document.getElementById("btn-float-kb")!;
     const floatRotateBtn = document.getElementById("btn-float-rotate")!;
     const floatZoomResetBtn = document.getElementById("btn-float-zoom-reset")!;
     const exitFullscreenBtn = document.getElementById("btn-exit-fullscreen")!;
-    const miniKb = document.getElementById("screen-mini-kb")!;
-    const quickInput = document.getElementById("screen-quick-input") as HTMLInputElement;
 
     const syncTouchModeUi = () => {
       for (const b of modeGroup.querySelectorAll<HTMLButtonElement>(".seg-btn")) {
@@ -751,26 +782,42 @@ class LanControlApp {
     const handleViewportChange = () => {
       if (this.activePanelId !== "screen") return;
       this.screenView.refreshSize();
-      const wasImmersive = this.fsCtrl.immersive;
-      const nextImmersive = this.fsCtrl.onViewportResize(
-        window.innerWidth,
-        window.innerHeight,
-        this.isDeviceOrientationLandscape(),
-      );
-      if (nextImmersive !== wasImmersive) {
-        if (nextImmersive) {
-          this.enterScreenFullscreen(false);
-        } else {
-          this.syncImmersiveDom(false);
-          this.pushedFullscreenHistory = false;
+      if (!this.screenInputCtrl?.isKeyboardOpen() && !this.screenInputCtrl?.isEditableFocused()) {
+        const wasImmersive = this.fsCtrl.immersive;
+        const nextImmersive = this.fsCtrl.onViewportResize(
+          window.innerWidth,
+          window.innerHeight,
+          this.isDeviceOrientationLandscape(),
+        );
+        if (nextImmersive !== wasImmersive) {
+          if (nextImmersive) {
+            this.enterScreenFullscreen(false);
+          } else {
+            this.syncImmersiveDom(false);
+            this.pushedFullscreenHistory = false;
+          }
         }
       }
       this.redrawScreenCanvas();
     };
 
-    window.addEventListener("resize", handleViewportChange);
+    this.screenInputCtrl = bindScreenInputViewport({
+      transform: this.screenTransform,
+      nextReqId: () => this.nextReqId(),
+      sendCommand: (cmd, onReply) => {
+        if (onReply) {
+          this.pendingReplies.set(cmd.id, onReply);
+        }
+        this.sendCommand(cmd);
+      },
+      onViewportUpdated: handleViewportChange,
+    });
+
+    window.addEventListener("resize", () => {
+      this.screenInputCtrl?.syncViewport();
+    });
     window.addEventListener("orientationchange", () => {
-      window.setTimeout(handleViewportChange, 80);
+      window.setTimeout(() => this.screenInputCtrl?.syncViewport(), 80);
     });
     document.addEventListener("fullscreenchange", () => {
       if (!document.fullscreenElement && this.fsCtrl.immersive) {
@@ -806,22 +853,16 @@ class LanControlApp {
       this.preferredPortraitRot = this.preferredPortraitRot === 90 ? 270 : 90;
       this.redrawScreenCanvas();
     });
-    const toggleOneToOneZoom = () => {
-      this.screenView.toggleOneToOneOrReset(
-        this.latestFrameW,
-        this.latestFrameH,
-        this.screenTransform,
-        (w, h) => this.currentScreenRotation(w, h),
-      );
+    const toggleStretchOrReset = () => {
+      const stretchFill = this.screenTransform.toggleStretchOrResetZoom();
+      saveStretchFillPref(stretchFill);
+      this.screenView.syncScaleButton(this.screenTransform);
       this.updateScreenHudText();
       this.redrawScreenCanvas();
     };
 
-    floatZoomResetBtn.addEventListener("click", toggleOneToOneZoom);
-    floatKbBtn.addEventListener("click", () => {
-      const hidden = miniKb.classList.toggle("hidden");
-      if (!hidden) quickInput.focus();
-    });
+    this.screenView.syncScaleButton(this.screenTransform);
+    floatZoomResetBtn.addEventListener("click", toggleStretchOrReset);
 
     modeGroup.addEventListener("click", (ev) => {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-touch-mode]");
@@ -945,7 +986,7 @@ class LanControlApp {
       this.syncScreenSubscription(true);
     });
 
-    resetZoomBtn.addEventListener("click", toggleOneToOneZoom);
+    resetZoomBtn.addEventListener("click", toggleStretchOrReset);
 
     document.getElementById("btn-request-screen-perm")!.addEventListener("click", () => {
       const cmd = createCommand(this.nextReqId(), "screen", "request_permission");
@@ -955,69 +996,19 @@ class LanControlApp {
       this.sendCommand(cmd);
     });
 
-    kbToggleBtn.addEventListener("click", () => {
-      const hidden = miniKb.classList.toggle("hidden");
-      kbToggleBtn.classList.toggle("active", !hidden);
-      if (!hidden) quickInput.focus();
-      this.screenView.refreshSize();
-      this.redrawScreenCanvas();
-    });
-
-    let quickComposing = false;
-    const sendQuickText = () => {
-      const cmd = buildImeCommitCommand(this.nextReqId(), quickInput.value);
-      if (cmd) {
-        this.sendCommand(cmd);
-        quickInput.value = "";
-      }
-    };
-    quickInput.addEventListener("compositionstart", () => {
-      quickComposing = true;
-    });
-    quickInput.addEventListener("compositionend", () => {
-      quickComposing = false;
-    });
-    quickInput.addEventListener("keydown", (ev) => {
-      if (ev.isComposing || quickComposing || ev.keyCode === 229) return;
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        if (quickInput.value.length > 0) {
-          sendQuickText();
-        } else {
-          this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
-        }
-      } else if (ev.key === "Backspace" && quickInput.value.length === 0) {
-        ev.preventDefault();
-        this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Backspace" }));
-      }
-    });
-    document.getElementById("btn-screen-send-text")!.addEventListener("click", sendQuickText);
-    document.getElementById("btn-screen-backspace")!.addEventListener("click", () => {
-      this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Backspace" }));
-    });
-    document.getElementById("btn-screen-enter")!.addEventListener("click", () => {
-      if (quickInput.value.length > 0) sendQuickText();
-      this.sendCommand(createCommand(this.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
-    });
-
     const overlayTrackpad = this.overlayTrackpad;
-    const pointers = new Map<number, { x: number; y: number }>();
-    let downTimeMs = 0;
-    let downPos = { x: 0, y: 0 };
-    let totalTravel = 0;
-    let maxTouches = 0;
-    let draggingDesktop = false;
-    let longPressFired = false;
-    let longPressTimer: number | null = null;
-    let lastTapMs = -1000;
-    let lastTapNorm = { x: -1, y: -1 };
-    let prevPinchDist = 0;
-    let prevPinchMid = { x: 0, y: 0 };
+    const directTouch = new DirectTouchGestureEngine();
+    let dragHoldTimer: number | null = null;
+    let rightClickTimer: number | null = null;
 
-    const clearLongPress = () => {
-      if (longPressTimer !== null) {
-        window.clearTimeout(longPressTimer);
-        longPressTimer = null;
+    const clearDirectTimers = () => {
+      if (dragHoldTimer !== null) {
+        window.clearTimeout(dragHoldTimer);
+        dragHoldTimer = null;
+      }
+      if (rightClickTimer !== null) {
+        window.clearTimeout(rightClickTimer);
+        rightClickTimer = null;
       }
     };
 
@@ -1048,6 +1039,41 @@ class LanControlApp {
       );
     };
 
+    const emitDirectOutputs = (outputs: DirectTouchOutput[]) => {
+      for (const item of outputs) {
+        if (item.kind === "tap") {
+          this.sendCommand(
+            buildNormTapCommand(this.nextReqId(), item.normX, item.normY, item.button, item.clicks),
+          );
+          if (item.button === "left") {
+            this.screenInputCtrl?.scheduleCaretProbe({ x: item.normX, y: item.normY });
+          }
+        } else if (item.kind === "move_norm") {
+          this.sendCommand(buildNormMoveCommand(this.nextReqId(), item.normX, item.normY));
+        } else if (item.kind === "scroll") {
+          this.sendPointerBinary(POINTER_OP.SCROLL, item.dx, item.dy, item.dtMs);
+        } else if (item.kind === "drag") {
+          this.sendCommand(
+            buildNormDragCommand(this.nextReqId(), item.phase, item.normX, item.normY),
+          );
+        } else if (item.kind === "pinch_pan" && this.latestFrameW > 0) {
+          const rot = this.currentScreenRotation(stage.clientWidth, stage.clientHeight);
+          const logicalSize = toLogicalViewportSize(stage.clientWidth, stage.clientHeight, rot);
+          this.screenTransform.applyPinchAndPan(
+            item.scaleFactor,
+            item.panDx,
+            item.panDy,
+            logicalSize.width,
+            logicalSize.height,
+            this.latestFrameW,
+            this.latestFrameH,
+          );
+          this.updateScreenHudText();
+          this.redrawScreenCanvas();
+        }
+      }
+    };
+
     bindDesktopMouse(canvas, (button, ev) => {
       if (this.screenTouchMode === "trackpad") {
         this.emitTouchpadOutputs([{ kind: "click", button }]);
@@ -1058,188 +1084,85 @@ class LanControlApp {
     }, (dx, dy) => this.sendPointerBinary(POINTER_OP.SCROLL, dx, dy, 0));
 
     canvas.addEventListener("pointerdown", (ev) => {
+      const ts = eventTimeMs(ev);
       canvas.setPointerCapture(ev.pointerId);
       if (this.screenTouchMode === "trackpad") {
         const lpt = toLogicalPoint(ev.clientX, ev.clientY);
-        const outs = overlayTrackpad.onPointerDown(
-          ev.pointerId,
-          lpt.x,
-          lpt.y,
-          performance.now(),
-        );
+        const outs = overlayTrackpad.onPointerDown(ev.pointerId, lpt.x, lpt.y, ts);
         this.emitTouchpadOutputs(outs);
         return;
       }
 
-      if (pointers.size === 0) {
-        downTimeMs = performance.now();
-        downPos = { x: ev.clientX, y: ev.clientY };
-        totalTravel = 0;
-        maxTouches = 0;
-        draggingDesktop = false;
-        longPressFired = false;
+      clearDirectTimers();
+      const outs = directTouch.onPointerDown(
+        ev.pointerId,
+        ev.clientX,
+        ev.clientY,
+        ev.pointerType,
+        ts,
+        toNorm,
+      );
+      emitDirectOutputs(outs);
 
-        clearLongPress();
-        if (ev.pointerType !== "mouse") longPressTimer = window.setTimeout(() => {
-          if (pointers.size === 1 && maxTouches === 1 && totalTravel < 10 && !draggingDesktop) {
-            const norm = toNorm(downPos.x, downPos.y);
-            if (norm) {
-              longPressFired = true;
-              this.sendCommand(buildNormTapCommand(this.nextReqId(), norm.x, norm.y, "right", 1));
-            }
+      if (ev.pointerType !== "mouse") {
+        dragHoldTimer = window.setTimeout(() => {
+          if (directTouch.onDragHoldTimer()) {
+            navigator.vibrate?.(10);
           }
-        }, 430);
-      } else {
-        clearLongPress();
-      }
-
-      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-      maxTouches = Math.max(maxTouches, pointers.size);
-
-      if (pointers.size === 2) {
-        if (draggingDesktop) {
-          const norm = toNorm(ev.clientX, ev.clientY);
-          if (norm) {
-            this.sendCommand(buildNormDragCommand(this.nextReqId(), "end", norm.x, norm.y));
-          }
-          draggingDesktop = false;
-        }
-        const pts = Array.from(pointers.values());
-        prevPinchDist = Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y);
-        prevPinchMid = { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
+        }, DIRECT_TOUCH_DRAG_HOLD_MS);
+        rightClickTimer = window.setTimeout(() => {
+          emitDirectOutputs(directTouch.onRightClickTimer(toNorm));
+        }, DIRECT_TOUCH_RIGHT_CLICK_MS);
       }
     });
 
     canvas.addEventListener("pointermove", (ev) => {
+      const ts = eventTimeMs(ev);
       if (this.screenTouchMode === "trackpad") {
         const lpt = toLogicalPoint(ev.clientX, ev.clientY);
-        const outs = overlayTrackpad.onPointerMove(
-          ev.pointerId,
-          lpt.x,
-          lpt.y,
-          performance.now(),
-        );
+        const outs = overlayTrackpad.onPointerMove(ev.pointerId, lpt.x, lpt.y, ts);
         this.emitTouchpadOutputs(outs);
-        for (const item of outs) {
-          if (
-            item.kind === "move" &&
-            this.screenView.panByPointerDelta(
-              item.dx,
-              item.dy,
-              this.latestFrameW,
-              this.latestFrameH,
-              this.screenTransform,
-              (w, h) => this.currentScreenRotation(w, h),
-            )
-          ) {
-            this.scheduleScreenRedraw();
-          }
-        }
         return;
-      }
-
-      const prev = pointers.get(ev.pointerId);
-      if (!prev) return;
-      const dx = ev.clientX - prev.x;
-      const dy = ev.clientY - prev.y;
-      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-      totalTravel += Math.hypot(dx, dy);
-
-      if (totalTravel >= 10) {
-        clearLongPress();
       }
 
       const rot = this.currentScreenRotation(stage.clientWidth, stage.clientHeight);
-      const logicalSize = toLogicalViewportSize(stage.clientWidth, stage.clientHeight, rot);
-
-      if (pointers.size === 2 && this.latestFrameW > 0) {
-        const pts = Array.from(pointers.values());
-        const dist = Math.max(12, Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y));
-        const mid = { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
-        const scaleFactor = prevPinchDist > 0 ? dist / prevPinchDist : 1;
-        const lPan = physicalDeltaToLogical(mid.x - prevPinchMid.x, mid.y - prevPinchMid.y, rot);
-        this.screenTransform.applyPinchAndPan(
-          scaleFactor,
-          lPan.dx,
-          lPan.dy,
-          logicalSize.width,
-          logicalSize.height,
-          this.latestFrameW,
-          this.latestFrameH,
-        );
-        prevPinchDist = dist;
-        prevPinchMid = mid;
-        this.redrawScreenCanvas();
-        return;
-      }
-
-      if (pointers.size === 1 && maxTouches === 1 && !longPressFired && totalTravel > 10) {
-        if (this.screenTransform.zoom > 1.05) {
-          const lPan = physicalDeltaToLogical(dx, dy, rot);
-          this.screenTransform.applyPinchAndPan(
-            1,
-            lPan.dx,
-            lPan.dy,
-            logicalSize.width,
-            logicalSize.height,
-            this.latestFrameW,
-            this.latestFrameH,
-          );
-          this.redrawScreenCanvas();
-        } else {
-          if (!draggingDesktop) {
-            const startNorm = toNorm(downPos.x, downPos.y);
-            if (startNorm) {
-              draggingDesktop = true;
-              this.sendCommand(buildNormDragCommand(this.nextReqId(), "start", startNorm.x, startNorm.y));
-            }
-          }
-          const curNorm = toNorm(ev.clientX, ev.clientY);
-          if (draggingDesktop && curNorm) {
-            this.sendCommand(buildNormDragCommand(this.nextReqId(), "move", curNorm.x, curNorm.y));
-          }
-        }
+      const outs = directTouch.onPointerMove(
+        ev.pointerId,
+        ev.clientX,
+        ev.clientY,
+        ts,
+        rot,
+        this.screenTransform.zoom,
+        overlayTrackpad.getPreferences().naturalScroll,
+        toNorm,
+      );
+      if (outs.length > 0) {
+        clearDirectTimers();
+        emitDirectOutputs(outs);
       }
     });
 
     const endScreenPointer = (ev: PointerEvent, cancelled: boolean) => {
+      const ts = eventTimeMs(ev);
       if (this.screenTouchMode === "trackpad") {
         const outs = cancelled
           ? overlayTrackpad.onPointerCancel(ev.pointerId)
-          : overlayTrackpad.onPointerUp(ev.pointerId, performance.now());
+          : overlayTrackpad.onPointerUp(ev.pointerId, ts);
         this.emitTouchpadOutputs(outs);
         return;
       }
 
-      pointers.delete(ev.pointerId);
-      clearLongPress();
-
-      if (pointers.size === 0) {
-        if (draggingDesktop) {
-          const endNorm = toNorm(ev.clientX, ev.clientY);
-          if (endNorm) {
-            this.sendCommand(buildNormDragCommand(this.nextReqId(), "end", endNorm.x, endNorm.y));
-          }
-          draggingDesktop = false;
-          return;
-        }
-
-        if (!cancelled && !longPressFired && maxTouches === 1 && totalTravel <= 10) {
-          const now = performance.now();
-          if (now - downTimeMs <= 320) {
-            const norm = toNorm(ev.clientX, ev.clientY);
-            if (norm) {
-              const isDouble =
-                now - lastTapMs <= 320 &&
-                Math.hypot(norm.x - lastTapNorm.x, norm.y - lastTapNorm.y) <= 0.04;
-              const clicks = isDouble ? 2 : 1;
-              lastTapMs = isDouble ? -1000 : now;
-              lastTapNorm = norm;
-              this.sendCommand(buildNormTapCommand(this.nextReqId(), norm.x, norm.y, "left", clicks));
-            }
-          }
-        }
-      }
+      clearDirectTimers();
+      emitDirectOutputs(
+        directTouch.onPointerUp(
+          ev.pointerId,
+          ev.clientX,
+          ev.clientY,
+          cancelled,
+          ts,
+          toNorm,
+        ),
+      );
     };
 
     canvas.addEventListener("pointerup", (ev) => endScreenPointer(ev, false));
@@ -1257,6 +1180,9 @@ class LanControlApp {
         this.sendCommand(
           createCommand(this.nextReqId(), "pointer", "click", { button: item.button }),
         );
+        if (item.button === "left" && this.activePanelId === "screen") {
+          this.screenInputCtrl?.scheduleCaretProbe();
+        }
       } else if (item.kind === "drag_state") {
         this.dragLocked = item.active;
         dragBtn.setAttribute("aria-pressed", String(this.dragLocked));
@@ -1304,15 +1230,15 @@ class LanControlApp {
 
     surface.addEventListener("pointerdown", (ev) => {
       surface.setPointerCapture(ev.pointerId);
-      emitOutputs(engine.onPointerDown(ev.pointerId, ev.clientX, ev.clientY, performance.now()));
+      emitOutputs(engine.onPointerDown(ev.pointerId, ev.clientX, ev.clientY, eventTimeMs(ev)));
     });
 
     surface.addEventListener("pointermove", (ev) => {
-      emitOutputs(engine.onPointerMove(ev.pointerId, ev.clientX, ev.clientY, performance.now()));
+      emitOutputs(engine.onPointerMove(ev.pointerId, ev.clientX, ev.clientY, eventTimeMs(ev)));
     });
 
     surface.addEventListener("pointerup", (ev) => {
-      emitOutputs(engine.onPointerUp(ev.pointerId, performance.now()));
+      emitOutputs(engine.onPointerUp(ev.pointerId, eventTimeMs(ev)));
     });
 
     surface.addEventListener("pointercancel", (ev) => {

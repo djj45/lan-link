@@ -80,8 +80,7 @@ pub(crate) fn windows_jpeg_params(
     let pixels = usize::from(size.0) * usize::from(size.1);
     match preset {
         ScreenQualityPreset::Native => match motion {
-            FrameMotion::Settled => (base, SamplingFactor::R_4_4_4),
-            FrameMotion::Minor => (base.min(90), SamplingFactor::R_4_4_4),
+            FrameMotion::Settled | FrameMotion::Minor => (base, SamplingFactor::R_4_4_4),
             FrameMotion::Major => {
                 let q = if pixels > LARGE_FRAME_PIXELS {
                     base.min(84)
@@ -909,7 +908,7 @@ mod tests {
         );
         assert_eq!(
             windows_jpeg_params(ScreenQualityPreset::Native, (3840, 2160), FrameMotion::Minor),
-            (90, SamplingFactor::R_4_4_4)
+            (92, SamplingFactor::R_4_4_4)
         );
         assert_eq!(
             windows_jpeg_params(
@@ -924,7 +923,7 @@ mod tests {
             (3840, 2160),
             FrameMotion::Major
         ));
-        assert!(needs_settle_after(
+        assert!(!needs_settle_after(
             ScreenQualityPreset::Native,
             (3840, 2160),
             FrameMotion::Minor

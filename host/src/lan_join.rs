@@ -29,7 +29,7 @@ use crate::{
 pub const DISCOVERY_UDP_PORT: u16 = 9846;
 pub const JOIN_WINDOW_TTL_SEC: u64 = 300;
 pub const PENDING_REQUEST_TTL_SEC: u64 = 90;
-pub const APPROVED_TICKET_TTL_SEC: u64 = 60;
+pub const APPROVED_TICKET_TTL_SEC: u64 = 300;
 
 const MAX_PENDING_REQUESTS: usize = 4;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -422,6 +422,10 @@ impl LanJoinHub {
             clean_name
         };
 
+        println!(
+            "[lan-join] incoming request {} from {} ({})",
+            request_id, peer_ip, requester_name
+        );
         guard.incoming.push(IncomingRequest {
             request_id: request_id.clone(),
             requester_name,
@@ -534,6 +538,10 @@ impl LanJoinHub {
             }
             IncomingStatus::Approved { .. } => {
                 let removed = guard.incoming.remove(idx);
+                println!(
+                    "[lan-join] delivered approved ticket for {} to {}",
+                    removed.request_id, removed.peer_ip
+                );
                 match removed.status {
                     IncomingStatus::Approved { sealed } => PollOutcome::Approved(sealed),
                     _ => PollOutcome::NotFound,

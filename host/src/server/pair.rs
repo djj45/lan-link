@@ -109,7 +109,14 @@ pub(super) async fn api_pair(
     .await
     {
         Ok(Ok(verified)) => verified,
-        Ok(Err(err)) => return error(err),
+        Ok(Err(err)) => {
+            eprintln!(
+                "[pair] rejected from {}: {}",
+                peer.ip().to_canonical(),
+                err.as_code()
+            );
+            return error(err);
+        }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let (trusted, master_key, host_fp) = {
@@ -117,11 +124,25 @@ pub(super) async fn api_pair(
         let now = unix_now_sec();
         let (trusted, key) = match store.commit_pairing(verified, now) {
             Ok(pairing) => pairing,
-            Err(err) => return error(err),
+            Err(err) => {
+                eprintln!(
+                    "[pair] commit failed from {}: {}",
+                    peer.ip().to_canonical(),
+                    err.as_code()
+                );
+                return error(err);
+            }
         };
         store.current_or_issue_ticket(now, 1800);
         (trusted, key, store.host_fingerprint())
     };
+    println!(
+        "[pair] paired {} ({}) from {} [access={:?}]",
+        trusted.device_label,
+        trusted.device_id,
+        peer.ip().to_canonical(),
+        trusted.access
+    );
     let pair_s2c = Zeroizing::new(derive_subkey(&master_key, b"", "lan-pair-s2c-v1"));
     let inner = json!({
         "deviceId": trusted.device_id,

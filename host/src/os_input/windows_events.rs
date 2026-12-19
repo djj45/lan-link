@@ -156,15 +156,20 @@ impl Wheel {
 pub struct RelativePointer {
     rem_x: f64,
     rem_y: f64,
+    last_cursor: Option<(i32, i32)>,
 }
 
 impl RelativePointer {
-    pub fn scale(&mut self, dx: i32, dy: i32, display_width: f64) -> (i32, i32) {
-        let factor = if display_width.is_finite() {
+    fn scale_factor(display_width: f64) -> f64 {
+        if display_width.is_finite() {
             (display_width / 1600.0).clamp(1.0, 3.5)
         } else {
             1.0
-        };
+        }
+    }
+
+    pub fn scale(&mut self, dx: i32, dy: i32, display_width: f64) -> (i32, i32) {
+        let factor = Self::scale_factor(display_width);
         let sx = f64::from(dx) * factor + self.rem_x;
         let sy = f64::from(dy) * factor + self.rem_y;
         let out_x = sx.round() as i32;
@@ -172,5 +177,60 @@ impl RelativePointer {
         self.rem_x = sx - f64::from(out_x);
         self.rem_y = sy - f64::from(out_y);
         (out_x, out_y)
+    }
+
+    /// Integrates relative touchpad deltas directly onto the physical virtual-desktop
+    /// cursor coordinate and maps to `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+    /// (`[0..65535]`), bypassing `win32k` fixed-125Hz "Enhance Pointer Precision"
+    /// threshold jumps while keeping sub-pixel precision and physical-mouse handoff.
+    pub fn move_on_desktop(
+        &mut self,
+        current_cursor: (i32, i32),
+        desktop: LogicalDisplayRect,
+        dx: i32,
+        dy: i32,
+        display_width: f64,
+    ) -> Option<(i32, i32)> {
+        if ![desktop.x, desktop.y, desktop.width, desktop.height]
+            .into_iter()
+            .all(f64::is_finite)
+            || desktop.width < 1.0
+            || desktop.height < 1.0
+        {
+            return None;
+        }
+        if self.last_cursor != Some(current_cursor) {
+            self.last_cursor = Some(current_cursor);
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+        }
+
+        let (step_x, step_y) = self.scale(dx, dy, display_width);
+        if step_x == 0 && step_y == 0 {
+            return None;
+        }
+
+        let min_x = desktop.x.round() as i32;
+        let min_y = desktop.y.round() as i32;
+        let max_x = (desktop.x + desktop.width).round() as i32 - 1;
+        let max_y = (desktop.y + desktop.height).round() as i32 - 1;
+        if max_x < min_x || max_y < min_y {
+            return None;
+        }
+
+        let target_x = current_cursor.0.saturating_add(step_x).clamp(min_x, max_x);
+        let target_y = current_cursor.1.saturating_add(step_y).clamp(min_y, max_y);
+        if (target_x, target_y) == current_cursor {
+            return None;
+        }
+        self.last_cursor = Some((target_x, target_y));
+
+        let abs_x = (((f64::from(target_x) - desktop.x + 0.5) * 65536.0) / desktop.width)
+            .floor()
+            .clamp(0.0, 65535.0) as i32;
+        let abs_y = (((f64::from(target_y) - desktop.y + 0.5) * 65536.0) / desktop.height)
+            .floor()
+            .clamp(0.0, 65535.0) as i32;
+        Some((abs_x, abs_y))
     }
 }

@@ -492,6 +492,10 @@ async fn api_host_lan_join_decision(
         )
             .into_response();
     }
+    println!(
+        "[lan-join] decision={} request_id={} access={:?}",
+        req.decision, req.request_id, access
+    );
     Json(build_host_status_payload(&state, None).await).into_response()
 }
 

@@ -1,4 +1,4 @@
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 use ::windows::Win32::{
     Media::Audio::{
@@ -10,6 +10,8 @@ use ::windows::Win32::{
     },
 };
 use windows_sys::Win32::{
+    Foundation::POINT,
+    Graphics::Gdi::ClientToScreen,
     System::Shutdown::LockWorkStation,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -20,7 +22,9 @@ use super::{
     OsInputSink,
 };
 use crate::{
-    capabilities::{CapabilityError, DragPhase, InputSink, MouseButton, SystemAction},
+    capabilities::{
+        CapabilityError, DragPhase, InputSink, MouseButton, SystemAction, TextCaretProbe,
+    },
     screen_stream::LogicalDisplayRect,
     windows_desktop::interactive,
 };
@@ -145,29 +149,35 @@ impl OsInputSink {
         ok
     }
 
-    fn position(&mut self, x: f64, y: f64) -> Option<INPUT> {
+    fn virtual_desktop_rect() -> LogicalDisplayRect {
         let metric = |index| f64::from(unsafe { GetSystemMetrics(index) });
-        let desktop = LogicalDisplayRect {
+        LogicalDisplayRect {
             x: metric(SM_XVIRTUALSCREEN),
             y: metric(SM_YVIRTUALSCREEN),
             width: metric(SM_CXVIRTUALSCREEN),
             height: metric(SM_CYVIRTUALSCREEN),
-        };
-        let monitor = match &self.active_display_rect {
-            Some(rect) => {
-                // Don't redirect stale clicks to the primary screen during a display change.
-                let Some(screen) = rect.lock().ok().and_then(|r| *r) else {
-                    self.failure = Some(CapabilityError::Unavailable("display"));
-                    return None;
-                };
-                screen
-            }
-            None => LogicalDisplayRect {
+        }
+    }
+
+    fn current_monitor_rect(&self) -> Option<LogicalDisplayRect> {
+        let metric = |index| f64::from(unsafe { GetSystemMetrics(index) });
+        match &self.active_display_rect {
+            Some(rect) => rect.lock().ok().and_then(|r| *r),
+            None => Some(LogicalDisplayRect {
                 x: 0.,
                 y: 0.,
                 width: metric(SM_CXSCREEN),
                 height: metric(SM_CYSCREEN),
-            },
+            }),
+        }
+    }
+
+    fn position(&mut self, x: f64, y: f64) -> Option<INPUT> {
+        let desktop = Self::virtual_desktop_rect();
+        // Don't redirect stale clicks to the primary screen during a display change.
+        let Some(monitor) = self.current_monitor_rect() else {
+            self.failure = Some(CapabilityError::Unavailable("display"));
+            return None;
         };
         let Some((dx, dy)) = windows_events::absolute_point(desktop, monitor, x, y) else {
             self.failure = Some(CapabilityError::Unavailable("display"));
@@ -207,6 +217,22 @@ impl InputSink for OsInputSink {
 
     fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
         let width = self.active_display_width();
+        let desktop = Self::virtual_desktop_rect();
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) != 0 } {
+            if let Some((ax, ay)) =
+                self.pointer
+                    .move_on_desktop((pt.x, pt.y), desktop, dx, dy, width)
+            {
+                self.send(&[mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ax,
+                    ay,
+                    0,
+                )]);
+            }
+            return;
+        }
         let (sx, sy) = self.pointer.scale(dx, dy, width);
         if sx != 0 || sy != 0 {
             self.send(&[mouse(MOUSEEVENTF_MOVE, sx, sy, 0)]);
@@ -330,6 +356,76 @@ impl InputSink for OsInputSink {
     fn write_clipboard(&mut self, text: &str) {
         if !windows_clipboard::write(text) {
             self.failure = Some(CapabilityError::Unavailable("clipboard"));
+        }
+    }
+
+    fn probe_text_caret(&mut self) -> TextCaretProbe {
+        if !interactive() {
+            return TextCaretProbe::default();
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let gti_ok = unsafe { GetGUIThreadInfo(0, &mut gti) != 0 };
+        let has_caret_rect = !gti.hwndCaret.is_null()
+            && (gti.rcCaret.right > gti.rcCaret.left || gti.rcCaret.bottom > gti.rcCaret.top);
+        let has_gui_caret = gti_ok && ((gti.flags & GUI_CARETBLINKING) != 0 || has_caret_rect);
+
+        let mut caret_screen_pt: Option<POINT> = None;
+        if has_caret_rect {
+            let mut pt = POINT {
+                x: gti.rcCaret.left + (gti.rcCaret.right - gti.rcCaret.left) / 2,
+                y: gti.rcCaret.top + (gti.rcCaret.bottom - gti.rcCaret.top) / 2,
+            };
+            if unsafe { ClientToScreen(gti.hwndCaret, &mut pt) != 0 } {
+                caret_screen_pt = Some(pt);
+            }
+        }
+
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        let ci_ok = unsafe { GetCursorInfo(&mut ci) != 0 };
+        let ibeam = unsafe { LoadCursorW(null_mut(), IDC_IBEAM) };
+        let is_ibeam = ci_ok
+            && (ci.flags & CURSOR_SHOWING) != 0
+            && !ibeam.is_null()
+            && ci.hCursor == ibeam;
+
+        let screen_pt = caret_screen_pt.or_else(|| {
+            if ci_ok {
+                Some(ci.ptScreenPos)
+            } else {
+                let mut pt = POINT::default();
+                (unsafe { GetCursorPos(&mut pt) != 0 }).then_some(pt)
+            }
+        });
+
+        let monitor = self.current_monitor_rect().or_else(|| {
+            let w = f64::from(unsafe { GetSystemMetrics(SM_CXSCREEN) });
+            let h = f64::from(unsafe { GetSystemMetrics(SM_CYSCREEN) });
+            (w >= 1.0 && h >= 1.0).then_some(LogicalDisplayRect {
+                x: 0.0,
+                y: 0.0,
+                width: w,
+                height: h,
+            })
+        });
+
+        let (x, y) = match (screen_pt, monitor) {
+            (Some(pt), Some(mon)) if mon.width >= 1.0 && mon.height >= 1.0 => (
+                Some(((f64::from(pt.x) - mon.x) / mon.width).clamp(0.0, 1.0)),
+                Some(((f64::from(pt.y) - mon.y) / mon.height).clamp(0.0, 1.0)),
+            ),
+            _ => (None, None),
+        };
+
+        TextCaretProbe {
+            active: has_gui_caret || is_ibeam,
+            x,
+            y,
         }
     }
 }

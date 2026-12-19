@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import { createDefaultRemoteRegistry } from "../src/capabilities/registry.ts";
 import {
   applyPointerAcceleration,
+  computeAccelerationGainFromVelocity,
+  eventTimeMs,
   TouchpadGestureEngine,
 } from "../src/capabilities/touchpad.ts";
 import {
@@ -168,4 +170,27 @@ test("builds bidirectional clipboard push, push-and-paste, and pull commands", (
     action: "pull",
     args: {},
   });
+});
+
+test("precision-touchpad S-curve smooths single-frame dt jitter and prefers hardware timeStamp", () => {
+  assert.equal(eventTimeMs({ timeStamp: 1234.5 }), 1234.5);
+
+  const gSlow = computeAccelerationGainFromVelocity(0.05, 1.0);
+  const gMid = computeAccelerationGainFromVelocity(0.9, 1.0);
+  const gFast = computeAccelerationGainFromVelocity(2.5, 1.0);
+  assert.ok(Math.abs(gSlow - 0.8) < 1e-6);
+  assert.ok(gMid > gSlow && gMid < gFast);
+  assert.ok(Math.abs(gFast - 2.65) < 1e-6);
+
+  // Steady glide at 0.3 px/ms followed by a single 4ms coalesced jitter packet (4px / 4ms = 1.0 px/ms)
+  // must be damped by EMA velocity smoothing rather than jumping straight to full 1.0 px/ms gain.
+  const engine = new TouchpadGestureEngine({ sensitivity: 1.0 });
+  engine.onPointerDown(1, 100, 100, 0);
+  engine.onPointerMove(1, 104.8, 100, 16);
+  engine.onPointerMove(1, 109.6, 100, 32);
+  const jitterOut = engine.onPointerMove(1, 113.6, 100, 36);
+  const moveEv = jitterOut.find((e) => e.kind === "move");
+  assert.ok(moveEv && moveEv.kind === "move");
+  const unsmoothedSpike = applyPointerAcceleration(4, 0, 4, 1.0).dx;
+  assert.ok(moveEv.dx <= unsmoothedSpike, "EMA smoothing damps single-frame dt jitter spikes");
 });

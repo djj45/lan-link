@@ -91,6 +91,15 @@ pub enum SystemAction {
     SleepDisplay,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextCaretProbe {
+    pub active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+}
+
 /// Thin OS input injection seam (implemented by Enigo/CGEvent/SendInput in production,
 /// and by in-memory recorders in unit/integration tests).
 pub trait InputSink {
@@ -119,6 +128,9 @@ pub trait InputSink {
     ) {
     }
     fn drag_pointer_norm(&mut self, _phase: DragPhase, _norm_x: f64, _norm_y: f64) {}
+    fn probe_text_caret(&mut self) -> TextCaretProbe {
+        TextCaretProbe::default()
+    }
 }
 
 pub type CommandArgs = BTreeMap<String, String>;

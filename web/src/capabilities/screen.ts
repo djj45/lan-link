@@ -1,4 +1,5 @@
 import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
+import { buildImeCommitCommand } from "./keyboard.ts";
 
 export const SCREEN_FRAME_OPCODE = 0x10;
 export const SCREEN_FRAME_HEADER_BYTES = 12;
@@ -67,6 +68,17 @@ export function buildScreenUnsubscribeCommand(reqId: string): CommandEnvelope {
   return createCommand(reqId, "screen", "unsubscribe");
 }
 
+export function buildNormMoveCommand(
+  reqId: string,
+  normX: number,
+  normY: number,
+): CommandEnvelope {
+  return createCommand(reqId, "pointer", "move_norm", {
+    x: normX.toFixed(4),
+    y: normY.toFixed(4),
+  });
+}
+
 export function buildNormTapCommand(
   reqId: string,
   normX: number,
@@ -93,6 +105,143 @@ export function buildNormDragCommand(
     x: normX.toFixed(4),
     y: normY.toFixed(4),
   });
+}
+
+export interface CaretProbeResult {
+  active: boolean;
+  x?: number;
+  y?: number;
+}
+
+export function buildProbeCaretCommand(reqId: string): CommandEnvelope {
+  return createCommand(reqId, "pointer", "probe_caret");
+}
+
+export function parseCaretProbe(raw?: string): CaretProbeResult | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { active?: unknown; x?: unknown; y?: unknown };
+    return {
+      active: Boolean(parsed.active),
+      x: typeof parsed.x === "number" && Number.isFinite(parsed.x) ? parsed.x : undefined,
+      y: typeof parsed.y === "number" && Number.isFinite(parsed.y) ? parsed.y : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface VisualViewportSnapshot {
+  vvLeft: number;
+  vvTop: number;
+  vvWidth: number;
+  vvHeight: number;
+  keyboardOpen: boolean;
+}
+
+/**
+ * Tracks mobile/tablet visualViewport geometry across both `resizes-content`
+ * and Fullscreen / iOS Safari `overlays-content` modes so soft-keyboard pop-up
+ * immediately shrinks the visible stage and triggers camera focus pan before
+ * the user types a single character.
+ */
+export class VisualViewportTracker {
+  private baselineW = 0;
+  private baselineH = 0;
+  private wasKeyboardOpen = false;
+  private blurHoldUntilMs = -1;
+
+  update(
+    layoutW: number,
+    layoutH: number,
+    vvLeft: number,
+    vvTop: number,
+    vvWidth: number,
+    vvHeight: number,
+    textInputFocused: boolean,
+    nowMs = 0,
+  ): VisualViewportSnapshot {
+    const safeW = Math.max(1, Math.round(vvWidth || layoutW));
+    const safeH = Math.max(1, Math.round(vvHeight || layoutH));
+    const maxH = Math.max(Math.round(layoutH), safeH);
+
+    if (this.baselineW <= 0 || Math.abs(safeW - this.baselineW) > 32) {
+      this.baselineW = safeW;
+      this.baselineH = maxH;
+      this.wasKeyboardOpen = false;
+      this.blurHoldUntilMs = -1;
+    } else if (textInputFocused) {
+      if (maxH > this.baselineH) {
+        this.baselineH = maxH;
+      }
+      this.blurHoldUntilMs = -1;
+    } else if (this.wasKeyboardOpen) {
+      if (this.blurHoldUntilMs < 0) {
+        this.blurHoldUntilMs = nowMs + 600;
+      }
+      if (maxH >= this.baselineH - 40 || nowMs >= this.blurHoldUntilMs) {
+        this.baselineH = maxH;
+        this.wasKeyboardOpen = false;
+        this.blurHoldUntilMs = -1;
+      }
+    } else {
+      this.baselineH = maxH;
+    }
+
+    const keyboardOpen = this.baselineH - safeH >= 90;
+    if (keyboardOpen) {
+      this.wasKeyboardOpen = true;
+    } else if (!textInputFocused) {
+      this.wasKeyboardOpen = false;
+      this.blurHoldUntilMs = -1;
+    }
+
+    return {
+      vvLeft: Math.max(0, Math.round(vvLeft)),
+      vvTop: Math.max(0, Math.round(vvTop)),
+      vvWidth: safeW,
+      vvHeight: safeH,
+      keyboardOpen,
+    };
+  }
+}
+
+export class ScreenMiniKbState {
+  visible = false;
+  pinned = false;
+  autoShown = false;
+
+  toggleManual(): boolean {
+    if (this.visible) {
+      this.visible = false;
+      this.pinned = false;
+      this.autoShown = false;
+    } else {
+      this.visible = true;
+      this.pinned = true;
+      this.autoShown = false;
+    }
+    return this.visible;
+  }
+
+  close(): void {
+    this.visible = false;
+    this.pinned = false;
+    this.autoShown = false;
+  }
+
+  onCaretProbe(active: boolean, inputBusy: boolean): boolean {
+    if (active) {
+      if (!this.visible) {
+        this.visible = true;
+        this.autoShown = true;
+      }
+    } else if (this.visible && this.autoShown && !this.pinned && !inputBusy) {
+      this.visible = false;
+      this.autoShown = false;
+    }
+    return this.visible;
+  }
 }
 
 /**
@@ -194,25 +343,20 @@ export class FullscreenStateController {
   }
 }
 
-/**
- * Computes the zoom factor (>= 1, <= 4) at which 1 desktop frame pixel maps to
- * exactly 1 physical hardware pixel on the client display. Returns 1 when the
- * physical viewport is already at least as large as the desktop frame.
- */
-export function computeOneToOneZoom(
-  devLogicalW: number,
-  devLogicalH: number,
-  imageW: number,
-  imageH: number,
-): number {
-  if (devLogicalW <= 0 || devLogicalH <= 0 || imageW <= 0 || imageH <= 0) {
-    return 1;
-  }
-  const baseScale = Math.min(devLogicalW / imageW, devLogicalH / imageH);
-  if (baseScale >= 1) {
-    return 1;
-  }
-  return Math.min(4, 1 / baseScale);
+export function resolveStageDeviceSize(
+  cssW: number,
+  cssH: number,
+  dpr: number,
+  observedDevW: number,
+  observedDevH: number,
+): { devW: number; devH: number } {
+  const safeDpr = dpr > 0 ? dpr : 1;
+  const estDevW = Math.max(1, Math.round(cssW * safeDpr));
+  const estDevH = Math.max(1, Math.round(cssH * safeDpr));
+  return {
+    devW: observedDevW > 0 && Math.abs(observedDevW - estDevW) <= 2 ? observedDevW : estDevW,
+    devH: observedDevH > 0 && Math.abs(observedDevH - estDevH) <= 2 ? observedDevH : estDevH,
+  };
 }
 
 /**
@@ -240,40 +384,68 @@ export function snapRectToDevicePixels(
 }
 
 /**
- * Manages aspect-ratio-preserving desktop viewport fitting, pinch-to-zoom (1x..4x),
- * pan clamping, and exact inverse mapping from mobile client coordinates (including
- * 90/270-deg portrait-locked landscape projection) to normalized [0..1] desktop coordinates.
+ * Manages desktop viewport fitting (aspect-preserving or full-bleed `stretchFill`),
+ * pinch-to-zoom (1x..4x), pan clamping, and exact inverse mapping from mobile client
+ * coordinates (including 90/270-deg portrait-locked landscape projection) to normalized
+ * [0..1] desktop coordinates.
  */
 export class ScreenViewportTransform {
   zoom = 1;
   panX = 0;
   panY = 0;
+  stretchFill = false;
+  keyboardOpen = false;
+  focusNormX = 0.5;
+  focusNormY = 0.5;
+  private unobstructedLogicalW = 0;
+  private unobstructedLogicalH = 0;
+  private userPannedDuringKb = false;
+
+  constructor(stretchFill = false) {
+    this.stretchFill = stretchFill;
+  }
 
   reset(): void {
     this.zoom = 1;
     this.panX = 0;
     this.panY = 0;
+    this.userPannedDuringKb = false;
   }
 
-  toggleOneToOneOrReset(
-    devLogicalW: number,
-    devLogicalH: number,
-    imageW: number,
-    imageH: number,
-  ): boolean {
-    if (this.zoom > 1.03) {
-      this.reset();
-      return false;
+  setKeyboardFocus(normX: number, normY: number): void {
+    if (Number.isFinite(normX)) {
+      this.focusNormX = Math.max(0, Math.min(1, normX));
     }
-    const targetZoom = computeOneToOneZoom(devLogicalW, devLogicalH, imageW, imageH);
-    if (targetZoom > 1.03) {
-      this.zoom = targetZoom;
+    if (Number.isFinite(normY)) {
+      this.focusNormY = Math.max(0, Math.min(1, normY));
+    }
+    this.userPannedDuringKb = false;
+  }
+
+  setKeyboardOpen(open: boolean): boolean {
+    if (this.keyboardOpen === open) return false;
+    this.keyboardOpen = open;
+    this.userPannedDuringKb = false;
+    if (!open && this.zoom <= 1.03) {
       this.panX = 0;
       this.panY = 0;
-      return true;
     }
+    return true;
+  }
+
+  /**
+   * If pinch-zoomed in (`zoom > 1.03`), resets zoom back to 100% while keeping
+   * `stretchFill`. Otherwise toggles full-bleed `stretchFill` (`铺满`) so 16:10
+   * tablets and 20:9 phones can fill the whole screen with zero black bars.
+   */
+  toggleStretchOrResetZoom(): boolean {
+    if (this.zoom > 1.03) {
+      this.reset();
+      return this.stretchFill;
+    }
+    this.stretchFill = !this.stretchFill;
     this.reset();
-    return false;
+    return this.stretchFill;
   }
 
   computeImageRect(
@@ -285,12 +457,46 @@ export class ScreenViewportTransform {
     if (logicalW <= 0 || logicalH <= 0 || imageW <= 0 || imageH <= 0) {
       return { left: 0, top: 0, width: 0, height: 0 };
     }
-    const baseScale = Math.min(logicalW / imageW, logicalH / imageH);
-    const width = imageW * baseScale * this.zoom;
-    const height = imageH * baseScale * this.zoom;
+    if (!this.keyboardOpen) {
+      this.unobstructedLogicalW = logicalW;
+      this.unobstructedLogicalH = logicalH;
+    }
+
+    let refW = logicalW;
+    let refH = logicalH;
+    if (this.keyboardOpen) {
+      const sameAxisAvailable =
+        this.unobstructedLogicalW > 0 &&
+        this.unobstructedLogicalH > 0 &&
+        (Math.abs(logicalW - this.unobstructedLogicalW) <= 32 ||
+          Math.abs(logicalH - this.unobstructedLogicalH) <= 32);
+      if (sameAxisAvailable) {
+        refW = Math.max(logicalW, this.unobstructedLogicalW);
+        refH = Math.max(logicalH, this.unobstructedLogicalH);
+      } else if (logicalW >= logicalH) {
+        refH = Math.max(logicalH, logicalW * (imageH / imageW));
+      } else {
+        refW = Math.max(logicalW, logicalH * (imageW / imageH));
+      }
+    }
+
+    let width: number;
+    let height: number;
+    if (this.stretchFill) {
+      width = refW * this.zoom;
+      height = refH * this.zoom;
+    } else {
+      const baseScale = Math.min(refW / imageW, refH / imageH);
+      width = imageW * baseScale * this.zoom;
+      height = imageH * baseScale * this.zoom;
+    }
 
     const maxPanX = Math.max(0, (width - logicalW) / 2);
     const maxPanY = Math.max(0, (height - logicalH) / 2);
+    if (this.keyboardOpen && !this.userPannedDuringKb) {
+      this.panX = (0.5 - this.focusNormX) * width;
+      this.panY = (0.5 - this.focusNormY) * height;
+    }
     this.panX = Math.max(-maxPanX, Math.min(maxPanX, this.panX));
     this.panY = Math.max(-maxPanY, Math.min(maxPanY, this.panY));
 
@@ -314,6 +520,9 @@ export class ScreenViewportTransform {
     const nextZoom = Math.max(1, Math.min(4, this.zoom * scaleFactor));
     const ratio = nextZoom / this.zoom;
     this.zoom = nextZoom;
+    if (this.keyboardOpen) {
+      this.userPannedDuringKb = true;
+    }
     this.panX = this.panX * ratio + logicalDeltaPanX;
     this.panY = this.panY * ratio + logicalDeltaPanY;
     this.computeImageRect(logicalW, logicalH, imageW, imageH);
@@ -439,6 +648,278 @@ export class ScreenDecoder {
   }
 }
 
+export type DirectTouchOutput =
+  | { kind: "tap"; normX: number; normY: number; button: "left" | "right"; clicks: 1 | 2 }
+  | { kind: "move_norm"; normX: number; normY: number }
+  | { kind: "scroll"; dx: number; dy: number; dtMs: number }
+  | { kind: "drag"; phase: "start" | "move" | "end"; normX: number; normY: number }
+  | { kind: "pinch_pan"; scaleFactor: number; panDx: number; panDy: number };
+
+export type NormResolver = (clientX: number, clientY: number) => { x: number; y: number } | null;
+
+export const DIRECT_TOUCH_DRAG_HOLD_MS = 260;
+export const DIRECT_TOUCH_RIGHT_CLICK_MS = 560;
+
+/**
+ * Direct-touch screen gesture engine:
+ * - Quick 1-finger swipe (`zoom <= 1.05`): positions cursor at touch point and scrolls webpage smoothly
+ * - Quick 1-finger swipe (`zoom > 1.05`): pans the zoomed viewport
+ * - Hold >= 260ms + drag (or double-tap + drag, or physical mouse drag): left-button desktop drag / selection
+ * - Stationary hold (>= 420ms lift or >= 560ms timer): right-click
+ * - Tap / double-tap: single / double left-click
+ * - 2-finger pinch & pan: zoom 1x..4x
+ */
+export class DirectTouchGestureEngine {
+  private readonly pointers = new Map<number, { x: number; y: number }>();
+  private downTimeMs = 0;
+  private lastMoveMs = 0;
+  private downPos = { x: 0, y: 0 };
+  private totalTravel = 0;
+  private maxTouches = 0;
+  private mode: "idle" | "scroll" | "pan" | "drag" | "pinch" = "idle";
+  private dragArmed = false;
+  private doubleTapCandidate = false;
+  private rightClickFired = false;
+  private lastLeftTapMs = -1000;
+  private lastLeftTapNorm = { x: -1, y: -1 };
+  private prevPinchDist = 0;
+  private prevPinchMid = { x: 0, y: 0 };
+  private scrollRemX = 0;
+  private scrollRemY = 0;
+
+  onPointerDown(
+    pointerId: number,
+    clientX: number,
+    clientY: number,
+    pointerType: string,
+    nowMs: number,
+    toNorm: NormResolver,
+  ): DirectTouchOutput[] {
+    const out: DirectTouchOutput[] = [];
+    if (this.pointers.size === 0) {
+      this.downTimeMs = nowMs;
+      this.lastMoveMs = nowMs;
+      this.downPos = { x: clientX, y: clientY };
+      this.totalTravel = 0;
+      this.maxTouches = 0;
+      this.mode = "idle";
+      this.dragArmed = pointerType === "mouse";
+      this.rightClickFired = false;
+      this.scrollRemX = 0;
+      this.scrollRemY = 0;
+
+      const norm = pointerType !== "mouse" ? toNorm(clientX, clientY) : null;
+      this.doubleTapCandidate = Boolean(
+        norm &&
+          nowMs - this.lastLeftTapMs <= 320 &&
+          Math.hypot(norm.x - this.lastLeftTapNorm.x, norm.y - this.lastLeftTapNorm.y) <= 0.05,
+      );
+    }
+
+    this.pointers.set(pointerId, { x: clientX, y: clientY });
+    this.maxTouches = Math.max(this.maxTouches, this.pointers.size);
+
+    if (this.pointers.size === 2) {
+      if (this.mode === "drag") {
+        const norm = toNorm(clientX, clientY) ?? toNorm(this.downPos.x, this.downPos.y);
+        if (norm) {
+          out.push({ kind: "drag", phase: "end", normX: norm.x, normY: norm.y });
+        }
+      }
+      this.mode = "pinch";
+      const pts = Array.from(this.pointers.values());
+      this.prevPinchDist = Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y);
+      this.prevPinchMid = {
+        x: (pts[0]!.x + pts[1]!.x) / 2,
+        y: (pts[0]!.y + pts[1]!.y) / 2,
+      };
+    }
+    return out;
+  }
+
+  onDragHoldTimer(): boolean {
+    if (
+      this.pointers.size === 1 &&
+      this.maxTouches === 1 &&
+      this.mode === "idle" &&
+      this.totalTravel < 10 &&
+      !this.rightClickFired
+    ) {
+      this.dragArmed = true;
+      return true;
+    }
+    return false;
+  }
+
+  onRightClickTimer(toNorm: NormResolver): DirectTouchOutput[] {
+    if (
+      this.pointers.size === 1 &&
+      this.maxTouches === 1 &&
+      this.mode === "idle" &&
+      this.totalTravel < 10 &&
+      !this.rightClickFired
+    ) {
+      const norm = toNorm(this.downPos.x, this.downPos.y);
+      if (norm) {
+        this.rightClickFired = true;
+        this.dragArmed = false;
+        this.lastLeftTapMs = -1000;
+        return [{ kind: "tap", normX: norm.x, normY: norm.y, button: "right", clicks: 1 }];
+      }
+    }
+    return [];
+  }
+
+  onPointerMove(
+    pointerId: number,
+    clientX: number,
+    clientY: number,
+    nowMs: number,
+    rot: ScreenRotationDeg,
+    zoom: number,
+    naturalScroll: boolean,
+    toNorm: NormResolver,
+  ): DirectTouchOutput[] {
+    const prev = this.pointers.get(pointerId);
+    if (!prev) return [];
+    const dx = clientX - prev.x;
+    const dy = clientY - prev.y;
+    const stepDist = Math.hypot(dx, dy);
+    const dtMs = Math.max(1, Math.round(nowMs - this.lastMoveMs));
+    this.lastMoveMs = nowMs;
+    this.pointers.set(pointerId, { x: clientX, y: clientY });
+    const prevTravel = this.totalTravel;
+    this.totalTravel += stepDist;
+
+    if (this.pointers.size === 2) {
+      const pts = Array.from(this.pointers.values());
+      const dist = Math.max(12, Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y));
+      const mid = { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
+      const scaleFactor = this.prevPinchDist > 0 ? dist / this.prevPinchDist : 1;
+      const lPan = physicalDeltaToLogical(
+        mid.x - this.prevPinchMid.x,
+        mid.y - this.prevPinchMid.y,
+        rot,
+      );
+      this.prevPinchDist = dist;
+      this.prevPinchMid = mid;
+      this.mode = "pinch";
+      return [{ kind: "pinch_pan", scaleFactor, panDx: lPan.dx, panDy: lPan.dy }];
+    }
+
+    if (this.pointers.size !== 1 || this.maxTouches !== 1 || this.rightClickFired) {
+      return [];
+    }
+
+    if (
+      this.mode === "idle" &&
+      prevTravel < 10 &&
+      nowMs - this.downTimeMs >= DIRECT_TOUCH_DRAG_HOLD_MS
+    ) {
+      this.dragArmed = true;
+    }
+
+    if (this.mode === "idle" && this.totalTravel <= 10) {
+      return [];
+    }
+
+    const out: DirectTouchOutput[] = [];
+    if (this.mode === "idle") {
+      if (this.dragArmed || this.doubleTapCandidate) {
+        const startNorm = toNorm(this.downPos.x, this.downPos.y);
+        if (!startNorm) return [];
+        this.mode = "drag";
+        this.lastLeftTapMs = -1000;
+        out.push({ kind: "drag", phase: "start", normX: startNorm.x, normY: startNorm.y });
+      } else if (zoom > 1.05) {
+        this.mode = "pan";
+      } else {
+        this.mode = "scroll";
+        const startNorm = toNorm(this.downPos.x, this.downPos.y);
+        if (startNorm) {
+          out.push({ kind: "move_norm", normX: startNorm.x, normY: startNorm.y });
+        }
+      }
+    }
+
+    if (this.mode === "drag") {
+      const curNorm = toNorm(clientX, clientY);
+      if (curNorm) {
+        out.push({ kind: "drag", phase: "move", normX: curNorm.x, normY: curNorm.y });
+      }
+    } else if (this.mode === "pan") {
+      const lPan = physicalDeltaToLogical(dx, dy, rot);
+      out.push({ kind: "pinch_pan", scaleFactor: 1, panDx: lPan.dx, panDy: lPan.dy });
+    } else if (this.mode === "scroll") {
+      const lDelta = physicalDeltaToLogical(dx, dy, rot);
+      const sign = naturalScroll ? 1 : -1;
+      const exactSx = lDelta.dx * 1.25 * sign + this.scrollRemX;
+      const exactSy = lDelta.dy * 1.25 * sign + this.scrollRemY;
+      const sx = Math.trunc(exactSx);
+      const sy = Math.trunc(exactSy);
+      this.scrollRemX = exactSx - sx;
+      this.scrollRemY = exactSy - sy;
+      if (sx !== 0 || sy !== 0) {
+        out.push({ kind: "scroll", dx: sx, dy: sy, dtMs });
+      }
+    }
+    return out;
+  }
+
+  onPointerUp(
+    pointerId: number,
+    clientX: number,
+    clientY: number,
+    cancelled: boolean,
+    nowMs: number,
+    toNorm: NormResolver,
+  ): DirectTouchOutput[] {
+    this.pointers.delete(pointerId);
+    if (this.pointers.size > 0) return [];
+
+    const finishedMode = this.mode;
+    this.mode = "idle";
+    this.dragArmed = false;
+
+    if (finishedMode === "drag") {
+      const endNorm = toNorm(clientX, clientY) ?? toNorm(this.downPos.x, this.downPos.y);
+      return endNorm
+        ? [{ kind: "drag", phase: "end", normX: endNorm.x, normY: endNorm.y }]
+        : [];
+    }
+
+    if (
+      cancelled ||
+      this.rightClickFired ||
+      finishedMode !== "idle" ||
+      this.maxTouches !== 1 ||
+      this.totalTravel > 10
+    ) {
+      return [];
+    }
+
+    const norm = toNorm(clientX, clientY);
+    if (!norm) return [];
+    const elapsed = nowMs - this.downTimeMs;
+
+    if (elapsed >= 420) {
+      this.lastLeftTapMs = -1000;
+      return [{ kind: "tap", normX: norm.x, normY: norm.y, button: "right", clicks: 1 }];
+    }
+    if (elapsed <= 350) {
+      const isDouble =
+        this.doubleTapCandidate &&
+        nowMs - this.lastLeftTapMs <= 320 &&
+        Math.hypot(norm.x - this.lastLeftTapNorm.x, norm.y - this.lastLeftTapNorm.y) <= 0.05;
+      const clicks: 1 | 2 = isDouble ? 2 : 1;
+      this.lastLeftTapMs = isDouble ? -1000 : nowMs;
+      this.lastLeftTapNorm = norm;
+      return [{ kind: "tap", normX: norm.x, normY: norm.y, button: "left", clicks }];
+    }
+    return [];
+  }
+}
+
 export class ScreenCanvasView {
   private ctx: CanvasRenderingContext2D | null = null;
   private rafId: number | null = null;
@@ -479,7 +960,7 @@ export class ScreenCanvasView {
         onResize();
       });
       try {
-        ro.observe(this.canvas, { box: "device-pixel-content-box" });
+        ro.observe(this.stage, { box: "device-pixel-content-box" });
       } catch {
         ro.observe(this.stage);
       }
@@ -487,67 +968,31 @@ export class ScreenCanvasView {
   }
 
   refreshSize(): void {
-    const rect = this.canvas.getBoundingClientRect();
-    const w = rect.width || this.stage.clientWidth;
-    const h = rect.height || this.stage.clientHeight;
+    // Always measure `this.stage` (never `this.canvas`), so `<canvas width height>`
+    // backing-store mutations can never feed back into layout or orientation checks.
+    const style = window.getComputedStyle(this.stage);
+    const bx =
+      (Number.parseFloat(style.borderLeftWidth) || 0) +
+      (Number.parseFloat(style.borderRightWidth) || 0);
+    const by =
+      (Number.parseFloat(style.borderTopWidth) || 0) +
+      (Number.parseFloat(style.borderBottomWidth) || 0);
+    const rect = this.stage.getBoundingClientRect();
+    const w = (rect.width > bx ? rect.width - bx : 0) || this.stage.clientWidth;
+    const h = (rect.height > by ? rect.height - by : 0) || this.stage.clientHeight;
     if (w > 0 && h > 0) {
       this.cssW = w;
       this.cssH = h;
-      const dpr = window.devicePixelRatio || 1;
-      const estDevW = Math.max(1, Math.round(w * dpr));
-      const estDevH = Math.max(1, Math.round(h * dpr));
-      this.devW =
-        this.observedDevW > 0 && Math.abs(this.observedDevW - estDevW) <= 2
-          ? this.observedDevW
-          : estDevW;
-      this.devH =
-        this.observedDevH > 0 && Math.abs(this.observedDevH - estDevH) <= 2
-          ? this.observedDevH
-          : estDevH;
+      const resolved = resolveStageDeviceSize(
+        w,
+        h,
+        window.devicePixelRatio || 1,
+        this.observedDevW,
+        this.observedDevH,
+      );
+      this.devW = resolved.devW;
+      this.devH = resolved.devH;
     }
-  }
-
-  toggleOneToOneOrReset(
-    frameW: number,
-    frameH: number,
-    transform: ScreenViewportTransform,
-    resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
-  ): void {
-    if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
-    if (this.devW <= 0 || this.devH <= 0 || frameW <= 0 || frameH <= 0) {
-      transform.reset();
-      return;
-    }
-    const rot = resolveRot(this.cssW, this.cssH);
-    const devLogical = toLogicalViewportSize(this.devW, this.devH, rot);
-    transform.toggleOneToOneOrReset(devLogical.width, devLogical.height, frameW, frameH);
-  }
-
-  panByPointerDelta(
-    dx: number,
-    dy: number,
-    frameW: number,
-    frameH: number,
-    transform: ScreenViewportTransform,
-    resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
-  ): boolean {
-    if (transform.zoom <= 1.03 || frameW <= 0 || frameH <= 0) return false;
-    if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
-    if (this.cssW <= 0 || this.cssH <= 0) return false;
-    const rot = resolveRot(this.cssW, this.cssH);
-    const cssLogical = toLogicalViewportSize(this.cssW, this.cssH, rot);
-    const prevX = transform.panX;
-    const prevY = transform.panY;
-    transform.applyPinchAndPan(
-      1,
-      -dx * 0.45,
-      -dy * 0.45,
-      cssLogical.width,
-      cssLogical.height,
-      frameW,
-      frameH,
-    );
-    return Math.abs(transform.panX - prevX) > 0.05 || Math.abs(transform.panY - prevY) > 0.05;
   }
 
   schedule(drawNow: () => void): void {
@@ -560,8 +1005,12 @@ export class ScreenCanvasView {
 
   private context(): CanvasRenderingContext2D | null {
     if (this.ctx) return this.ctx;
+    // Do NOT pass `desynchronized: true`: on 120Hz/LTPO Android tablets,
+    // Chromium's uncomposited SurfaceControl swapchain ping-pongs between
+    // adjacent HardwareBuffers ("identical frames flickering"). Standard
+    // double-buffered VSync compositing eliminates the flicker completely.
     this.ctx =
-      this.canvas.getContext("2d", { alpha: false, desynchronized: true }) ??
+      this.canvas.getContext("2d", { alpha: false }) ??
       this.canvas.getContext("2d");
     return this.ctx;
   }
@@ -579,6 +1028,28 @@ export class ScreenCanvasView {
     }
   }
 
+  syncScaleButton(transform: ScreenViewportTransform): void {
+    const zoomed = transform.zoom > 1.03;
+    const active = zoomed || transform.stretchFill;
+    const btnText = zoomed
+      ? `${Math.round(transform.zoom * 100)}% ↺`
+      : transform.stretchFill
+        ? "铺满 ✓"
+        : "铺满";
+    const zoomKey = `${active ? "1" : "0"}:${btnText}`;
+    if (zoomKey !== this.lastZoomKey) {
+      this.lastZoomKey = zoomKey;
+      this.resetZoomBtn.classList.remove("hidden");
+      this.resetZoomBtn.classList.toggle("active", active);
+      this.resetZoomBtn.textContent = btnText;
+      if (this.floatZoomBtn) {
+        this.floatZoomBtn.classList.remove("hidden");
+        this.floatZoomBtn.classList.toggle("active", active);
+        this.floatZoomBtn.textContent = btnText;
+      }
+    }
+  }
+
   draw(
     bitmap: ImageBitmap | null,
     frameW: number,
@@ -591,6 +1062,7 @@ export class ScreenCanvasView {
     const cssH = this.cssH;
     const devW = this.devW;
     const devH = this.devH;
+    this.syncScaleButton(transform);
     if (cssW <= 0 || cssH <= 0 || devW <= 0 || devH <= 0) return;
 
     const rot = resolveRot(cssW, cssH);
@@ -621,11 +1093,6 @@ export class ScreenCanvasView {
     );
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = "#06080c";
-    ctx.fillRect(0, 0, devW, devH);
-
-    // Disable smoothing completely at exact 1:1 device-pixel match for bit-exact
-    // font rendering; otherwise use Bicubic ("high") to avoid 1080P mipmap blur.
     const exactOneToOne = devRect.width === frameW && devRect.height === frameH;
     ctx.imageSmoothingEnabled = !exactOneToOne;
     if (!exactOneToOne) {
@@ -640,30 +1107,264 @@ export class ScreenCanvasView {
       ctx.translate(0, devH);
       ctx.rotate(-Math.PI / 2);
     }
-    ctx.drawImage(bitmap, devRect.left, devRect.top, devRect.width, devRect.height);
-    ctx.restore();
 
-    const oneToOneZoom = computeOneToOneZoom(devLogical.width, devLogical.height, frameW, frameH);
-    const zoomed = transform.zoom > 1.03;
-    const canOneToOne = oneToOneZoom > 1.03;
-    const isOneToOne = zoomed && canOneToOne && Math.abs(transform.zoom - oneToOneZoom) <= 0.02;
-    const showBtn = zoomed || canOneToOne;
-    const btnText = !zoomed
-      ? "1:1"
-      : isOneToOne
-        ? "1:1 ✓"
-        : `${Math.round(transform.zoom * 100)}%`;
-    const zoomKey = showBtn ? `${zoomed ? "1" : "0"}:${btnText}` : "";
-    if (zoomKey !== this.lastZoomKey) {
-      this.lastZoomKey = zoomKey;
-      this.resetZoomBtn.classList.toggle("hidden", !showBtn);
-      this.resetZoomBtn.classList.toggle("active", zoomed);
-      this.resetZoomBtn.textContent = btnText;
-      if (this.floatZoomBtn) {
-        this.floatZoomBtn.classList.toggle("hidden", !showBtn);
-        this.floatZoomBtn.classList.toggle("active", zoomed);
-        this.floatZoomBtn.textContent = btnText;
+    // Only fill letterbox strips outside `devRect` (0 fillRects in `铺满` mode),
+    // never flashing `#06080c` underneath the active desktop area.
+    const lw = devLogical.width;
+    const lh = devLogical.height;
+    ctx.fillStyle = "#06080c";
+    if (devRect.top > 0) {
+      ctx.fillRect(0, 0, lw, devRect.top);
+    }
+    const bot = devRect.top + devRect.height;
+    if (bot < lh) {
+      ctx.fillRect(0, bot, lw, lh - bot);
+    }
+    const topClamp = Math.max(0, devRect.top);
+    const hClamp = Math.min(lh, bot) - topClamp;
+    if (hClamp > 0) {
+      if (devRect.left > 0) {
+        ctx.fillRect(0, topClamp, devRect.left, hClamp);
+      }
+      const right = devRect.left + devRect.width;
+      if (right < lw) {
+        ctx.fillRect(right, topClamp, lw - right, hClamp);
       }
     }
+
+    ctx.drawImage(bitmap, devRect.left, devRect.top, devRect.width, devRect.height);
+    ctx.restore();
   }
+}
+
+export interface ScreenInputController {
+  onCaretDetected: (active: boolean) => void;
+  scheduleCaretProbe: (hintNorm?: { x: number; y: number }) => void;
+  isEditableFocused: () => boolean;
+  isKeyboardOpen: () => boolean;
+  syncViewport: () => void;
+}
+
+export interface BindScreenInputOptions {
+  transform: ScreenViewportTransform;
+  nextReqId: () => string;
+  sendCommand: (
+    cmd: CommandEnvelope,
+    onReply?: (data: string | undefined, ok: boolean) => void,
+  ) => void;
+  onViewportUpdated: () => void;
+}
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  "range",
+  "button",
+  "checkbox",
+  "radio",
+  "file",
+  "submit",
+  "reset",
+]);
+
+export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInputController {
+  const miniKb = document.getElementById("screen-mini-kb")!;
+  const quickInput = document.getElementById("screen-quick-input") as HTMLInputElement;
+  const kbToggleBtn = document.getElementById("btn-screen-kb-toggle")!;
+  const floatKbBtn = document.getElementById("btn-float-kb")!;
+  const closeKbBtn = document.getElementById("btn-screen-kb-close")!;
+  const sendTextBtn = document.getElementById("btn-screen-send-text")!;
+  const backspaceBtn = document.getElementById("btn-screen-backspace")!;
+  const enterBtn = document.getElementById("btn-screen-enter")!;
+
+  const kbState = new ScreenMiniKbState();
+  const vvTracker = new VisualViewportTracker();
+  let lastKeyboardOpen = false;
+  let probeTimer: number | null = null;
+  let probeGen = 0;
+  let burstTimers: number[] = [];
+
+  const isEditableFocused = (): boolean => {
+    const el = document.activeElement as HTMLElement | null;
+    if (!el) return false;
+    if (el instanceof HTMLTextAreaElement) return true;
+    if (el instanceof HTMLInputElement) {
+      return !NON_TEXT_INPUT_TYPES.has(el.type);
+    }
+    return el.isContentEditable;
+  };
+
+  const syncMiniKbDom = (): void => {
+    miniKb.classList.toggle("hidden", !kbState.visible);
+    kbToggleBtn.classList.toggle("active", kbState.visible);
+    floatKbBtn.classList.toggle("active", kbState.visible);
+  };
+
+  const syncViewport = (): void => {
+    const vv = window.visualViewport;
+    const snap = vvTracker.update(
+      window.innerWidth,
+      window.innerHeight,
+      vv ? vv.offsetLeft : 0,
+      vv ? vv.offsetTop : 0,
+      vv ? vv.width : window.innerWidth,
+      vv ? vv.height : window.innerHeight,
+      isEditableFocused(),
+      performance.now(),
+    );
+
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty("--vv-left", `${snap.vvLeft}px`);
+    rootStyle.setProperty("--vv-top", `${snap.vvTop}px`);
+    rootStyle.setProperty("--vv-width", `${snap.vvWidth}px`);
+    rootStyle.setProperty("--vv-height", `${snap.vvHeight}px`);
+    document.body.classList.toggle("kb-open", snap.keyboardOpen);
+
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+
+    lastKeyboardOpen = snap.keyboardOpen;
+    opts.transform.setKeyboardOpen(snap.keyboardOpen);
+    opts.onViewportUpdated();
+  };
+
+  const scheduleBurstSync = (): void => {
+    for (const id of burstTimers) window.clearTimeout(id);
+    burstTimers = [
+      window.setTimeout(syncViewport, 50),
+      window.setTimeout(syncViewport, 140),
+      window.setTimeout(syncViewport, 280),
+    ];
+  };
+
+  const toggleManualKb = (): void => {
+    const visible = kbState.toggleManual();
+    syncMiniKbDom();
+    if (visible) {
+      quickInput.focus();
+    } else {
+      quickInput.blur();
+    }
+    syncViewport();
+    scheduleBurstSync();
+  };
+
+  kbToggleBtn.addEventListener("click", toggleManualKb);
+  floatKbBtn.addEventListener("click", toggleManualKb);
+  closeKbBtn.addEventListener("click", () => {
+    kbState.close();
+    quickInput.blur();
+    syncMiniKbDom();
+    syncViewport();
+    scheduleBurstSync();
+  });
+
+  // Prevent mobile tap on Send / Backspace / Enter from blurring quickInput and collapsing IME.
+  for (const btn of [sendTextBtn, backspaceBtn, enterBtn]) {
+    btn.addEventListener("pointerdown", (ev) => ev.preventDefault());
+  }
+
+  let quickComposing = false;
+  const sendQuickText = (): void => {
+    const cmd = buildImeCommitCommand(opts.nextReqId(), quickInput.value);
+    if (cmd) {
+      opts.sendCommand(cmd);
+      quickInput.value = "";
+    }
+  };
+
+  quickInput.addEventListener("compositionstart", () => {
+    quickComposing = true;
+  });
+  quickInput.addEventListener("compositionend", () => {
+    quickComposing = false;
+  });
+  quickInput.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || quickComposing || ev.keyCode === 229) return;
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (quickInput.value.length > 0) {
+        sendQuickText();
+      } else {
+        opts.sendCommand(createCommand(opts.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
+      }
+    } else if (ev.key === "Backspace" && quickInput.value.length === 0) {
+      ev.preventDefault();
+      opts.sendCommand(
+        createCommand(opts.nextReqId(), "keyboard", "shortcut", { key: "Backspace" }),
+      );
+    }
+  });
+  sendTextBtn.addEventListener("click", sendQuickText);
+  backspaceBtn.addEventListener("click", () => {
+    opts.sendCommand(createCommand(opts.nextReqId(), "keyboard", "shortcut", { key: "Backspace" }));
+  });
+  enterBtn.addEventListener("click", () => {
+    if (quickInput.value.length > 0) sendQuickText();
+    opts.sendCommand(createCommand(opts.nextReqId(), "keyboard", "shortcut", { key: "Return" }));
+  });
+
+  window.visualViewport?.addEventListener("resize", syncViewport);
+  window.visualViewport?.addEventListener("scroll", syncViewport);
+  document.addEventListener("focusin", () => {
+    syncViewport();
+    scheduleBurstSync();
+  });
+  document.addEventListener("focusout", () => {
+    syncViewport();
+    scheduleBurstSync();
+  });
+
+  const onCaretDetected = (active: boolean): void => {
+    const inputBusy = document.activeElement === quickInput || quickInput.value.length > 0;
+    const prevVisible = kbState.visible;
+    const nextVisible = kbState.onCaretProbe(active, inputBusy);
+    if (nextVisible !== prevVisible || lastKeyboardOpen) {
+      syncMiniKbDom();
+      opts.onViewportUpdated();
+    }
+  };
+
+  const runProbeAttempt = (gen: number, allowRetry: boolean): void => {
+    const cmd = buildProbeCaretCommand(opts.nextReqId());
+    opts.sendCommand(cmd, (data, ok) => {
+      if (gen !== probeGen || !ok) return;
+      const parsed = parseCaretProbe(data);
+      if (!parsed) return;
+      if (parsed.x !== undefined && parsed.y !== undefined) {
+        opts.transform.setKeyboardFocus(parsed.x, parsed.y);
+      }
+      if (parsed.active) {
+        onCaretDetected(true);
+      } else if (allowRetry) {
+        probeTimer = window.setTimeout(() => runProbeAttempt(gen, false), 115);
+      } else {
+        onCaretDetected(false);
+      }
+    });
+  };
+
+  const scheduleCaretProbe = (hintNorm?: { x: number; y: number }): void => {
+    if (hintNorm) {
+      opts.transform.setKeyboardFocus(hintNorm.x, hintNorm.y);
+    }
+    probeGen += 1;
+    const gen = probeGen;
+    if (probeTimer !== null) {
+      window.clearTimeout(probeTimer);
+    }
+    probeTimer = window.setTimeout(() => {
+      probeTimer = null;
+      runProbeAttempt(gen, true);
+    }, 55);
+  };
+
+  syncViewport();
+
+  return {
+    onCaretDetected,
+    scheduleCaretProbe,
+    isEditableFocused,
+    isKeyboardOpen: () => lastKeyboardOpen,
+    syncViewport,
+  };
 }

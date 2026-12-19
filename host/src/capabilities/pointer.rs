@@ -80,6 +80,12 @@ impl Capability for PointerCapability {
                 sink.drag_pointer_norm(phase, nx, ny);
                 Ok(None)
             }
+            "probe_caret" => {
+                let probe = sink.probe_text_caret();
+                let json = serde_json::to_string(&probe)
+                    .map_err(|_| CapabilityError::Unavailable("serialize"))?;
+                Ok(Some(json))
+            }
             other => Err(CapabilityError::UnknownAction {
                 cap: self.name().to_string(),
                 action: other.to_string(),

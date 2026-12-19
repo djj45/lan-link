@@ -1,5 +1,9 @@
 :root {
   color-scheme: dark;
+  --vv-top: 0px;
+  --vv-left: 0px;
+  --vv-width: 100%;
+  --vv-height: 100dvh;
   --bg: #0d1017;
   --surface: #171c26;
   --surface-elevated: #202736;
@@ -23,7 +27,7 @@ body {
   margin: 0;
   padding: 0;
   width: 100%;
-  height: 100dvh;
+  height: 100%;
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
@@ -34,11 +38,23 @@ body {
 }
 
 .shell {
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-width, 100%);
+  height: var(--vv-height, 100dvh);
   display: flex;
   flex-direction: column;
-  height: 100dvh;
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+body.kb-open .shell {
+  padding-bottom: 0;
+}
+
+body.kb-open .tabbar {
+  display: none;
 }
 
 .topbar {
@@ -322,6 +338,14 @@ body {
 
 .panel.active {
   display: flex;
+}
+
+#panel-screen {
+  position: relative;
+}
+
+#panel-keyboard {
+  overflow-y: auto;
 }
 
 .touchpad-toolbar {
@@ -810,19 +834,21 @@ body {
 .screen-stage {
   position: relative;
   flex: 1;
-  min-height: 200px;
+  min-height: 72px;
   touch-action: none;
   border-radius: 16px;
   background: #06080c;
   border: 1px solid var(--border);
   overflow: hidden;
-  display: grid;
-  place-items: center;
 }
 
 #screen-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
+  min-width: 0;
+  min-height: 0;
   display: block;
   touch-action: none;
 }
@@ -848,39 +874,35 @@ body.screen-immersive #pairing-banner {
 }
 
 body.screen-immersive .shell,
-body.screen-immersive .stage,
-body.screen-immersive #panel-screen {
+body.screen-immersive .stage {
   padding: 0 !important;
   margin: 0 !important;
   gap: 0 !important;
-  width: 100vw;
-  height: 100dvh;
+}
+
+body.screen-immersive #panel-screen {
+  position: fixed;
+  top: var(--vv-top, 0px);
+  left: var(--vv-left, 0px);
+  width: var(--vv-width, 100vw);
+  height: var(--vv-height, 100dvh);
+  z-index: 60;
+  padding: 0 !important;
+  margin: 0 !important;
+  gap: 0 !important;
+  background: #06080c;
 }
 
 body.screen-immersive .screen-stage {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
+  flex: 1;
+  min-height: 64px;
+  width: 100%;
   border: none;
   border-radius: 0;
-  width: 100vw;
-  height: 100dvh;
-}
-
-body.screen-immersive .screen-mini-kb {
-  position: fixed;
-  left: max(12px, env(safe-area-inset-left, 12px));
-  right: max(12px, env(safe-area-inset-right, 12px));
-  bottom: max(10px, env(safe-area-inset-bottom, 10px));
-  z-index: 75;
-  background: rgba(23, 28, 38, 0.94);
-  padding: 8px;
-  border-radius: 14px;
-  border: 1px solid var(--border);
 }
 
 .screen-float-dock {
-  position: fixed;
+  position: absolute;
   top: max(12px, env(safe-area-inset-top, 12px));
   right: max(12px, env(safe-area-inset-right, 12px));
   z-index: 95;
@@ -1039,10 +1061,41 @@ body.screen-immersive .screen-mini-kb {
 }
 
 .screen-mini-kb {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, calc(100% - 20px));
+  bottom: max(10px, env(safe-area-inset-bottom, 10px));
+  z-index: 75;
   display: grid;
-  grid-template-columns: 1fr auto auto auto;
+  grid-template-columns: 1fr auto auto auto auto;
   gap: 6px;
   align-items: center;
+  background: rgba(23, 28, 38, 0.95);
+  padding: 7px 8px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+}
+
+body.kb-open .screen-mini-kb {
+  position: static;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  width: 100%;
+  flex-shrink: 0;
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+body.screen-immersive.kb-open .screen-mini-kb {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  padding: 6px max(12px, env(safe-area-inset-right, 12px)) 6px
+    max(12px, env(safe-area-inset-left, 12px));
 }
 
 #screen-quick-input {

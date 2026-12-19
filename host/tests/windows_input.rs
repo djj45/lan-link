@@ -130,3 +130,78 @@ fn windows_relative_pointer_scales_for_4k_displays_without_dropping_subpixel_del
     let mut small = RelativePointer::default();
     assert_eq!(small.scale(3, -2, 1440.0), (3, -2));
 }
+
+#[test]
+fn windows_relative_pointer_bypasses_epp_with_exact_virtual_desktop_coordinates_and_handoff() {
+    use lan_control_host::os_input::windows_events::RelativePointer;
+    let desktop = LogicalDisplayRect {
+        x: -1920.0,
+        y: 0.0,
+        width: 5760.0,
+        height: 2160.0,
+    };
+    let to_phys = |(ax, ay): (i32, i32)| {
+        (
+            (i64::from(ax) * 5760 / 65536) as i32 - 1920,
+            (i64::from(ay) * 2160 / 65536) as i32,
+        )
+    };
+
+    let mut ptr = RelativePointer::default();
+    let mut cursor = (1000, 1000);
+    // Five 1px touchpad steps on a 3840px 4K active display advance exactly +12, -12 physical pixels.
+    for _ in 0..5 {
+        if let Some(abs) = ptr.move_on_desktop(cursor, desktop, 1, -1, 3840.0) {
+            cursor = to_phys(abs);
+        }
+    }
+    assert_eq!(cursor, (1012, 988));
+
+    // Physical PC mouse moves cursor to (-500, 10); RelativePointer resyncs from new cursor position.
+    let jumped = ptr
+        .move_on_desktop((-500, 10), desktop, 10, -20, 1920.0)
+        .map(to_phys)
+        .unwrap();
+    assert_eq!(jumped, (-488, 0), "clamps Y at top edge while still sliding horizontally");
+}
+
+#[test]
+fn pointer_capability_probe_caret_serializes_active_coordinates() {
+    use lan_control_host::capabilities::{
+        pointer::PointerCapability, Capability, CommandArgs, InputSink, MouseButton, SystemAction,
+        TextCaretProbe,
+    };
+
+    struct DummyCaretSink;
+    impl InputSink for DummyCaretSink {
+        fn move_pointer_rel(&mut self, _: i32, _: i32) {}
+        fn scroll_rel(&mut self, _: i32, _: i32) {}
+        fn mouse_click(&mut self, _: MouseButton) {}
+        fn set_mouse_button(&mut self, _: MouseButton, _: bool) {}
+        fn insert_unicode_text(&mut self, _: &str) {}
+        fn press_key_combo(&mut self, _: &[String], _: &str) {}
+        fn trigger_system_action(&mut self, _: SystemAction) {}
+        fn probe_text_caret(&mut self) -> TextCaretProbe {
+            TextCaretProbe {
+                active: true,
+                x: Some(0.35),
+                y: Some(0.92),
+            }
+        }
+    }
+
+    let cap = PointerCapability;
+    let out = cap
+        .execute("probe_caret", &CommandArgs::new(), &mut DummyCaretSink)
+        .unwrap()
+        .unwrap();
+    let parsed: TextCaretProbe = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        parsed,
+        TextCaretProbe {
+            active: true,
+            x: Some(0.35),
+            y: Some(0.92),
+        }
+    );
+}

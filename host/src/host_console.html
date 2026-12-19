@@ -540,7 +540,6 @@
       }
 
       let outgoingPollTimer = null;
-      let autoOpenedPairingUrl = null;
 
       function joinErrorText(code) {
         const map = {
@@ -659,11 +658,29 @@
       function renderOutgoingJoin(out) {
         const box = byId("lan-outgoing-box");
         if (!out) {
+          box.dataset.signature = "";
           box.classList.add("hidden");
           box.replaceChildren();
           stopOutgoingPoll();
           return;
         }
+        const sig = JSON.stringify([
+          out.status,
+          out.targetIp,
+          out.targetPort,
+          out.hostName,
+          out.sasCode,
+          out.pairingUrl || "",
+          out.access || "",
+          out.error || "",
+        ]);
+        if (out.status === "pending") startOutgoingPoll();
+        else stopOutgoingPoll();
+        if (box.dataset.signature === sig) {
+          box.classList.remove("hidden");
+          return;
+        }
+        box.dataset.signature = sig;
         box.classList.remove("hidden");
         box.replaceChildren();
 
@@ -697,34 +714,54 @@
           cancelBtn.addEventListener("click", cancelOutgoingJoin);
           actions.appendChild(cancelBtn);
           box.append(title, sasWrap, sub, actions);
-          startOutgoingPoll();
         } else if (out.status === "approved" && out.pairingUrl) {
-          stopOutgoingPoll();
           const role = out.access === "control" ? "控制与互传" : "仅互传";
           title.textContent = `已通过 ${out.hostName} 的审批（${role}）`;
-          sub.textContent = "一次性配对票据已通过加密通道接收，点击下方按钮即可直接打开对方页面完成配对。";
+          sub.textContent = "点击下方「打开对方页面」完成一次性加密配对（若浏览器开启了全局代理，请确认局域网地址 192.168.* 已设为直连）。";
 
-          const openLink = document.createElement("button");
-          openLink.type = "button";
+          let redeemedOnce = false;
+          const baseOrigin = `http://${out.targetIp}:${out.targetPort}/`;
+          const openLink = document.createElement("a");
           openLink.className = "btn primary";
+          openLink.style.textDecoration = "none";
+          openLink.href = out.pairingUrl;
+          openLink.target = "_blank";
+          openLink.rel = "noopener noreferrer";
           openLink.textContent = "打开对方页面";
           openLink.addEventListener("click", () => {
-            window.open(out.pairingUrl, "_blank", "noopener");
+            if (!redeemedOnce) {
+              redeemedOnce = true;
+              // After the first click opens the single-use ticket tab, point
+              // subsequent clicks to the plain origin so re-clicking reuses the
+              // saved session instead of re-submitting a consumed ticket.
+              setTimeout(() => {
+                openLink.href = baseOrigin;
+                openLink.textContent = "再次打开对方页面";
+              }, 800);
+            }
           });
+
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn";
+          copyBtn.textContent = "复制配对链接";
+          copyBtn.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(out.pairingUrl);
+              copyBtn.textContent = "✓ 已复制";
+            } catch {
+              sub.textContent = "链接：" + out.pairingUrl;
+            }
+          });
+
           const clearBtn = document.createElement("button");
           clearBtn.type = "button";
           clearBtn.className = "btn";
           clearBtn.textContent = "清除记录";
           clearBtn.addEventListener("click", cancelOutgoingJoin);
-          actions.append(openLink, clearBtn);
+          actions.append(openLink, copyBtn, clearBtn);
           box.append(title, sub, actions);
-
-          if (autoOpenedPairingUrl !== out.pairingUrl) {
-            autoOpenedPairingUrl = out.pairingUrl;
-            window.open(out.pairingUrl, "_blank", "noopener");
-          }
         } else {
-          stopOutgoingPoll();
           title.textContent = out.status === "rejected"
             ? `${out.hostName} 已拒绝本次加入申请`
             : out.status === "expired"
@@ -772,7 +809,6 @@
       async function requestJoinTarget(targetIp, targetPort, expectedPubKey) {
         const feedback = byId("lan-join-feedback");
         feedback.textContent = "正在发起加密加入申请…";
-        autoOpenedPairingUrl = null;
         const payload = { targetIp, targetPort };
         if (expectedPubKey) payload.expectedPubKey = expectedPubKey;
         try {
@@ -795,7 +831,6 @@
 
       async function cancelOutgoingJoin() {
         stopOutgoingPoll();
-        autoOpenedPairingUrl = null;
         await consoleFetch("/api/host/lan-join/cancel", { method: "POST" }, true).catch(() => {});
         renderOutgoingJoin(null);
       }

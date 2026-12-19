@@ -3,17 +3,23 @@ import assert from "node:assert/strict";
 
 import {
   buildNormDragCommand,
+  buildNormMoveCommand,
   buildNormTapCommand,
+  buildProbeCaretCommand,
   buildScreenSubscribeCommand,
-  computeOneToOneZoom,
   decodeScreenFrame,
+  DirectTouchGestureEngine,
   FullscreenStateController,
+  parseCaretProbe,
   physicalDeltaToLogical,
   resolveEffectiveRotation,
+  resolveStageDeviceSize,
   SCREEN_FRAME_OPCODE,
   SCREEN_QUALITY_OPTIONS,
+  ScreenMiniKbState,
   ScreenViewportTransform,
   snapRectToDevicePixels,
+  VisualViewportTracker,
 } from "../src/capabilities/screen.ts";
 
 test("decodes 12-byte big-endian ScreenFrame header and JPEG payload", () => {
@@ -197,7 +203,7 @@ test("screen subscribe enables ack flow control and decoder acks active frames o
   assert.deepEqual(acked, [1, 2]);
 });
 
-test("snaps 4K desktop on 2800x1840 tablet to integer physical pixels and toggles exact 1:1 pixel zoom", () => {
+test("snaps 4K desktop on 2800x1840 tablet to integer physical pixels and toggles full-screen stretchFill", () => {
   const transform = new ScreenViewportTransform();
   // Tablet physical screen: 2800x1840, dpr = 2.5 -> CSS viewport: 1120x736
   const cssW = 1120;
@@ -205,24 +211,157 @@ test("snaps 4K desktop on 2800x1840 tablet to integer physical pixels and toggle
   const devW = 2800;
   const devH = 1840;
 
-  // At 100% fit, un-snapped physical top would be (1840 - 1575) / 2 = 132.5 (half-pixel blur).
+  // Aspect-preserving default snaps cleanly to integer physical pixels (no 132.5 half-pixel blur).
   const fitCss = transform.computeImageRect(cssW, cssH, 3840, 2160);
   const fitDev = snapRectToDevicePixels(fitCss, cssW, cssH, devW, devH);
   assert.deepEqual(fitDev, { left: 0, top: 133, width: 2800, height: 1575 });
 
-  // One-tap 1:1 zoom maps 1 PC pixel -> 1 tablet hardware pixel (exact 3840x2160).
-  assert.ok(Math.abs(computeOneToOneZoom(devW, devH, 3840, 2160) - 3840 / 2800) < 1e-9);
-  assert.equal(computeOneToOneZoom(devW, devH, 2560, 1440), 1);
+  // Toggling `铺满` (`stretchFill`) fills the entire 2800x1840 tablet screen with zero black bars
+  // and maps corners and center accurately to normalized [0..1] desktop coordinates.
+  assert.equal(transform.toggleStretchOrResetZoom(), true);
+  assert.equal(transform.stretchFill, true);
+  const fillCss = transform.computeImageRect(cssW, cssH, 3840, 2160);
+  const fillDev = snapRectToDevicePixels(fillCss, cssW, cssH, devW, devH);
+  assert.deepEqual(fillDev, { left: 0, top: 0, width: 2800, height: 1840 });
+  assert.deepEqual(transform.clientToNormalized(0, 0, cssW, cssH, 3840, 2160), { x: 0, y: 0 });
+  assert.deepEqual(transform.clientToNormalized(cssW / 2, cssH / 2, cssW, cssH, 3840, 2160), {
+    x: 0.5,
+    y: 0.5,
+  });
+  assert.deepEqual(transform.clientToNormalized(cssW, cssH, cssW, cssH, 3840, 2160), { x: 1, y: 1 });
 
-  assert.equal(transform.toggleOneToOneOrReset(devW, devH, 3840, 2160), true);
-  const oneToOneCss = transform.computeImageRect(cssW, cssH, 3840, 2160);
-  const oneToOneDev = snapRectToDevicePixels(oneToOneCss, cssW, cssH, devW, devH);
-  assert.equal(oneToOneDev.width, 3840);
-  assert.equal(oneToOneDev.height, 2160);
-  assert.equal(Number.isInteger(oneToOneDev.left), true);
-  assert.equal(Number.isInteger(oneToOneDev.top), true);
-
-  // Tapping again resets back to full-screen fit.
-  assert.equal(transform.toggleOneToOneOrReset(devW, devH, 3840, 2160), false);
+  // When pinched-zoomed in, tapping resets zoom back to 100% first while keeping stretchFill;
+  // tapping again returns to aspect-preserving mode.
+  transform.applyPinchAndPan(1.8, 20, -15, cssW, cssH, 3840, 2160);
+  assert.equal(transform.toggleStretchOrResetZoom(), true);
   assert.equal(transform.zoom, 1);
+  assert.equal(transform.stretchFill, true);
+  assert.equal(transform.toggleStretchOrResetZoom(), false);
+  assert.equal(transform.stretchFill, false);
+
+  // Fractional DPR rounding tolerance keeps hardware devicePixelContentBoxSize (2800 vs 2799),
+  // while rejecting stale portrait dimensions (1280x2592) right after rotating to landscape (2772x1280).
+  assert.deepEqual(resolveStageDeviceSize(1244, 818, 2.25, 2800, 1840), {
+    devW: 2800,
+    devH: 1840,
+  });
+  assert.deepEqual(resolveStageDeviceSize(924, 427, 3, 1280, 2592), {
+    devW: 2772,
+    devH: 1281,
+  });
+});
+
+test("direct-touch engine scrolls on immediate 1-finger swipe and drags only after long-press or double-tap", () => {
+  const engine = new DirectTouchGestureEngine();
+  const toNorm = (x: number, y: number) => ({
+    x: Math.max(0, Math.min(1, x / 1000)),
+    y: Math.max(0, Math.min(1, y / 600)),
+  });
+
+  assert.deepEqual(buildNormMoveCommand("m1", 0.5, 0.25), {
+    id: "m1",
+    cap: "pointer",
+    action: "move_norm",
+    args: { x: "0.5000", y: "0.2500" },
+  });
+
+  // 1. Immediate downward finger swipe ("下滑") moves cursor to touch point and scrolls up (+dy) without dragging.
+  assert.deepEqual(engine.onPointerDown(1, 500, 200, "touch", 100, toNorm), []);
+  const swipeDown = engine.onPointerMove(1, 500, 240, 140, 0, 1, true, toNorm);
+  assert.equal(swipeDown.length, 2);
+  assert.deepEqual(swipeDown[0], { kind: "move_norm", normX: 0.5, normY: 200 / 600 });
+  assert.equal(swipeDown[1]?.kind, "scroll");
+  if (swipeDown[1]?.kind === "scroll") {
+    assert.ok(swipeDown[1].dy > 0, "downward touch swipe scrolls content down (+dy)");
+  }
+  assert.deepEqual(engine.onPointerUp(1, 500, 240, false, 180, toNorm), []);
+
+  // 2. Stationary hold >= 260ms + move triggers left-button desktop drag (start -> move -> end).
+  engine.onPointerDown(2, 300, 300, "touch", 500, toNorm);
+  assert.equal(engine.onDragHoldTimer(), true);
+  const dragMove = engine.onPointerMove(2, 340, 330, 800, 0, 1, true, toNorm);
+  assert.deepEqual(dragMove, [
+    { kind: "drag", phase: "start", normX: 0.3, normY: 0.5 },
+    { kind: "drag", phase: "move", normX: 0.34, normY: 0.55 },
+  ]);
+  assert.deepEqual(engine.onPointerUp(2, 340, 330, false, 840, toNorm), [
+    { kind: "drag", phase: "end", normX: 0.34, normY: 0.55 },
+  ]);
+
+  // 3. Single tap followed immediately by 2nd touch + slide triggers double-tap drag without waiting 260ms.
+  engine.onPointerDown(3, 400, 300, "touch", 1200, toNorm);
+  assert.deepEqual(engine.onPointerUp(3, 400, 300, false, 1280, toNorm), [
+    { kind: "tap", normX: 0.4, normY: 0.5, button: "left", clicks: 1 },
+  ]);
+  engine.onPointerDown(4, 402, 302, "touch", 1400, toNorm);
+  const dblDrag = engine.onPointerMove(4, 450, 302, 1440, 0, 1, true, toNorm);
+  assert.equal(dblDrag[0]?.kind, "drag");
+  assert.equal(dblDrag[0]?.kind === "drag" && dblDrag[0].phase, "start");
+  assert.deepEqual(engine.onPointerUp(4, 450, 302, false, 1500, toNorm), [
+    { kind: "drag", phase: "end", normX: 0.45, normY: 302 / 600 },
+  ]);
+});
+
+test("auto-reveals bottom input bar on desktop caret and pans viewport immediately when IME pops up", () => {
+  assert.deepEqual(buildProbeCaretCommand("p1"), {
+    id: "p1",
+    cap: "pointer",
+    action: "probe_caret",
+    args: {},
+  });
+  assert.deepEqual(parseCaretProbe('{"active":true,"x":0.35,"y":0.92}'), {
+    active: true,
+    x: 0.35,
+    y: 0.92,
+  });
+
+  // 1. Auto-show input bar on text caret, keep open while typing draft, auto-hide on non-text click when idle.
+  const kbState = new ScreenMiniKbState();
+  assert.equal(kbState.onCaretProbe(true, false), true);
+  assert.equal(kbState.autoShown, true);
+  assert.equal(kbState.onCaretProbe(false, true), true, "preserve bar while user draft is active");
+  assert.equal(kbState.onCaretProbe(false, false), false, "auto-hide on non-text click when idle");
+  assert.equal(kbState.toggleManual(), true);
+  assert.equal(kbState.onCaretProbe(false, false), true, "manual pin stays visible until closed");
+  kbState.close();
+  assert.equal(kbState.visible, false);
+
+  // 2. VisualViewportTracker detects soft keyboard across Fullscreen (overlays) and resizes-content,
+  //    without false-triggering on desktop resize or portrait<->landscape rotation.
+  const vv = new VisualViewportTracker();
+  assert.equal(vv.update(1120, 736, 0, 0, 1120, 736, false, 0).keyboardOpen, false);
+  // Desktop window resized vertically without focused input -> NOT a soft keyboard
+  assert.equal(vv.update(1120, 600, 0, 0, 1120, 600, false, 100).keyboardOpen, false);
+  // Restore full tablet height, then user taps input and soft keyboard opens in Fullscreen (layoutH=736, vvHeight=360)
+  vv.update(1120, 736, 0, 0, 1120, 736, false, 200);
+  assert.equal(vv.update(1120, 736, 0, 0, 1120, 360, true, 260).keyboardOpen, true);
+  // Android system chevron hides soft keyboard while input still holds focus
+  assert.equal(vv.update(1120, 736, 0, 0, 1120, 736, true, 400).keyboardOpen, false);
+  // Rotate device to portrait (736x1120) -> resets baseline cleanly
+  assert.equal(vv.update(736, 1120, 0, 0, 736, 1120, false, 500).keyboardOpen, false);
+
+  // 3. ScreenViewportTransform immediately pans camera to clicked cursor when IME pops up,
+  //    preserving full crisp tablet width without squashing or shrinking to a postage stamp.
+  const transform = new ScreenViewportTransform(true); // `铺满` mode on 1120x736 tablet
+  transform.computeImageRect(1120, 736, 3840, 2160);
+
+  // Click bottom input box (e.g. WeChat at normY = 0.92), then IME pops up leaving 1120x360 stage:
+  transform.setKeyboardFocus(0.5, 0.92);
+  transform.setKeyboardOpen(true);
+  const bottomFocusRect = transform.computeImageRect(1120, 360, 3840, 2160);
+  assert.equal(bottomFocusRect.width, 1120, "must preserve full readable desktop width");
+  assert.equal(bottomFocusRect.height, 736, "must not squash desktop vertically when keyboard opens");
+  assert.equal(bottomFocusRect.top, 360 - 736, "pans bottom of desktop flush above input bar");
+  const bottomTap = transform.clientToNormalized(560, 360 - 59, 1120, 360, 3840, 2160);
+  assert.ok(bottomTap && Math.abs(bottomTap.y - 0.92) < 0.01);
+
+  // Click top URL bar (normY = 0.06) while keyboard is open -> pans top of desktop into view:
+  transform.setKeyboardFocus(0.3, 0.06);
+  const topFocusRect = transform.computeImageRect(1120, 360, 3840, 2160);
+  assert.equal(topFocusRect.top, 0, "pans top of desktop into visible area above keyboard");
+
+  // Dismissing IME keyboard restores full unobstructed view:
+  transform.setKeyboardOpen(false);
+  const restored = transform.computeImageRect(1120, 736, 3840, 2160);
+  assert.deepEqual(restored, { left: 0, top: 0, width: 1120, height: 736 });
 });
