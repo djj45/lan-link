@@ -3,58 +3,58 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use lan_control_host::capabilities::CapabilityRegistry;
-use lan_control_host::net_discovery::discover_system_lan_candidates;
 use lan_control_host::os_input::{check_input_permissions, OsInputSink};
 use lan_control_host::pairing::{unix_now_sec, PairingStore};
 use lan_control_host::qr::render_terminal_qr;
-use lan_control_host::server::{build_router, AppState};
+use lan_control_host::server::{serve, AppState};
+use lan_control_host::transport::{LaunchOptions, Mode, Transport};
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("lan-control-host [--open] [--http | --https] [--local-cert | --tls-host NAME --tls-cert CHAIN.pem --tls-key KEY.pem]");
+        println!("The console can switch modes live. The last successful selection is saved in this working directory.");
+        return Ok(());
+    }
     let should_open_console = args.iter().any(|a| a == "--open");
+
+    let options = LaunchOptions::parse(args.into_iter().filter(|arg| arg != "--open"))?;
 
     let port: u16 = std::env::var("LAN_CONTROL_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(9845);
 
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let port = listener.local_addr()?.port();
+    let pairing = PairingStore::load_with_persistence(".lan-control-state.json").map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("Cannot load .lan-control-state.json: {e}"),
+        )
+    })?;
+    let transport=Transport::load(".lan-control-transport.json",options).map_err(|e|
+        std::io::Error::new(e.kind(),format!("Cannot start requested transport. Check .lan-control-transport.json and certificate files. {e}")))?;
+    let mode = transport.mode();
+    let mut pairing = pairing.with_transport(transport);
     let perms = check_input_permissions();
-    let mut pairing =
-        PairingStore::load_with_persistence(".lan-control-state.json").map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("Cannot load .lan-control-state.json: {e}"),
-            )
-        })?;
     let ticket = pairing.current_or_issue_ticket(unix_now_sec(), 1800);
     let host_fp = pairing.host_fingerprint();
-    let sample_lan_urls: Vec<(String, std::net::Ipv4Addr, String)> =
-        discover_system_lan_candidates()
-            .into_iter()
-            .map(|c| {
-                let ip_str = c.ip.to_string();
-                let url = pairing.build_pairing_url(&ip_str, port, &ticket.code);
-                (c.interface_name, c.ip, url)
-            })
-            .collect();
-    let fallback_local_url = pairing.build_pairing_url("127.0.0.1", port, &ticket.code);
+    let sample_lan_urls = pairing.pairing_links(port, &ticket.code);
 
     let registry = CapabilityRegistry::with_defaults();
     let shared_display_rect = Arc::new(Mutex::new(None));
     let sink = Box::new(OsInputSink::with_display_rect(shared_display_rect.clone()));
     let state = AppState::new_live(pairing, registry, shared_display_rect, sink, port);
     let files_dir_display = state.files.root_dir().display().to_string();
-    let app = build_router(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("failed to bind LAN Control port");
-
     let console_url = format!("http://127.0.0.1:{port}/host");
     println!("====================================================");
-    println!("  LAN Control Host listening on 0.0.0.0:{port}");
+    println!(
+        "  LAN Control Host listening on {}://0.0.0.0:{port}",
+        mode.scheme()
+    );
     println!("  Phone ↔ Host encryption · X25519 + ChaCha20-Poly1305 · {host_fp}");
     println!("  Local Host Console: {console_url}");
     println!("  Shared Files Dir  : {files_dir_display}");
@@ -75,9 +75,16 @@ async fn main() -> std::io::Result<()> {
         println!("       {sguide}");
     }
 
-    if let Some((iface, ip, pairing_url)) = sample_lan_urls.first() {
+    if let Some((iface, ip, pairing_url)) = sample_lan_urls
+        .first()
+        .filter(|(_, ip, _)| ip != "127.0.0.1")
+    {
         println!("\nPrimary Wi-Fi/LAN Interface: {iface} ({ip})");
-        println!("Use a trusted LAN. HTTP pages can be modified in transit.\nScan this code with your phone camera on the same Wi-Fi.\n");
+        match mode {
+            Mode::Http => println!("Trusted networks only. Switch to HTTPS in the local console before using an untrusted network."),
+            Mode::Https => println!("HTTPS + WSS. Check certificate setup in the local console. Never bypass a certificate warning."),
+        }
+        println!("Scan this code on the same network. Switching modes invalidates this QR.\n");
         if let Ok(qr) = render_terminal_qr(pairing_url) {
             println!("{qr}");
         }
@@ -89,7 +96,7 @@ async fn main() -> std::io::Result<()> {
             }
         }
     } else {
-        println!("\nNo private LAN IPv4 detected. Local test URL: {fallback_local_url}");
+        println!("\nNo private LAN IPv4 detected. Check the network in the local console.");
     }
 
     if should_open_console {
@@ -99,11 +106,5 @@ async fn main() -> std::io::Result<()> {
         }
     }
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .expect("server error");
-    Ok(())
+    serve(listener, state).await
 }

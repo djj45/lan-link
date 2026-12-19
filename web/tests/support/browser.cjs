@@ -1,6 +1,8 @@
 // Optional real-browser regression. Node handles only the network relay so
 // Chromium sees an ordinary HTTP origin while the Host stays on loopback.
 const assert = require("node:assert/strict");
+const { createHash, X509Certificate } = require("node:crypto");
+const fs = require("node:fs");
 const { chromium } = require("playwright");
 const origin = process.argv[2];
 const phoneOrigin = origin.replace("127.0.0.1", "mobile.lan-control.test");
@@ -134,6 +136,33 @@ async function main() {
     assert.equal(new Set(privateTab.sessions).size, 2);
     assert.equal(privateTab.requests.filter(path => path === "/api/pair").length, 1);
     assert.deepEqual(privateTab.errors, []);
+
+    // Switch using the same console tab. Nothing should be installed on the browser.
+    const plain = new URL(await host.locator("#pairing-url").textContent());
+    assert.equal(plain.protocol, "http:");
+    const disconnected = alice.page.waitForRequest("**/api/session/epoch");
+    await host.locator("#mode-https").click();
+    await host.locator('#mode-https[aria-pressed="true"]').waitFor();
+    const secure = new URL(await host.locator("#pairing-url").textContent());
+    assert.equal(secure.protocol, "https:");
+    assert.ok(plain.hash !== secure.hash);
+    const downloadReady = host.waitForEvent("download");
+    await host.locator("#download-ca").click();
+    const download = await downloadReady;
+    assert.match(download.suggestedFilename(), /\.cer$/);
+    const der = fs.readFileSync(await download.path());
+    assert.equal(new X509Certificate(der).ca, true);
+    const fingerprint = createHash("sha256").update(der).digest("hex").toUpperCase();
+    assert.equal((await host.locator("#tls-fingerprint").textContent()).replace(/\s/g, ""), fingerprint);
+    await host.reload();
+    await host.locator('#mode-https[aria-pressed="true"]').waitFor();
+    await disconnected;
+    host.once("dialog", d => d.accept());
+    await host.locator("#mode-http").click();
+    await host.locator('#mode-http[aria-pressed="true"]').waitFor();
+    assert.equal(new URL(await host.locator("#pairing-url").textContent()).protocol, "http:");
+    assert.equal(await host.locator("#download-ca").isVisible(), false);
+    assert.equal(await alice.connected(), id);
   } finally {
     await browser.close();
   }

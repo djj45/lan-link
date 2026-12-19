@@ -144,6 +144,12 @@ class LanControlApp {
   });
 
   async boot(rawHash: string): Promise<void> {
+    const secure = window.location.protocol === "https:";
+    if (secure) {
+      this.e2eePill.textContent = "🔒 HTTPS 详情";
+      document.getElementById("transport-details")!.textContent =
+        "页面与文件通过 HTTPS 传输，控制连接使用 WSS。遇到浏览器证书警告请停止连接。";
+    }
     this.e2eePill.addEventListener("click", () => this.securityDetails.showModal());
     this.bindTabs();
     this.bindTouchpad();
@@ -188,7 +194,9 @@ class LanControlApp {
         ? "手机上的配对记录已损坏，请重新扫描电脑端二维码。"
         : reason === "legacy"
           ? "配对协议已升级，请重新扫描电脑端二维码。"
-          : "请在可信局域网内使用手机相机扫描电脑端的配对二维码。",
+          : secure
+            ? "请扫描电脑端 HTTPS 模式的配对二维码。"
+            : "请在可信局域网内使用手机相机扫描电脑端的配对二维码。",
     );
   }
 

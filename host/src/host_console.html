@@ -52,13 +52,14 @@
       .badge.warn { background: #2c1d0c; color: #fde68a; border-color: #854d0e; }
       .grid {
         display: grid;
-        grid-template-columns: 300px 1fr;
+        grid-template-columns: 300px minmax(0, 1fr);
         gap: 18px;
       }
       @media (max-width: 720px) {
         .grid { grid-template-columns: 1fr; }
       }
       .card {
+        min-width: 0;
         background: var(--card);
         border: 1px solid var(--border);
         border-radius: 16px;
@@ -96,6 +97,20 @@
       }
       .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
       .btn.danger { background: #311518; border-color: #7f1d1d; color: #fca5a5; }
+      .btn:disabled { cursor: wait; opacity: .6; }
+      .btn:focus-visible, summary:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+      .transport-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+      .modes { display: inline-flex; padding: 4px; gap: 4px; border-radius: 12px; background: var(--bg); }
+      .modes .btn { background: transparent; color: var(--muted); border-color: transparent; }
+      .modes [aria-pressed="true"] { background: #243554; color: #bfdbfe; border-color: #325895; }
+      #mode-https[aria-pressed="true"] { background: #113622; color: #86efac; border-color: #166534; }
+      #mode-hint { font-size: 13px; line-height: 1.65; color: #cbd5e1; }
+      #tls-info { border-top: 1px solid var(--border); padding-top: 12px; }
+      #tls-fingerprint { display: block; color: #cbd5e1; overflow-wrap: anywhere; margin: 4px 0; }
+      #tls-setup { margin-top: 10px; font-size: 13px; line-height: 1.7; color: #cbd5e1; }
+      #tls-setup summary { cursor: pointer; color: #93c5fd; }
+      #tls-setup ol { padding-left: 20px; margin-bottom: 0; }
+      .device-row .btn { flex-shrink: 0; }
       .url-box {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 12px;
@@ -177,10 +192,39 @@
       <div class="guide hidden" role="alert" id="console-error"></div>
       <div class="guide hidden" id="perm-guide"></div>
 
+      <section class="card" aria-labelledby="transport-title">
+        <div class="transport-row">
+          <h2 id="transport-title">连接模式</h2>
+          <div class="modes" role="group" aria-label="选择连接模式">
+            <button class="btn" type="button" id="mode-http" aria-pressed="false" disabled>HTTP 便捷</button>
+            <button class="btn" type="button" id="mode-https" aria-pressed="false" disabled>HTTPS 安全</button>
+          </div>
+        </div>
+        <div id="mode-hint" role="status">正在读取连接模式…</div>
+        <div class="hidden" id="tls-info">
+          <div class="transport-row">
+            <div class="device-sub">
+              <span id="tls-label"></span>
+              <code id="tls-fingerprint" dir="ltr"></code>
+            </div>
+            <button class="btn" type="button" id="download-ca">导出根证书 .cer</button>
+          </div>
+          <details id="tls-setup">
+            <summary>首次使用，如何让手机信任这台电脑？</summary>
+            <ol>
+              <li>在这台电脑导出公开根证书，通过隔空投送或 USB 传到手机。核对上方 SHA-256 指纹，只信任你自己导出的证书。</li>
+              <li>iPhone 打开证书并在「设置」安装描述文件，再到「通用 → 关于本机 → 证书信任设置」开启对此根证书的完全信任。Android 在系统设置中搜索「安装证书」，选择 CA 证书。受管理设备可能不允许安装。</li>
+              <li>用手机相机扫描下方二维码。出现证书警告请停止连接并检查证书和设备时间。停止使用时请从手机移除这份根证书。</li>
+            </ol>
+          </details>
+        </div>
+        <div class="device-sub">切换时会断开所有手机并更新二维码。两个模式的授权独立，第一次使用各模式都要扫码。</div>
+      </section>
+
       <div class="grid">
         <section class="card">
           <h2>手机相机扫码配对</h2>
-          <div class="device-sub">请只在可信局域网内使用。HTTP 页面可能被篡改。扫码即可控制电脑，请勿分享二维码或链接。</div>
+          <div class="device-sub">扫码即可控制电脑，请勿分享二维码或链接。</div>
           <div class="nic-tabs" id="nic-tabs"></div>
           <div class="qr-box" id="qr-box">加载中…</div>
           <div class="url-box" id="pairing-url"></div>
@@ -190,7 +234,7 @@
         <section class="card">
           <h2>已授权信任设备（Trusted Devices）</h2>
           <p class="device-sub" style="margin: 0">
-            配对一次后手机即可免扫码自动重连；点击「解除授权」会立即切断控制会话。
+            同一地址和模式下可自动重连。解除授权会立即切断该设备的控制会话。
           </p>
           <div class="device-list" id="device-list"></div>
         </section>
@@ -203,7 +247,7 @@
             <div class="device-sub">手机互传经过电脑，文件以明文保存在此。旧文件和直接放入目录的文件仅保留在电脑上。拖入下方区域可向所有已配对手机共享副本。</div>
             <div class="device-sub" id="files-dir-label" style="margin-top:4px"></div>
           </div>
-          <div style="display:flex;gap:8px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
             <label class="btn primary" for="host-file-input">➕ 选择电脑文件发给手机</label>
             <input type="file" id="host-file-input" multiple class="hidden" />
             <button type="button" class="btn" id="btn-reveal-finder">📂 在访达 (Finder) 中打开</button>
@@ -240,9 +284,91 @@
 
       let selectedNicIdx = 0;
       let latestState = null;
+      let switching = false;
+      const byId = id => document.getElementById(id);
+      const modeButtons = { http: byId("mode-http"), https: byId("mode-https") };
+
+      function renderTransport(data) {
+        for (const [mode, button] of Object.entries(modeButtons)) {
+          button.disabled = switching;
+          button.setAttribute("aria-pressed", String(mode === data.mode));
+        }
+        const local = data.tls?.source === "local";
+        byId("tls-info").classList.toggle("hidden", !data.tls);
+        byId("download-ca").classList.toggle("hidden", !local);
+        byId("tls-setup").classList.toggle("hidden", !local);
+        if (!data.tls) {
+          byId("mode-hint").textContent = "仅限可信局域网，扫码即用。HTTP 页面可能被篡改。在不信任的 Wi-Fi 上请切换到 HTTPS。";
+          return;
+        }
+        byId("mode-hint").textContent = local
+          ? "手机首次使用需先信任本机根证书，以后扫码即用。遇到证书警告请勿继续。"
+          : "手机需能通过 " + data.tls.host + " 访问此电脑并信任其证书。遇到证书警告请勿继续。";
+        byId("tls-label").textContent = local ? "本机根证书指纹 · SHA-256" : "服务器证书指纹 · SHA-256";
+        byId("tls-fingerprint").textContent = (local ? data.tls.caSha256 : data.tls.certSha256)
+          .match(/.{1,8}/g).join(" ");
+      }
+
+      function transportError(message) {
+        byId("console-error").textContent = message;
+        byId("console-error").classList.remove("hidden");
+      }
+      for (const [mode, button] of Object.entries(modeButtons)) {
+        button.addEventListener("click", async () => {
+          if (switching || !latestState || latestState.mode === mode) return;
+          if (mode === "http" && !window.confirm("切回 HTTP 后，局域网中的人可能篡改手机页面。请确认当前网络可信。继续切换并断开所有手机？")) return;
+          switching = true;
+          ticketRevision++;
+          renderTransport(latestState);
+          byId("btn-refresh-qr").disabled = true;
+          try {
+            const resp = await consoleFetch("/api/host/mode", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ mode }),
+            });
+            if (resp.ok) {
+              byId("console-error").classList.add("hidden");
+              render(await resp.json());
+            } else if (resp.status === 500) {
+              transportError("未能切换模式，请检查电脑的证书配置、系统时间和配置文件写入权限。");
+            }
+          } catch {
+            transportError("无法确认当前模式，请刷新控制台后再扫码。");
+          } finally {
+            switching = false;
+            ticketRevision++;
+            renderTransport(latestState);
+            byId("btn-refresh-qr").disabled = false;
+            await pollStatus();
+          }
+        });
+      }
+
+      byId("download-ca").addEventListener("click", async () => {
+        const expected = latestState?.tls?.caSha256;
+        if (!expected) return;
+        try {
+          const response = await consoleFetch("/api/host/ca");
+          if (!response.ok) return;
+          const blob = await response.blob();
+          const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+          const fingerprint = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+          if (fingerprint !== expected) throw new Error("certificate_changed");
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(blob);
+          link.download = "LAN-Control-" + expected.slice(0, 8) + ".cer";
+          link.click();
+          setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+        } catch {
+          transportError("未能导出并校验根证书，请刷新控制台后重试。");
+        }
+      });
 
       function render(data) {
+        if (latestState?.mode !== data.mode) selectedNicIdx = 0;
         latestState = data;
+        renderTransport(data);
         const e2eeBadge = document.getElementById("e2ee-badge");
         if (e2eeBadge && data.hostFingerprint) {
           e2eeBadge.textContent = `🔒 手机与电脑之间加密 · 指纹 ${data.hostFingerprint}`;
@@ -323,9 +449,9 @@
 
             const sub = document.createElement("div");
             sub.className = "device-sub";
-            sub.textContent = dev.online
-              ? `在线控制中（活跃连接: ${dev.activeConnections}）`
-              : "当前离线（重开网页可自动重连）";
+            const status = dev.mode !== data.mode ? "当前模式不可用"
+              : dev.online ? "在线 · " + dev.activeConnections + " 个连接" : "离线";
+            sub.textContent = dev.mode.toUpperCase() + " · " + status;
 
             meta.appendChild(name);
             meta.appendChild(sub);
@@ -380,6 +506,7 @@
 
       let ticketRevision = 0;
       async function pollStatus() {
+        if (switching) return;
         const revision = ticketRevision;
         try {
           const resp = await consoleFetch("/api/host/status");

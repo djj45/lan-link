@@ -106,6 +106,17 @@ test("a malformed Noise reply never prompts a static-key retry or leaks a saved 
   assert.deepEqual(paths, ["/api/session/epoch", "/api/session/open"]);
 });
 
+test("a transport switch before authentication does not revoke the saved device", async t => {
+  let beforeOpen = true;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/api/session/epoch" && !beforeOpen) return new Response("A".repeat(22));
+    return new Response("wrong_transport", { status: 403 });
+  });
+  assert.equal((await verifyStoredSession(phone())).status, "retry");
+  beforeOpen = false;
+  assert.equal((await verifyStoredSession(phone())).status, "retry");
+});
+
 test("verification separates offline, revoked, malformed and unauthenticated sessions", async t => {
   let code = 0;
   const mock = t.mock.method(globalThis, "fetch", async (path: string) => {

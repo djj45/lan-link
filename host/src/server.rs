@@ -1,4 +1,6 @@
 mod console;
+mod listener;
+pub use listener::serve;
 mod pair;
 mod session;
 
@@ -218,6 +220,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/files/download", post(api_files_download))
         .route("/ws", get(ws_upgrade))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            listener::guard,
+        ))
         .merge(console::routes(state.clone()))
         .with_state(state)
 }

@@ -122,7 +122,9 @@ function rejected(code: number): Verification {
 async function negotiate(saved: StoredSession, signal: AbortSignal): Promise<Verification> {
   const options = { signal, cache: "no-store" as const, redirect: "error" as const };
   const boot = await fetch("/api/session/epoch", options);
-  if (!boot.ok) return rejected(boot.status);
+  // The public epoch request carries no identity. A listener changing
+  // protocol can reject it, but cannot revoke this particular pairing here.
+  if (!boot.ok) return { status: "retry" };
   const epoch = await boot.text();
   if (!/^[A-Za-z0-9_-]{22}$/.test(epoch)) return { status: "invalid" };
   const credential = sessionMasterKey(saved);
@@ -136,6 +138,7 @@ async function negotiate(saved: StoredSession, signal: AbortSignal): Promise<Ver
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ deviceId: saved.deviceId, epoch, hello }),
     });
+    if (result.status === 403 && await result.text() === "wrong_transport") return { status: "retry" };
     if (!result.ok) return rejected(result.status);
     const data = await result.json() as {reply?: string};
     if (typeof data?.reply !== "string" || data.reply.length !== 107) return { status: "invalid" };

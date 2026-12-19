@@ -26,7 +26,10 @@ _Avoid_: Peer, paired client, authorized device
 A persistent 256-bit credential established by QR-bound X25519 and HKDF-SHA256. A **Trusted Device** and the **Host** use it to authenticate a fresh Noise handshake on each connection and to prove identity during renewal.
 
 **Session Keys**
-Temporary keys derived after a Noise NNpsk0 handshake with fresh X25519 keys on both endpoints. HTTP exchanges and WebSocket frames use separate keys. Only the **Remote** and the **Host** share them. The Host decrypts transfers before forwarding them. Use a trusted LAN because the Remote loads over HTTP.
+Temporary keys derived after a Noise NNpsk0 handshake with fresh X25519 keys on both endpoints. HTTP exchanges and WebSocket frames use separate keys. Only the **Remote** and the **Host** share them. The Host decrypts transfers before forwarding them.
+
+**Connection Mode**
+The **Host** serves the **Remote** over HTTP on a trusted LAN by default. Switching to HTTPS adds browser authentication of the page, TLS and WSS. Each mode has its own **Trusted Device** authorizations. The **Host Console** remains on loopback HTTP.
 
 **Control Session**
 One authenticated live connection between a **Trusted Device** and the **Host**. Closing it invalidates the associated HTTP transfers and session keys. Reconnecting performs a fresh handshake automatically.

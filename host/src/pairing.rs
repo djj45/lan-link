@@ -10,7 +10,9 @@ use std::{fs, io};
 use serde::{Deserialize, Serialize};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use crate::net_discovery::discover_system_lan_candidates;
 use crate::storage::write_private_json;
+use crate::transport::{Mode, Transport};
 
 use crate::crypto::{
     base64url_decode, base64url_encode, derive_pairing_master_key, derive_subkey, hex_decode_32,
@@ -25,6 +27,8 @@ pub struct PairingTicket {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
+    #[serde(default)]
+    pub mode: Mode,
     pub device_id: String,
     pub device_label: String,
     #[serde(default)]
@@ -51,6 +55,7 @@ impl TrustedDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustedDeviceSummary {
+    pub mode: Mode,
     pub device_id: String,
     pub device_label: String,
     pub paired_at_sec: u64,
@@ -194,6 +199,7 @@ impl PairingChallenge {
 }
 
 pub struct PairingStore {
+    pub(crate) transport: Transport,
     host_secret_key: [u8; 32],
     host_public_key: OnceLock<[u8; 32]>,
     trusted_devices: HashMap<String, TrustedDevice>,
@@ -221,6 +227,7 @@ struct PersistedPairingData {
 impl PairingStore {
     pub fn new() -> Self {
         Self {
+            transport: Transport::default(),
             host_secret_key: random_bytes::<32>(),
             host_public_key: OnceLock::new(),
             trusted_devices: HashMap::new(),
@@ -288,6 +295,28 @@ impl PairingStore {
         Ok(store)
     }
 
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.sessions.clear();
+        self.active_ticket = None;
+        self.transport = transport;
+        self
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.transport.mode()
+    }
+
+    pub fn switch_mode(&mut self, mode: Mode) -> io::Result<bool> {
+        // All session and ticket operations share the pairing lock. A failed
+        // TLS configuration or disk write leaves the previous mode intact.
+        if !self.transport.switch(mode)? {
+            return Ok(false);
+        }
+        self.sessions.clear();
+        self.active_ticket = None;
+        Ok(true)
+    }
+
     pub fn host_public_key(&self) -> [u8; 32] {
         *self
             .host_public_key
@@ -303,10 +332,36 @@ impl PairingStore {
     }
 
     pub fn build_pairing_url(&self, host_ip: &str, port: u16, ticket_code: &str) -> String {
+        let policy = self.transport.current();
+        let host = policy.external_host().unwrap_or(host_ip);
         format!(
-            "http://{host_ip}:{port}/#ticket={ticket_code}&pk={}",
+            "{}://{host}:{port}/#ticket={ticket_code}&pk={}",
+            self.mode().scheme(),
             self.host_public_key_b64()
         )
+    }
+
+    /// All QR surfaces share the exact same authority and URL scheme.
+    pub fn pairing_links(&self, port: u16, ticket_code: &str) -> Vec<(String, String, String)> {
+        let policy = self.transport.current();
+        let mut addresses = if let Some(domain) = policy.external_host() {
+            vec![("TLS".to_owned(), domain.to_owned())]
+        } else {
+            discover_system_lan_candidates()
+                .into_iter()
+                .map(|c| (c.interface_name, c.ip.to_string()))
+                .collect::<Vec<_>>()
+        };
+        if addresses.is_empty() {
+            addresses.push(("lo0".into(), "127.0.0.1".into()));
+        }
+        addresses
+            .into_iter()
+            .map(|(name, address)| {
+                let url = self.build_pairing_url(&address, port, ticket_code);
+                (name, address, url)
+            })
+            .collect()
     }
 
     fn save_devices(
@@ -417,6 +472,9 @@ impl PairingStore {
             return Err(PairingError::DeviceIdUnavailable);
         }
         if let Some(previous) = self.trusted_devices.get(&id) {
+            if previous.mode != self.mode() {
+                return Err(PairingError::DeviceIdUnavailable);
+            }
             // A fresh QR authorizes a new device. Keeping a previous identity
             // also requires its old key, bound to this new handshake.
             let old = previous
@@ -435,6 +493,7 @@ impl PairingStore {
             }
         }
         let trusted = TrustedDevice {
+            mode: self.mode(),
             device_id: id.clone(),
             device_label: initial_label(&inner.device_label),
             master_key_hex: hex_encode(&master[..]),
@@ -476,7 +535,9 @@ impl PairingStore {
     }
 
     pub fn get_trusted_device(&self, device_id: &str) -> Option<&TrustedDevice> {
-        self.trusted_devices.get(device_id)
+        self.trusted_devices
+            .get(device_id)
+            .filter(|d| d.mode == self.mode())
     }
 
     pub fn revoke_device(&mut self, device_id: &str) -> io::Result<bool> {
@@ -514,8 +575,7 @@ impl PairingStore {
     }
 
     pub fn device_label(&self, device_id: &str) -> Option<String> {
-        self.trusted_devices
-            .get(device_id)
+        self.get_trusted_device(device_id)
             .map(|d| d.device_label.clone())
     }
 
@@ -524,6 +584,7 @@ impl PairingStore {
             .trusted_devices
             .values()
             .map(|d| TrustedDeviceSummary {
+                mode: d.mode,
                 device_id: d.device_id.clone(),
                 device_label: d.device_label.clone(),
                 paired_at_sec: d.paired_at_sec,

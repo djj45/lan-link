@@ -2,12 +2,12 @@ use super::{is_loopback_peer, AppState};
 use crate::{
     crypto::{base64url_encode, random_bytes},
     file_transfer::SharedFileEntry,
-    net_discovery::discover_system_lan_candidates,
     os_input::{check_input_permissions, PermissionStatus},
     pairing::unix_now_sec,
     peer_hub::FileShareOrigin,
     qr::render_svg_qr,
     screen_stream::request_screen_capture_permission,
+    transport::{Mode, TlsDetails},
 };
 use axum::{
     body::Body,
@@ -26,6 +26,11 @@ pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/host", get(serve_host_console))
         .route("/api/host/status", get(api_host_status))
         .route("/api/host/ticket", post(api_host_refresh_ticket))
+        .route(
+            "/api/host/mode",
+            post(api_host_mode).layer(DefaultBodyLimit::max(128)),
+        )
+        .route("/api/host/ca", get(api_host_ca))
         .route("/api/host/revoke", post(api_host_revoke_device))
         .route(
             "/api/host/request-screen-permission",
@@ -47,7 +52,12 @@ async fn guard(
 ) -> Response {
     let headers = request.headers();
     let deny = || (StatusCode::FORBIDDEN, "console_access_denied").into_response();
-    if !is_loopback_peer(peer) {
+    if !is_loopback_peer(peer)
+        || request
+            .extensions()
+            .get::<super::listener::TlsAuthority>()
+            .is_some()
+    {
         return deny();
     }
     let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
@@ -110,6 +120,7 @@ struct HostNicOption {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostDeviceView {
+    mode: Mode,
     device_id: String,
     device_label: String,
     paired_at_sec: u64,
@@ -120,6 +131,8 @@ struct HostDeviceView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HostConsoleStatusResponse {
+    mode: Mode,
+    tls: Option<TlsDetails>,
     ok: bool,
     port: u16,
     e2ee_enabled: bool,
@@ -139,7 +152,7 @@ async fn build_host_status_payload(
     force_new_ticket: bool,
 ) -> HostConsoleStatusResponse {
     let now = unix_now_sec();
-    let (ticket, devices, host_fp, host_pk_b64) = {
+    let (ticket, devices, host_fp, links, policy) = {
         let mut store = state.pairing.lock().expect("pairing lock");
         let t = if force_new_ticket {
             store.issue_random_ticket(now, 1800)
@@ -152,6 +165,7 @@ async fn build_host_status_payload(
             .map(|d| {
                 let count = store.active_connections(&d.device_id);
                 HostDeviceView {
+                    mode: d.mode,
                     device_id: d.device_id,
                     device_label: d.device_label,
                     paired_at_sec: d.paired_at_sec,
@@ -160,51 +174,32 @@ async fn build_host_status_payload(
                 }
             })
             .collect();
+        let links = store.pairing_links(state.port, &t.code);
         (
             t,
             devices,
             store.host_fingerprint(),
-            store.host_public_key_b64(),
+            links,
+            store.transport.current(),
         )
     };
 
-    let candidates = discover_system_lan_candidates();
-    let mut nics: Vec<HostNicOption> = candidates
+    let nics = links
         .into_iter()
-        .map(|c| {
-            let ip_str = c.ip.to_string();
-            let url = format!(
-                "http://{}:{}/#ticket={}&pk={}",
-                ip_str, state.port, ticket.code, host_pk_b64
-            );
-            let svg = render_svg_qr(&url).unwrap_or_default();
-            HostNicOption {
-                interface_name: c.interface_name,
-                ip: ip_str,
-                pairing_url: url,
-                qr_svg: svg,
-            }
+        .map(|(interface_name, ip, url)| HostNicOption {
+            interface_name,
+            ip,
+            qr_svg: render_svg_qr(&url).unwrap_or_default(),
+            pairing_url: url,
         })
         .collect();
-
-    if nics.is_empty() {
-        let url = format!(
-            "http://127.0.0.1:{}/#ticket={}&pk={}",
-            state.port, ticket.code, host_pk_b64
-        );
-        let svg = render_svg_qr(&url).unwrap_or_default();
-        nics.push(HostNicOption {
-            interface_name: "lo0".to_string(),
-            ip: "127.0.0.1".to_string(),
-            pairing_url: url,
-            qr_svg: svg,
-        });
-    }
 
     let files = state.files.list_files().await.unwrap_or_default();
     let files_dir = state.files.root_dir().display().to_string();
 
     HostConsoleStatusResponse {
+        mode: policy.mode(),
+        tls: policy.details(),
         ok: true,
         port: state.port,
         e2ee_enabled: true,
@@ -218,6 +213,61 @@ async fn build_host_status_payload(
         nics,
         devices,
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeChange {
+    mode: Mode,
+}
+
+async fn api_host_mode(
+    State(state): State<Arc<AppState>>,
+    Json(change): Json<ModeChange>,
+) -> Response {
+    let shared = state.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        shared
+            .pairing
+            .lock()
+            .expect("pairing lock")
+            .switch_mode(change.mode)
+    })
+    .await;
+    match updated {
+        Ok(Ok(changed)) => {
+            if changed {
+                state
+                    .peers
+                    .notify_peers_updated(state.collect_online_peers());
+            }
+            Json(build_host_status_payload(&state, false).await).into_response()
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "transport_change_failed").into_response(),
+    }
+}
+
+async fn api_host_ca(State(state): State<Arc<AppState>>) -> Response {
+    let policy = state
+        .pairing
+        .lock()
+        .expect("pairing lock")
+        .transport
+        .current();
+    let Some(root) = policy.root() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/pkix-cert"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=lan-control-root.cer",
+            ),
+        ],
+        root.to_vec(),
+    )
+        .into_response()
 }
 
 async fn api_host_status(State(state): State<Arc<AppState>>) -> Response {

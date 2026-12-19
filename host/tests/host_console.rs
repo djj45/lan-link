@@ -67,6 +67,7 @@ async fn console_requires_local_peer_expected_authority_and_same_origin() {
             "192.168.1.33:123".parse::<SocketAddr>().unwrap(),
         )),
         request("/api/host/status", local),
+        request("/api/host/ca", local),
         request("/api/host/status", local)
             .header("x-console-token", &key)
             .header("sec-fetch-site", "cross-site"),
@@ -90,6 +91,7 @@ async fn console_requires_local_peer_expected_authority_and_same_origin() {
     }
     for route in [
         "ticket",
+        "mode",
         "revoke",
         "request-screen-permission",
         "files/upload",
@@ -148,4 +150,67 @@ async fn console_get_without_origin_and_same_origin_refresh_work_and_token_expir
     // Only this error asks an open console to reload after Host restart.
     let body = to_bytes(response.into_body(), 100).await.unwrap();
     assert_eq!(body, "console_token_expired");
+}
+
+#[tokio::test]
+async fn only_the_console_can_switch_transport_and_export_the_public_ca() {
+    let router = app();
+    let local = "127.0.0.1:9845";
+    let key = token(&router, local).await;
+    let call = |path: &'static str, body: Option<&'static str>| {
+        let mut req = request(path, local).header("x-console-token", &key);
+        if body.is_some() {
+            req = req
+                .method("POST")
+                .header("origin", "http://127.0.0.1:9845")
+                .header("content-type", "application/json");
+        }
+        router
+            .clone()
+            .oneshot(req.body(Body::from(body.unwrap_or_default())).unwrap())
+    };
+    async fn body(r: axum::response::Response) -> serde_json::Value {
+        assert_eq!(r.status(), 200);
+        serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap()
+    }
+    let old = body(call("/api/host/status", None).await.unwrap()).await;
+    assert_eq!(old["mode"], "http");
+    assert_eq!(call("/api/host/ca", None).await.unwrap().status(), 404);
+    let change = "/api/host/mode";
+    let https = Some(r#"{"mode":"https"}"#);
+    let status = body(call(change, https).await.unwrap()).await;
+    assert_eq!(status["mode"], "https");
+    assert_ne!(old["ticketCode"], status["ticketCode"]);
+    assert_eq!(status["tls"]["source"], "local");
+    assert!(status["nics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(
+            |nic| nic["pairingUrl"].as_str().unwrap().starts_with("https://")
+                && nic["qrSvg"].as_str().unwrap().contains("<svg")
+        ));
+    let cert = call("/api/host/ca", None).await.unwrap();
+    assert_eq!(cert.status(), 200);
+    assert_eq!(cert.headers()["cache-control"], "no-store");
+    let cert = to_bytes(cert.into_body(), 16384).await.unwrap();
+    let fp = lan_control_host::crypto::hex_encode(&lan_control_host::crypto::sha256(&cert))
+        .to_uppercase();
+    assert_eq!(status["tls"]["caSha256"], fp);
+    let repeated = body(call(change, https).await.unwrap()).await;
+    assert_eq!(status["ticketCode"], repeated["ticketCode"]);
+    let restored = body(call(change, Some(r#"{"mode":"http"}"#)).await.unwrap()).await;
+    assert_eq!(restored["mode"], "http");
+    assert!(restored["tls"].is_null());
+    assert_ne!(status["ticketCode"], restored["ticketCode"]);
+    assert_eq!(call("/api/host/ca", None).await.unwrap().status(), 404);
+    assert!(call(change, Some(r#"{"mode":"auto"}"#))
+        .await
+        .unwrap()
+        .status()
+        .is_client_error());
+    assert_eq!(
+        body(call(change, https).await.unwrap()).await["tls"]["caSha256"],
+        fp
+    );
 }

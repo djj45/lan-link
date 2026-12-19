@@ -5,11 +5,11 @@ use lan_control_host::{
     file_transfer::FileTransferStore,
     pairing::PairingStore,
     screen_stream::ScreenStreamManager,
-    server::{build_router, AppState},
+    server::{build_router, serve, AppState},
+    transport::Transport,
 };
 use std::{
     fs,
-    net::SocketAddr,
     process::Command,
     sync::{Arc, Mutex},
 };
@@ -18,6 +18,11 @@ use support::SharedRecordingSink;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_pairs_transfers_and_resumes_saved_session_after_host_restart() {
     exercise_remote("remote.mjs", &["pair", "resume"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_and_wss_verify_the_same_local_root_and_resume_after_restart() {
+    exercise_remote("https.mjs", &["pair", "resume"]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -34,7 +39,9 @@ async fn exercise_remote(script: &str, phases: &[&str]) {
         let addr = listener.local_addr().unwrap();
         let sink = SharedRecordingSink::default();
         let state = AppState::with_port_screen_and_files(
-            PairingStore::load_with_persistence(dir.join("state.json")).unwrap(),
+            PairingStore::load_with_persistence(dir.join("state.json"))
+                .unwrap()
+                .with_transport(Transport::load(dir.join("tls.json"), Default::default()).unwrap()),
             CapabilityRegistry::with_defaults(),
             Box::new(sink.clone()),
             Arc::new(ScreenStreamManager::new_headless_for_test(Arc::new(
@@ -43,15 +50,7 @@ async fn exercise_remote(script: &str, phases: &[&str]) {
             FileTransferStore::new(dir.join("files")),
             addr.port(),
         );
-        let app = build_router(state);
-        let task = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
+        let task = tokio::spawn(serve(listener, state));
         let result = Command::new("node")
             .arg(format!("../web/tests/support/{script}"))
             .arg(format!("http://{addr}"))

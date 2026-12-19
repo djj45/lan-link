@@ -12,10 +12,14 @@ import {
 
 import { pairFromQr, verifyStoredSession } from "../../dist/assets/protocol/session_store.js";
 
-const [origin, phase, storage] = process.argv.slice(2);
+const [origin, phase, storage, phoneOrigin = origin] = process.argv.slice(2);
+const secure = new URL(phoneOrigin).protocol === "https:";
 const timer = setTimeout(() => { throw new Error("Remote fixture timed out"); }, 15000);
 const http = globalThis.fetch;
-globalThis.fetch = (url, options) => http(new URL(String(url), origin), options);
+globalThis.fetch = (url, options) => {
+  const management = url === "/host" || String(url).startsWith("/api/host/");
+  return http(new URL(String(url), management ? origin : phoneOrigin), options);
+};
 
 // Only emulate the browser upload transport. All protocol code runs unmodified.
 class Upload extends EventTarget {
@@ -119,7 +123,7 @@ if (phase === "pair") {
   assert.equal((await verifyStoredSession({ ...alice.pairing, hostFingerprint: wrong })).status, "invalid");
 }
 
-const { url, cipher } = buildEncryptedWsConnect(alice, "ws:", new URL(origin).host);
+const { url, cipher } = buildEncryptedWsConnect(alice, secure ? "wss:" : "ws:", new URL(phoneOrigin).host);
 const ws = new WebSocket(url);
 assert.equal(new URL(url).searchParams.get("sid"), alice.id);
 await new Promise((resolve, reject) => {
@@ -156,12 +160,20 @@ if (phase === "resume") {
 const nextTab = await connect(alice.pairing);
 assert.notEqual(alice.id, nextTab.id);
 assert.deepEqual(await list(nextTab), await list(alice));
-await new Promise(resolve => {
-  ws.onclose = resolve;
-  ws.close();
-});
+const closed = new Promise(resolve => { ws.onclose = resolve; });
+if (secure && phase === "resume") await consoleApi("mode", JSON.stringify({ mode: "http" }));
+else ws.close();
+await closed;
+if (secure && phase === "resume") {
+  await consoleApi("mode", JSON.stringify({ mode: "https" }));
+  assert.equal((await encryptedJsonFetch(nextTab, "GET", "/api/peers")).status, 401);
+  const fresh = await connect(alice.pairing);
+  assert.equal((await encryptedJsonFetch(fresh, "GET", "/api/peers")).status, 200);
+  fresh.close();
+} else {
+  assert.equal((await encryptedJsonFetch(nextTab, "GET", "/api/peers")).status, 200);
+}
 assert.equal((await encryptedJsonFetch(alice, "GET", "/api/peers")).status, 401);
-assert.equal((await encryptedJsonFetch(nextTab, "GET", "/api/peers")).status, 200);
 for (const tab of [alice, bob, carol, nextTab]) tab.close();
 assert.throws(() => cipher.sealFrame(1, new Uint8Array()), /session_closed/);
 clearTimeout(timer);
