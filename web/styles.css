@@ -88,7 +88,7 @@ body.kb-open .tabbar {
 }
 
 .computer-current { min-width: 0; display: grid; gap: 3px; }
-.computer-caret { color: #93c5fd; flex-shrink: 0; }
+.computer-caret { color: #93c5fd; flex-shrink: 0; line-height: 1; }
 #computer-name {
   font-size: 12px;
   font-weight: 500;
@@ -1052,7 +1052,8 @@ body.screen-immersive .screen-stage {
   pointer-events: none;
 }
 
-.float-menu.hidden ~ #screen-gesture-hint { display: none; }
+.float-menu.hidden ~ #screen-gesture-hint,
+#panel-screen:has(.screen-mini-kb:not(.hidden)) #screen-gesture-hint { display: none; }
 
 @media (max-width: 699px) {
   .float-menu {
@@ -1289,6 +1290,13 @@ body.screen-immersive.kb-open .screen-mini-kb {
     max(12px, env(safe-area-inset-left, 12px));
 }
 
+.screen-mini-kb .key-chip:not(.primary-chip) {
+  min-width: 36px;
+  padding-inline: 8px;
+  display: inline-grid;
+  place-items: center;
+}
+
 #screen-quick-input {
   width: 100%;
   min-width: 0;
@@ -1300,6 +1308,20 @@ body.screen-immersive.kb-open .screen-mini-kb {
   font-size: 16px;
   user-select: text;
   -webkit-user-select: text;
+}
+
+@media (max-height: 240px) {
+  body.kb-open #panel-screen { gap: 2px; }
+  body.kb-open .screen-mini-kb { padding-block: 3px; gap: 5px; }
+  body.screen-immersive.kb-open .screen-mini-kb {
+    padding-top: 3px;
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 12px));
+  }
+  body.kb-open .screen-mini-kb > * {
+    min-height: 30px;
+    height: 32px;
+    padding-block: 3px;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {

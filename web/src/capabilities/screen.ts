@@ -292,7 +292,18 @@ export class VisualViewportTracker {
     const safeH = Math.max(1, Math.round(vvHeight || layoutH));
     const maxH = Math.max(Math.round(layoutH), safeH);
 
-    if (this.baselineW <= 0 || Math.abs(safeW - this.baselineW) > 32) {
+    const widthDelta = Math.abs(safeW - this.baselineW);
+    const activeKb = textInputFocused || this.wasKeyboardOpen;
+    // In landscape fullscreen on punch-hole Android phones, opening the IME
+    // applies camera-cutout / nav-bar side insets (45-96 CSS px) while height
+    // collapses. Treat <=15% width shifts (up to 112px) during editing as side
+    // insets rather than an orientation rotation so baselineH is preserved.
+    const sideInsetLimit =
+      activeKb && this.baselineW > 0
+        ? Math.max(32, Math.min(112, Math.round(this.baselineW * 0.15)))
+        : 32;
+
+    if (this.baselineW <= 0 || widthDelta > sideInsetLimit) {
       this.baselineW = safeW;
       this.baselineH = maxH;
       this.wasKeyboardOpen = false;
@@ -634,11 +645,13 @@ export class ScreenViewportTransform {
     let refW = logicalW;
     let refH = logicalH;
     if (this.keyboardOpen) {
+      const tolW = Math.max(32, Math.min(112, Math.round(this.unobstructedLogicalW * 0.15)));
+      const tolH = Math.max(32, Math.min(112, Math.round(this.unobstructedLogicalH * 0.15)));
       const sameAxisAvailable =
         this.unobstructedLogicalW > 0 &&
         this.unobstructedLogicalH > 0 &&
-        (Math.abs(logicalW - this.unobstructedLogicalW) <= 32 ||
-          Math.abs(logicalH - this.unobstructedLogicalH) <= 32);
+        (Math.abs(logicalW - this.unobstructedLogicalW) <= tolW ||
+          Math.abs(logicalH - this.unobstructedLogicalH) <= tolH);
       if (sameAxisAvailable) {
         refW = Math.max(logicalW, this.unobstructedLogicalW);
         refH = Math.max(logicalH, this.unobstructedLogicalH);
@@ -960,7 +973,12 @@ export class ScreenCanvasView {
       );
       this.devW = resolved.devW;
       this.devH = resolved.devH;
-      if (!document.body.classList.contains("kb-open")) {
+      const collapsingForInput =
+        document.activeElement?.id === "screen-quick-input" &&
+        this.unobstructedDevH > 0 &&
+        Math.abs(resolved.devW - this.unobstructedDevW) <= Math.round(this.unobstructedDevW * 0.16) &&
+        this.unobstructedDevH - resolved.devH >= 180;
+      if (!document.body.classList.contains("kb-open") && !collapsingForInput) {
         this.unobstructedDevW = resolved.devW;
         this.unobstructedDevH = resolved.devH;
       }
@@ -1366,7 +1384,14 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
   };
 
   kbToggleBtn.addEventListener("click", toggleManualKb);
-  floatKbBtn.addEventListener("click", toggleManualKb);
+  floatKbBtn.addEventListener("click", () => {
+    toggleManualKb();
+    if (kbState.visible) {
+      document.getElementById("screen-float-menu")?.classList.add("hidden");
+      document.getElementById("screen-stage")?.classList.remove("tools-open");
+      document.getElementById("btn-float-menu-toggle")?.setAttribute("aria-expanded", "false");
+    }
+  });
   const closeMiniKeyboard = () => {
     probeGen += 1;
     if (probeTimer !== null) window.clearTimeout(probeTimer);

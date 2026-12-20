@@ -447,4 +447,23 @@ test("auto-reveals bottom input bar on desktop caret and pans viewport immediate
   transform.setKeyboardOpen(false);
   const restored = transform.computeImageRect(1120, 736, 3840, 2160);
   assert.deepEqual(restored, { left: 0, top: 0, width: 1120, height: 736 });
+
+  // 4. Punch-hole phone regression (REDMI K80 Ultra 853x394 -> 806x119):
+  //    Android 17 landscape fullscreen insets width by 47px for the camera cutout
+  //    at the exact moment the IME opens. Must still detect keyboardOpen and preserve
+  //    full landscape desktop scale instead of shrinking to a tiny thumbnail.
+  const phoneVv = new VisualViewportTracker();
+  assert.equal(phoneVv.update(853, 394, 0, 0, 853, 394, false, 0).keyboardOpen, false);
+  const phoneKbSnap = phoneVv.update(806, 119, 0, 0, 806, 119, true, 80);
+  assert.equal(phoneKbSnap.keyboardOpen, true, "47px cutout side inset during IME must not reset baselineH");
+  // Real orientation flip to portrait (394x366) while typing still resets cleanly:
+  assert.equal(phoneVv.update(394, 366, 0, 0, 394, 366, true, 200).keyboardOpen, false);
+
+  const phoneTransform = new ScreenViewportTransform(false);
+  const fullLandscape = phoneTransform.computeImageRect(853, 394, 2880, 1864);
+  phoneTransform.setKeyboardFocus(0.5, 0.85);
+  phoneTransform.setKeyboardOpen(true);
+  const kbLandscape = phoneTransform.computeImageRect(806, 79, 2880, 1864);
+  assert.equal(Math.round(kbLandscape.width), Math.round(fullLandscape.width), "must preserve full landscape desktop width across 47px cutout inset");
+  assert.equal(Math.round(kbLandscape.height), 394, "must preserve full 394px landscape desktop height");
 });
