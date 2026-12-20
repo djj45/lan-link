@@ -438,6 +438,7 @@ async fn browser_crypto_is_served_by_the_host_for_offline_pairing() {
             .unwrap();
         let response = app.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
         assert!(response.headers()["content-type"]
             .to_str()
             .unwrap()

@@ -137,7 +137,7 @@ async function main() {
     assert.equal(await alice.connected(), id);
 
     const offline = await phone(browser);
-    await offline.page.route("**/lan_crypto_*.wasm", route => route.abort());
+    await offline.page.route(url => /\/lan_crypto_\w+\.wasm$/.test(url.pathname), route => route.abort());
     const unusedTicket = await scanURL();
     await offline.page.goto(unusedTicket);
     await offline.page.locator("#pairing-banner").getByText(/WebAssembly/).waitFor();

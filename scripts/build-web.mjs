@@ -53,17 +53,33 @@ for (const staticFile of ["index.html", "styles.css", "manifest.webmanifest"]) {
 }
 compileTsTree(srcDir, path.join(distDir, "assets"));
 
-// Identify the actual page and Wasm served by this build, including releases
-// built outside a Git checkout. Keep paths and machine details out of reports.
+// Give the whole module graph one release identity. Versioning just the
+// document leaves modulepreload, nested imports and Worker URLs reusable by
+// another Safari tab. Hash the marked sources before filling in the version.
+const marker = "__REMOTE_BUILD__";
+const localAsset = /(["'])((?:\.{1,2}\/|\/assets\/)[\w./-]+\.(?:js|wasm)|\/styles\.css)\1/g;
+const stamped = new Map();
 const digest = createHash("sha256");
 for (const file of fs.readdirSync(distDir, { recursive: true }).sort()) {
   if (!/\.(js|css|html|wasm)$/.test(file)) continue;
   const pathName = path.join(distDir, file);
-  digest.update(file.replaceAll("\\", "/") + "\0");
-  digest.update(file.endsWith(".wasm") ? fs.readFileSync(pathName)
-    : fs.readFileSync(pathName, "utf8").replaceAll("\r\n", "\n"));
+  const relative = file.replaceAll("\\", "/");
+  digest.update(relative + "\0");
+  if (file.endsWith(".wasm")) {
+    digest.update(fs.readFileSync(pathName));
+    continue;
+  }
+  let code = fs.readFileSync(pathName, "utf8");
+  if (relative === "assets/capabilities/diagnostics.js" && !code.includes(marker)) {
+    throw new Error("Missing Remote build marker");
+  }
+  if (relative === "index.html" || relative.startsWith("assets/")) {
+    code = code.replace(localAsset, "$1$2?v=" + marker + "$1");
+    if (code.includes(marker)) stamped.set(pathName, code);
+  }
+  digest.update(code.replaceAll("\r\n", "\n"));
 }
-const diagnostics = path.join(distDir, "assets/capabilities/diagnostics.js");
-const code = fs.readFileSync(diagnostics, "utf8");
-if (!code.includes("__REMOTE_BUILD__")) throw new Error("Missing Remote build marker");
-fs.writeFileSync(diagnostics, code.replace("__REMOTE_BUILD__", digest.digest("hex").slice(0, 10)));
+const build = digest.digest("hex").slice(0, 10);
+for (const [file, code] of stamped) {
+  fs.writeFileSync(file, code.replaceAll(marker, build));
+}

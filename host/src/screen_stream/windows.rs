@@ -722,10 +722,21 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
         } else {
             None
         };
+        let mut jpeg = (job.quality, job.sampling);
         let encoded = if layout.is_some() {
             Some(())
         } else if job.encoding == Encoding::TextMotion {
             let result = motion.encode(&job.pixels, job.size, &mut encoded_buf);
+            // Even a small change during a scroll can force a whole-frame
+            // retry. Keep the motion settings until the oversized palette
+            // is rechecked. Still and localized refreshes retain full chroma.
+            if matches!(
+                result,
+                Err(motion_png::Skip::Oversize | motion_png::Skip::Backoff { oversize: true })
+            ) {
+                jpeg =
+                    windows_jpeg_params(ScreenQualityPreset::Native, job.size, FrameMotion::Major);
+            }
             ctx.motion_stats
                 .lock()
                 .expect("motion stats lock")
@@ -741,8 +752,8 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
                 &job.pixels,
                 job.size.0,
                 job.size.1,
-                job.quality,
-                job.sampling,
+                jpeg.0,
+                jpeg.1,
                 &mut encoded_buf,
             )
         });

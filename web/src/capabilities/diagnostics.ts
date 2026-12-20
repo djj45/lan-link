@@ -227,6 +227,7 @@ export class Diagnostics {
         update();
         dialog.showModal();
       });
+      button.removeAttribute("disabled");
     }
     document.getElementById("diag-mark")!.addEventListener("click", () => {
       this.event("mark");

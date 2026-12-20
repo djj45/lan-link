@@ -9,10 +9,11 @@ async function run() {
   const browser = process.env.LAN_CONTROL_TEST_WEBKIT
     ? await require("playwright").webkit.launch({headless:true}) : await headlessChromium();
   try {
-    const page = await browser.newPage({
+    const context = await browser.newContext({
       viewport: { width: 1400, height: 880 }, deviceScaleFactor: 2,
       userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.2 Safari/605.1.15",
     });
+    const page = await context.newPage();
     page.setDefaultTimeout(10000);
     const errors = [];
     page.on("pageerror", e => errors.push(e.name));
@@ -33,6 +34,17 @@ async function run() {
       };
     });
 
+    // A plain reload with sibling tabs must resolve the same release in
+    // modulepreload, app imports and both dedicated workers.
+    const resources = [];
+    page.on("request", request => {
+      const url = new URL(request.url());
+      if (url.origin === origin && /\.(?:js|wasm|css)$/.test(url.pathname)) resources.push(url);
+    });
+    const siblings = await Promise.all([context.newPage(), context.newPage()]);
+    await Promise.all(siblings.map(tab => tab.goto(origin + "/")));
+    await page.bringToFront();
+
     for (const fallback of [false, true]) {
       if (fallback) {
         await page.addInitScript(() => {
@@ -43,6 +55,11 @@ async function run() {
       await page.goto(origin + (fallback ? "/" : "/?join=1" + fragment));
       await page.getByText("已加密连接", {exact:true}).waitFor();
       assert.equal(new URL(page.url()).hash, "");
+      if (!fallback) {
+        resources.length = 0;
+        await page.reload();
+        await page.getByText("已加密连接", {exact:true}).waitFor();
+      }
       await page.locator('[data-panel="screen"]').click();
       await page.waitForFunction(() => {
         const obs = globalThis.observedFrames;
@@ -71,11 +88,21 @@ async function run() {
       assert.doesNotMatch(raw, /ticket|masterKey|deviceId|fingerprint|127\.0\.0|https?:|X-Lan-|auth=/iu);
       const log = JSON.parse(raw);
       assert.match(log.webBuild,/^[0-9a-f]{10}$/);
+      assert.ok(resources.some(url => url.pathname === "/assets/app.js"));
+      assert.ok(resources.some(url => url.pathname === "/assets/capabilities/diagnostics.js"));
+      for (const url of resources) assert.equal(url.search, "?v=" + log.webBuild, url.pathname);
+      if (!fallback) {
+        const paths = page.workers().map(worker => new URL(worker.url()));
+        for (const worker of ["protocol/session_worker.js", "capabilities/bitmap_worker.js"]) {
+          const url = paths.find(item => item.pathname === "/assets/" + worker);
+          assert.equal(url?.search, "?v=" + log.webBuild, worker);
+        }
+      }
       const samples = log.samples.filter(s => s.regions > 0);
       assert.ok(samples.length > 0);
       assert.ok(samples.every(s => s.quality === "native" && s.sizeChanges === 0 &&
         s.wasm === (fallback ? "baseline" : "simd") && s.frameThread === (fallback ? "page" : "worker") &&
-        s.frameQueue === (fallback ? "latest" : "pipeline") && s.indexedFrames === 0 &&
+        s.frameQueue === (fallback ? "latest" : "pipeline") && Number.isFinite(s.gpuSetupMs) && s.indexedFrames === 0 &&
         s.indexedBytes === 0 && s.indexedDecryptMs === 0 && s.indexedDecodeMs === 0 &&
         s.decodeThread === (fallback ? "page" : "worker")));
       assert.equal(log.samples.reduce((sum,s) => sum+s.errors,0), 1);

@@ -11,7 +11,7 @@ const CLOSE_RGB_SQUARED: u32 = 5 * 5;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Skip {
     Invalid,
-    Backoff,
+    Backoff { oversize: bool },
     Texture,
     Colours,
     CommonError,
@@ -48,7 +48,7 @@ impl MotionStats {
             Err(Skip::CommonError) => self.common_error += 1,
             Err(Skip::MeanError) => self.mean_error += 1,
             Err(Skip::Oversize) => self.oversize += 1,
-            Err(Skip::Backoff) => self.backoff += 1,
+            Err(Skip::Backoff { .. }) => self.backoff += 1,
             Err(Skip::Invalid | Skip::Encoder) => self.failed += 1,
         }
     }
@@ -225,11 +225,51 @@ fn validate_error(colours: &[Colour], total: usize) -> Result<(), Skip> {
     Ok(())
 }
 
+const RETRY_FRAMES: u8 = 12;
+
+// Safari decodes a large indexed PNG more slowly than a JPEG. Only spend
+// that time when the payload is small enough to save substantial work in
+// the network and frame worker. Allow a little more per pixel in a window.
+fn motion_byte_limit(pixels: usize) -> usize {
+    let window = (pixels / 15).min(136 * 1024);
+    (pixels / 20).max(window).clamp(8 * 1024, 384 * 1024)
+}
+
+// Limit the output while compressing. A busy wallpaper can exceed
+// the frame budget well before the last row is encoded.
+fn encode_indexed(
+    dst: &mut &mut [u8],
+    size: (u16, u16),
+    entries: Vec<u8>,
+    pixels: &[[u8; 4]],
+    map: &[u8],
+) -> Result<(), png::EncodingError> {
+    use std::io::Write;
+    let mut encoder = png::Encoder::new(dst, size.0.into(), size.1.into());
+    encoder.set_color(png::ColorType::Indexed);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_palette(entries);
+    encoder.set_deflate_compression(png::DeflateCompression::Level(2));
+    encoder.set_filter(png::Filter::NoFilter);
+    let mut writer = encoder.write_header()?;
+    let mut stream = writer.stream_writer_with_size(16 * 1024)?;
+    // Process one row at a time, without a second frame-sized buffer.
+    let row = &mut [0u8; 4096][..usize::from(size.0)];
+    for src in pixels.chunks_exact(row.len()) {
+        for (index, pixel) in row.iter_mut().zip(src) {
+            *index = map[key(pixel)];
+        }
+        stream.write_all(row)?;
+    }
+    stream.finish()?;
+    writer.finish()
+}
+
 #[derive(Default)]
 pub(super) struct MotionPng {
-    indices: Vec<u8>,
     retry_in: u8,
     retry_size: (u16, u16),
+    oversize: bool,
 }
 
 impl MotionPng {
@@ -245,7 +285,9 @@ impl MotionPng {
         }
         if self.retry_in != 0 && self.retry_size == size {
             self.retry_in -= 1;
-            return Err(Skip::Backoff);
+            return Err(Skip::Backoff {
+                oversize: self.oversize,
+            });
         }
         let pixels = pixels.as_chunks::<4>().0;
         if !looks_like_text::<3>(pixels, w) {
@@ -254,27 +296,26 @@ impl MotionPng {
         // If an unusual scene defeats the cheap probe, avoid paying for
         // two codecs on every frame. The JPEG path is always available.
         self.retry_size = size;
-        self.retry_in = 12;
+        self.retry_in = RETRY_FRAMES;
+        self.oversize = false;
         let mut map = vec![0; SLOTS];
         let entries = palette(pixels, &mut map)?;
-        self.indices.clear();
-        self.indices.extend(pixels.iter().map(|p| map[key(p)]));
 
-        out.clear();
-        let mut encoder = png::Encoder::new(&mut *out, w as u32, h as u32);
-        encoder.set_color(png::ColorType::Indexed);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_palette(entries);
-        encoder.set_deflate_compression(png::DeflateCompression::Level(2));
-        encoder.set_filter(png::Filter::NoFilter);
-        let mut writer = encoder.write_header().map_err(|_| Skip::Encoder)?;
-        writer
-            .write_image_data(&self.indices)
-            .map_err(|_| Skip::Encoder)?;
-        writer.finish().map_err(|_| Skip::Encoder)?;
-        if out.len() > (w * h / 6).clamp(96 * 1024, 768 * 1024) {
-            return Err(Skip::Oversize);
+        let limit = motion_byte_limit(w * h);
+        out.resize(limit, 0);
+        let mut dst = out.as_mut_slice();
+        let result = encode_indexed(&mut dst, size, entries, pixels, &map);
+        let remaining = dst.len();
+        if result.is_err() {
+            out.clear();
+            self.oversize = remaining == 0;
+            return Err(if self.oversize {
+                Skip::Oversize
+            } else {
+                Skip::Encoder
+            });
         }
+        out.truncate(limit - remaining);
         self.retry_in = 0;
         Ok(())
     }
@@ -478,7 +519,7 @@ mod tests {
         );
         assert_eq!(
             codec.encode(&pixels, (1920, 1080), &mut out),
-            Err(Skip::Backoff)
+            Err(Skip::Backoff { oversize: false })
         );
         let clean = vec![255; 640 * 360 * 4];
         codec.encode(&clean, (640, 360), &mut out).unwrap();
@@ -487,12 +528,51 @@ mod tests {
     }
 
     #[test]
+    fn motion_budget_reflects_the_cost_of_decoding_large_palettes() {
+        let window = motion_byte_limit(1929 * 1085);
+        let fullscreen = motion_byte_limit(2880 * 1620);
+        // Leave room for scrolling documents while rejecting the much
+        // larger Windows wallpaper frames (300 KB and 555 KB or more).
+        assert!((135_300..=140_000).contains(&window));
+        assert!((220_000..=240_000).contains(&fullscreen));
+        assert!(motion_byte_limit(4096 * 4096) <= 384 * 1024);
+    }
+
+    #[test]
+    fn oversized_textures_fall_back_then_recheck_at_the_same_size() {
+        let size = (640, 360);
+        // Quiet two-colour noise straddles a histogram boundary. It passes
+        // the texture and palette checks but compresses poorly.
+        let mut src = vec![255; 640 * 360 * 4];
+        let mut seed = 7u32;
+        for pixel in src.as_chunks_mut::<4>().0 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            pixel[0] = 127 + (seed & 1) as u8;
+        }
+        let mut codec = MotionPng::default();
+        let mut out = Vec::new();
+        assert_eq!(codec.encode(&src, size, &mut out), Err(Skip::Oversize));
+        assert!(out.is_empty());
+        src.fill(255);
+        for _ in 0..RETRY_FRAMES {
+            assert_eq!(
+                codec.encode(&src, size, &mut out),
+                Err(Skip::Backoff { oversize: true })
+            );
+        }
+        assert_eq!(codec.encode(&src, size, &mut out), Ok(()));
+        assert_eq!(decode(&out), vec![255; 640 * 360 * 3]);
+    }
+
+    #[test]
     fn local_stats_count_each_decision_once_and_exclude_fallback_bytes() {
         let mut stats = MotionStats::default();
         stats.record(Ok(()), 1777);
         stats.record(Err(Skip::Texture), 999);
         stats.record(Err(Skip::MeanError), 777);
-        stats.record(Err(Skip::Backoff), 555);
+        stats.record(Err(Skip::Backoff { oversize: true }), 555);
         stats.record(Err(Skip::Oversize), 3_000_000);
         assert_eq!((stats.indexed, stats.indexed_bytes), (1, 1777));
         assert_eq!(
