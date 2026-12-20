@@ -353,6 +353,10 @@ impl InputSink for OsInputSink {
         })
     }
 
+    fn clipboard_seq(&mut self) -> u64 {
+        windows_clipboard::sequence()
+    }
+
     fn write_clipboard(&mut self, text: &str) {
         if !windows_clipboard::write(text) {
             self.failure = Some(CapabilityError::Unavailable("clipboard"));

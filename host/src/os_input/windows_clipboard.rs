@@ -65,6 +65,13 @@ impl Drop for Clipboard {
     }
 }
 
+pub(super) fn sequence() -> u64 {
+    if !crate::windows_desktop::interactive() {
+        return 0;
+    }
+    u64::from(unsafe { GetClipboardSequenceNumber() })
+}
+
 pub(super) fn read() -> Option<String> {
     let _clipboard = Clipboard::open()?;
     unsafe {

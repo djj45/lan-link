@@ -9,6 +9,7 @@ use lan_control_host::capabilities::{
 struct RecordingSink {
     events: Vec<String>,
     clipboard: String,
+    clipboard_seq: u64,
     clipboard_busy: bool,
     failure: Option<CapabilityError>,
 }
@@ -51,6 +52,10 @@ impl InputSink for RecordingSink {
         self.clipboard.clone()
     }
 
+    fn clipboard_seq(&mut self) -> u64 {
+        self.clipboard_seq
+    }
+
     fn check_status(&mut self) -> Result<(), CapabilityError> {
         self.failure.take().map_or(Ok(()), Err)
     }
@@ -61,6 +66,9 @@ impl InputSink for RecordingSink {
             return;
         }
         self.clipboard = text.to_string();
+        if self.clipboard_seq != 0 {
+            self.clipboard_seq += 1;
+        }
         self.events.push(format!("clip_write:{text}"));
     }
 
@@ -342,4 +350,74 @@ fn a_busy_clipboard_does_not_paste_previous_contents_or_report_success() {
         assert_eq!(sink.clipboard, "old");
         assert!(sink.events.is_empty());
     }
+}
+
+#[test]
+fn conditional_push_and_paste_respects_remote_clipboard_sequence_changes() {
+    let mut sink = RecordingSink {
+        clipboard: "initial_remote".to_string(),
+        clipboard_seq: 7,
+        ..Default::default()
+    };
+    let registry = CapabilityRegistry::with_defaults();
+
+    let seq = registry
+        .dispatch(
+            &Command {
+                id: "s0".into(),
+                cap: "clipboard".into(),
+                action: "seq".into(),
+                args: BTreeMap::new(),
+            },
+            &mut sink,
+        )
+        .expect("clipboard seq should succeed");
+    assert_eq!(seq.as_deref(), Some("7"));
+
+    // Matching sequence: local clipboard text replaces remote clipboard and pastes.
+    let updated_seq = registry
+        .dispatch(
+            &Command {
+                id: "p1".into(),
+                cap: "clipboard".into(),
+                action: "push_and_paste".into(),
+                args: BTreeMap::from([
+                    ("text".into(), "local_copied_text".into()),
+                    ("if_seq".into(), "7".into()),
+                ]),
+            },
+            &mut sink,
+        )
+        .expect("matching if_seq push_and_paste should succeed");
+    assert_eq!(updated_seq.as_deref(), Some("8"));
+    assert_eq!(sink.clipboard, "local_copied_text");
+
+    // Simulate user copying a file/object directly on the remote OS (sequence advances to 9).
+    sink.clipboard = "remote_finder_file".to_string();
+    sink.clipboard_seq = 9;
+    sink.events.clear();
+
+    // Stale sequence: must NOT overwrite remote_finder_file, only emit native paste shortcut!
+    let preserved_seq = registry
+        .dispatch(
+            &Command {
+                id: "p2".into(),
+                cap: "clipboard".into(),
+                action: "push_and_paste".into(),
+                args: BTreeMap::from([
+                    ("text".into(), "stale_local_text".into()),
+                    ("if_seq".into(), "8".into()),
+                ]),
+            },
+            &mut sink,
+        )
+        .expect("stale if_seq push_and_paste should preserve remote clipboard");
+    assert_eq!(preserved_seq.as_deref(), Some("9"));
+    assert_eq!(sink.clipboard, "remote_finder_file");
+    let expected_combo = if cfg!(target_os = "macos") {
+        "combo:[meta]+v"
+    } else {
+        "combo:[ctrl]+v"
+    };
+    assert_eq!(sink.events, vec![expected_combo]);
 }

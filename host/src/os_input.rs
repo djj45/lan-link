@@ -244,6 +244,16 @@ mod macos {
     const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
     const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 
+    const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
+    const K_VK_COMMAND: u16 = 0x37;
+    const K_VK_SHIFT: u16 = 0x38;
+    const K_VK_OPTION: u16 = 0x3A;
+    const K_VK_CONTROL: u16 = 0x3B;
+
+    extern "C" {
+        fn lan_macos_pasteboard_change_count() -> u64;
+    }
+
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         fn AXIsProcessTrusted() -> u8;
@@ -256,6 +266,7 @@ mod macos {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
         fn CGMainDisplayID() -> CGDirectDisplayID;
         fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
         fn CGGetDisplaysWithPoint(
@@ -487,54 +498,90 @@ mod macos {
         if utf16.is_empty() {
             return;
         }
-        // Chunk in 20-UTF16-unit slices so CGEventKeyboardSetUnicodeString never truncates long pastes
-        for chunk in utf16.chunks(20) {
-            unsafe {
-                let down = CGEventCreateKeyboardEvent(ptr::null_mut(), 0, true);
-                let up = CGEventCreateKeyboardEvent(ptr::null_mut(), 0, false);
+        unsafe {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+            // Chunk in 20-UTF16-unit slices so CGEventKeyboardSetUnicodeString never truncates long pastes
+            for chunk in utf16.chunks(20) {
+                let down = CGEventCreateKeyboardEvent(src, 0, true);
+                let up = CGEventCreateKeyboardEvent(src, 0, false);
                 if !down.is_null() {
+                    CGEventSetFlags(down, 0);
                     CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
                     CGEventPost(K_CG_HID_EVENT_TAP, down);
                     CFRelease(down);
                 }
                 if !up.is_null() {
+                    CGEventSetFlags(up, 0);
                     CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
                     CGEventPost(K_CG_HID_EVENT_TAP, up);
                     CFRelease(up);
                 }
+            }
+            if !src.is_null() {
+                CFRelease(src);
             }
         }
     }
 
     pub fn press_combo(modifiers: &[String], key: &str) {
         let mut flags: u64 = 0;
+        let mut mod_keys: Vec<(u64, u16)> = Vec::with_capacity(4);
         for m in modifiers {
-            match m.to_ascii_lowercase().as_str() {
-                "meta" | "cmd" | "command" | "super" => flags |= K_CG_EVENT_FLAG_COMMAND,
-                "ctrl" | "control" => flags |= K_CG_EVENT_FLAG_CONTROL,
-                "alt" | "opt" | "option" => flags |= K_CG_EVENT_FLAG_ALTERNATE,
-                "shift" => flags |= K_CG_EVENT_FLAG_SHIFT,
-                _ => {}
+            let spec = match m.to_ascii_lowercase().as_str() {
+                "meta" | "cmd" | "command" | "super" => {
+                    Some((K_CG_EVENT_FLAG_COMMAND, K_VK_COMMAND))
+                }
+                "ctrl" | "control" => Some((K_CG_EVENT_FLAG_CONTROL, K_VK_CONTROL)),
+                "alt" | "opt" | "option" => Some((K_CG_EVENT_FLAG_ALTERNATE, K_VK_OPTION)),
+                "shift" => Some((K_CG_EVENT_FLAG_SHIFT, K_VK_SHIFT)),
+                _ => None,
+            };
+            if let Some((flag, kc)) = spec {
+                if (flags & flag) == 0 {
+                    flags |= flag;
+                    mod_keys.push((flag, kc));
+                }
             }
         }
 
         if let Some(keycode) = map_macos_keycode(key) {
             unsafe {
-                let down = CGEventCreateKeyboardEvent(ptr::null_mut(), keycode, true);
-                let up = CGEventCreateKeyboardEvent(ptr::null_mut(), keycode, false);
-                if !down.is_null() {
-                    if flags != 0 {
-                        CGEventSetFlags(down, flags);
+                let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+                let mut active_flags: u64 = 0;
+                for &(flag, mod_kc) in &mod_keys {
+                    active_flags |= flag;
+                    let ev = CGEventCreateKeyboardEvent(src, mod_kc, true);
+                    if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
                     }
+                }
+
+                let down = CGEventCreateKeyboardEvent(src, keycode, true);
+                if !down.is_null() {
+                    CGEventSetFlags(down, flags);
                     CGEventPost(K_CG_HID_EVENT_TAP, down);
                     CFRelease(down);
                 }
+                let up = CGEventCreateKeyboardEvent(src, keycode, false);
                 if !up.is_null() {
-                    if flags != 0 {
-                        CGEventSetFlags(up, flags);
-                    }
+                    CGEventSetFlags(up, flags);
                     CGEventPost(K_CG_HID_EVENT_TAP, up);
                     CFRelease(up);
+                }
+
+                for &(flag, mod_kc) in mod_keys.iter().rev() {
+                    active_flags &= !flag;
+                    let ev = CGEventCreateKeyboardEvent(src, mod_kc, false);
+                    if !ev.is_null() {
+                        CGEventSetFlags(ev, active_flags);
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev);
+                    }
+                }
+                if !src.is_null() {
+                    CFRelease(src);
                 }
             }
         } else if flags == 0 && !key.is_empty() {
@@ -588,6 +635,10 @@ mod macos {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default()
+    }
+
+    pub fn clipboard_change_count() -> u64 {
+        unsafe { lan_macos_pasteboard_change_count() }
     }
 
     pub fn write_clipboard_utf8(text: &str) {
@@ -667,6 +718,17 @@ impl InputSink for OsInputSink {
         }
     }
 
+    fn clipboard_seq(&mut self) -> u64 {
+        #[cfg(target_os = "macos")]
+        {
+            macos::clipboard_change_count()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
     fn write_clipboard(&mut self, text: &str) {
         #[cfg(target_os = "macos")]
         macos::write_clipboard_utf8(text);
@@ -722,5 +784,19 @@ impl InputSink for OsInputSink {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (phase, norm_x, norm_y);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_pasteboard_change_count_and_copy_paste_keycodes_are_live() {
+        assert_eq!(map_macos_keycode("c"), Some(0x08));
+        assert_eq!(map_macos_keycode("v"), Some(0x09));
+        assert_eq!(map_macos_keycode("x"), Some(0x07));
+        assert_eq!(map_macos_keycode("z"), Some(0x06));
+        assert!(macos::clipboard_change_count() > 0);
     }
 }

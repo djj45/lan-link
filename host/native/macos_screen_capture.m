@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -13,6 +14,13 @@ uint8_t lan_sc_preflight_permission(void) {
 
 uint8_t lan_sc_request_permission(void) {
     return CGRequestScreenCaptureAccess() ? 1 : 0;
+}
+
+uint64_t lan_macos_pasteboard_change_count(void) {
+    @autoreleasepool {
+        NSInteger count = [[NSPasteboard generalPasteboard] changeCount];
+        return count > 0 ? (uint64_t)count : 0;
+    }
 }
 
 static SCStreamConfiguration *streamConfiguration(LanScreenSettings settings) {

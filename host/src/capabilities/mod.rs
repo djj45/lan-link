@@ -124,6 +124,9 @@ pub trait InputSink {
     fn read_clipboard(&mut self) -> String {
         String::new()
     }
+    fn clipboard_seq(&mut self) -> u64 {
+        0
+    }
     fn write_clipboard(&mut self, _text: &str) {}
     fn move_pointer_norm(&mut self, _norm_x: f64, _norm_y: f64) {}
     fn click_pointer_norm(

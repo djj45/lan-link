@@ -971,7 +971,12 @@ class LanControlApp {
 
     this.nativeKeyboard = bindNativeKeyboard({
       nextReqId: () => this.nextReqId(),
-      sendCommand: cmd => this.sendCommand(cmd),
+      sendCommand: (cmd, onReply) => {
+        if (onReply) {
+          this.pendingReplies.set(cmd.id, onReply);
+        }
+        this.sendCommand(cmd);
+      },
       host: () => this.activePanelId === "screen" && this.surface.image && this.currentSession?.access === "control" &&
         !this.currentSession.signal.aborted && this.ws?.readyState === WebSocket.OPEN
         ? this.currentSession.hostPlatform : null,

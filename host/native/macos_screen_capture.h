@@ -80,6 +80,7 @@ typedef void (*LanScreenFrameCallback)(
 
 uint8_t lan_sc_preflight_permission(void);
 uint8_t lan_sc_request_permission(void);
+uint64_t lan_macos_pasteboard_change_count(void);
 
 void *lan_sc_stream_start(
     uint32_t display_index,
