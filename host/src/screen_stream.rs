@@ -159,7 +159,6 @@ impl DetailWindow {
 pub enum DesktopStream {
     #[default]
     Shared,
-    LocalCursor,
     Text,
     Regions,
     Detail(DetailWindow),
@@ -171,6 +170,8 @@ pub struct ScreenStreamConfig {
     pub display_index: u32,
     pub preset: ScreenQualityPreset,
     pub desktop: DesktopStream,
+    /// Some viewers need the pointer composited even when using lossless or cropped frames.
+    pub draw_cursor: bool,
 }
 
 impl Default for ScreenStreamConfig {
@@ -179,6 +180,7 @@ impl Default for ScreenStreamConfig {
             display_index: 0,
             preset: ScreenQualityPreset::Native,
             desktop: DesktopStream::Shared,
+            draw_cursor: true,
         }
     }
 }
@@ -200,12 +202,11 @@ impl ScreenStreamConfig {
             .get("detail")
             .and_then(|v| DetailWindow::parse(v))
             .filter(|_| flow_ack);
-        let desktop = if !args.get("cursor").is_some_and(|v| v == "local") {
-            DesktopStream::Shared
-        } else if preset != ScreenQualityPreset::Native
+        let draw_cursor = !args.get("cursor").is_some_and(|v| v == "local");
+        let desktop = if preset != ScreenQualityPreset::Native
             || !args.get("still").is_some_and(|v| v == "png")
         {
-            DesktopStream::LocalCursor
+            DesktopStream::Shared
         } else if args.get("motion").is_some_and(|v| v == "1080") {
             DesktopStream::Adaptive
         } else if let Some(window) = detail {
@@ -239,6 +240,7 @@ impl ScreenStreamConfig {
                 display_index,
                 preset,
                 desktop,
+                draw_cursor,
             },
             viewport,
             flow_ack,
@@ -549,10 +551,9 @@ impl Viewer {
             return (config, self.viewport);
         }
         use DesktopStream::*;
+        config.draw_cursor = viewers.iter().any(|v| v.config.draw_cursor);
         config.desktop = if viewers.iter().any(|v| v.config.desktop == Shared) {
             Shared
-        } else if viewers.iter().any(|v| v.config.desktop == LocalCursor) {
-            LocalCursor
         } else if viewers.iter().all(|v| v.config.desktop == Adaptive) {
             Adaptive
         } else if viewers.iter().any(|v| v.config.desktop == Regions) {
@@ -987,7 +988,12 @@ mod tests {
             config.desktop,
             DesktopStream::Detail(DetailWindow([3750, 3606, 6250, 6394]))
         );
-        assert!(ack && viewport.is_none());
+        assert!(ack && viewport.is_none() && !config.draw_cursor);
+        let mut touch = detail_args();
+        touch.remove("cursor");
+        let (tablet, viewport, ack) = ScreenStreamConfig::from_subscribe_args(&touch);
+        assert!(ack && viewport.is_none() && tablet.draw_cursor);
+        assert_eq!(tablet.desktop, config.desktop);
         for bad in [
             "",
             "0,0,10000,10000",
@@ -1009,7 +1015,6 @@ mod tests {
         }
         for (name, value) in [
             ("flow", ""),
-            ("cursor", ""),
             ("still", ""),
             ("preset", "hd"),
             ("motion", "1080"),
@@ -1060,10 +1065,12 @@ mod tests {
         let manager = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
         let safari = ScreenStreamConfig {
             desktop: DesktopStream::Regions,
+            draw_cursor: false,
             ..Default::default()
         };
         let edge = ScreenStreamConfig {
             desktop: DesktopStream::Text,
+            draw_cursor: false,
             ..Default::default()
         };
         let full = Some(TargetViewport {
@@ -1081,6 +1088,7 @@ mod tests {
         let check = |expected, pixels| {
             let state = manager.state.lock().unwrap();
             assert_eq!(state.config.desktop, expected);
+            assert!(!state.config.draw_cursor);
             assert_eq!(
                 state.config.preset.output_size_for_viewport(
                     3840,
@@ -1107,9 +1115,13 @@ mod tests {
             let manager = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
             let desktop = ScreenStreamConfig {
                 desktop: DesktopStream::Adaptive,
+                draw_cursor: false,
                 ..Default::default()
             };
-            let tablet = ScreenStreamConfig::default();
+            let tablet = ScreenStreamConfig {
+                desktop: DesktopStream::Regions,
+                ..Default::default()
+            };
             let retina = Some(TargetViewport {
                 width: 2880,
                 height: 1806,
@@ -1122,11 +1134,12 @@ mod tests {
             });
             let (mac, _) = manager.subscribe_viewer(desktop, retina, Some("mac"));
             let (pad, _) = manager.subscribe_viewer(tablet, mobile, Some("tablet"));
-            manager.update_viewer(Some(mac), desktop, retina);
-            assert_eq!(
-                manager.state.lock().unwrap().config.desktop,
-                DesktopStream::Shared
-            );
+            for (id, cfg, vp) in [(pad, tablet, mobile), (mac, desktop, retina)] {
+                manager.update_viewer(Some(id), cfg, vp);
+                let plan = manager.state.lock().unwrap().config;
+                assert_eq!(plan.desktop, DesktopStream::Regions);
+                assert!(plan.draw_cursor);
+            }
             let (first, last, config, viewport) = if desktop_first {
                 (mac, pad, tablet, mobile)
             } else {

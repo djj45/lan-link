@@ -199,9 +199,9 @@ mod tests {
         for (preset, desktop, limit) in [
             (ScreenQualityPreset::Native, DesktopStream::Regions, 2),
             (ScreenQualityPreset::Native, DesktopStream::Adaptive, 2),
-            (ScreenQualityPreset::Hd, DesktopStream::LocalCursor, 3),
-            (ScreenQualityPreset::Balanced, DesktopStream::LocalCursor, 3),
-            (ScreenQualityPreset::Eco, DesktopStream::LocalCursor, 3),
+            (ScreenQualityPreset::Hd, DesktopStream::Shared, 3),
+            (ScreenQualityPreset::Balanced, DesktopStream::Shared, 3),
+            (ScreenQualityPreset::Eco, DesktopStream::Shared, 3),
         ] {
             let cfg = ScreenStreamConfig {
                 preset,

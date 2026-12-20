@@ -5,8 +5,8 @@ import { verifyStoredSession } from "./session_store.ts";
 
 type Verification = Awaited<ReturnType<typeof verifyStoredSession>> | { status: "valid"; session: BackgroundSession };
 
-export async function verifyForRemote(saved: StoredSession, preferWorker: boolean): Promise<Verification> {
-  if (preferWorker && typeof Worker === "function") {
+export async function verifyForRemote(saved: StoredSession): Promise<Verification> {
+  if (typeof Worker === "function") {
     let worker: Worker | undefined;
     try {
       worker = new Worker("/assets/protocol/session_worker.js", { type: "module" });

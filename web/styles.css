@@ -964,6 +964,7 @@ button[data-native-keyboard][aria-pressed="true"]:not(.active) {
   border-color: #d97706;
 }
 
+button[data-native-keyboard][hidden] { display: none; }
 button[data-native-keyboard]:disabled { opacity: 0.6; }
 
 @media (max-width: 520px) {
@@ -1255,12 +1256,25 @@ body.screen-immersive .controls-over-image:not(.tools-open) .screen-hud,
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
 }
 
+/* Use the measured visual viewport, including its scroll offset. A tablet
+   keyboard can leave only 200 CSS pixels even in a tall layout viewport. */
+body.kb-open:has(#panel-screen.active .screen-mini-kb:not(.hidden))
+  :is(.topbar, .screen-toolbar, .screen-float-dock, .screen-hud) { display: none; }
+
+body.kb-open .stage:has(#panel-screen.active .screen-mini-kb:not(.hidden)) {
+  padding: 4px max(6px, env(safe-area-inset-right, 0px)) 4px max(6px, env(safe-area-inset-left, 0px));
+}
+
+body.kb-open #panel-screen { gap: 4px; }
+body.kb-open #panel-screen .screen-stage { min-height: 0; }
+
 body.kb-open .screen-mini-kb {
   position: static;
   left: auto;
   bottom: auto;
   transform: none;
   width: 100%;
+  grid-template-columns: minmax(0, 1fr) repeat(4, auto);
   flex-shrink: 0;
   border-radius: 12px;
   box-shadow: none;
@@ -1283,7 +1297,7 @@ body.screen-immersive.kb-open .screen-mini-kb {
   background: var(--surface);
   color: var(--text);
   padding: 9px 10px;
-  font-size: 15px;
+  font-size: 16px;
   user-select: text;
   -webkit-user-select: text;
 }

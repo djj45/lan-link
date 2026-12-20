@@ -165,7 +165,7 @@ npm run verify:windows
 
 Rust Host 与浏览器共享 `lan-crypto/` 中的握手、密钥派生和 WebSocket 帧处理。浏览器把会话根密钥留在 Wasm 中，JavaScript 只接收每次 HTTP 请求所需的独立密钥。握手交给 [Snow](https://docs.rs/snow/latest/snow/)，X25519 使用 [x25519-dalek](https://docs.rs/x25519-dalek/latest/x25519_dalek/)，其余原语使用 RustCrypto 的 [ChaCha20-Poly1305](https://docs.rs/chacha20poly1305/latest/chacha20poly1305/)、SHA-256、HMAC 和 HKDF。浏览器的随机源为 [crypto.getRandomValues](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues)，普通 HTTP 下也可使用，无需调用 `crypto.subtle`。依赖版本记录在 `Cargo.lock`，浏览器依赖的许可随 [Wasm 产物](../web/vendor/lan-crypto/LICENSES.txt) 一起发布。
 
-桌面 Safari 优先在同源模块 Worker 中验证配对、建立会话并处理有序的加密 WebSocket。页面只请求单次 HTTP 交换的凭据和独立密钥。Worker 在握手前无法启动时，页面沿用相同的加密验证路径。身份验证失败或授权被撤销时不会换路径继续连接。图片解码 Worker 只接收已通过帧认证的图片。浏览器不支持后台图片解码时由页面解码。
+支持模块 Worker 的浏览器优先在同源 Worker 中验证配对、建立会话并处理有序的加密 WebSocket。页面只请求单次 HTTP 交换的凭据和独立密钥。Worker 在握手前无法启动时，页面沿用相同的加密验证路径。身份验证失败或授权被撤销时不会换路径继续连接。图片解码 Worker 只接收已通过帧认证的图片。浏览器不支持后台图片解码时由页面解码。
 
 两份 Wasm 来自同一套 Rust 源码和依赖，按运行速度优化。支持 SIMD 的环境加载 `lan_crypto_simd.wasm`，其余加载 `lan_crypto_bg.wasm`。加载错误会中止该环境的初始化。构建脚本核对 JavaScript 和 TypeScript 接口一致后再打包。协议、配对记录和加密算法保持不变。
 
@@ -184,4 +184,5 @@ cargo test --locked
 - `cargo test --locked --test https_settings --test https_transport --test host_console` 检查保存与恢复、授权隔离、证书匹配与导出、错误处理和传输限制。
 - `cargo test --locked --test remote_interop` 使用本机临时端口、模拟输入和临时目录，在主机重启前后通过 HTTP/WS 和 HTTPS/WSS 运行打包的 Remote。覆盖多台设备的配对、续配、互传、旧指纹升级、会话隔离和撤销。仅测试子进程信任临时根证书，不修改系统信任设置。测试不会读取实际配对文件或用户下载目录。
 - 可选的浏览器回归测试需要测试机能加载 Playwright 和 Chromium。运行 `cargo test --locked --test remote_interop -- --include-ignored`。它以模拟热点地址将两个移动浏览器和桌面浏览器的连接限制到本机测试 Host。覆盖双向文件校验、定向拖放、撤销收件人、仅互传、切换模式、证书导出、两个独立 Host 间切换、桌面鼠标键盘、断线重连、禁用存储和加密模块加载失败。
+- 在 Windows 上运行 `cargo test --locked --test remote_interop matepad -- --ignored` 可用 Playwright 检查桌面模式平板的旧名称修正、JPEG 解码重叠、双指放大、局部裁剪和横屏软键盘。测试使用隔离的回环主机和合成桌面，实际帧率要在对应设备上测量。
 - 运行 `cargo test --locked --release --test remote_interop safari_worker -- --ignored --nocapture` 可检查局部更新、解码失败后完整重发、兼容版和加密日志上传。可设置环境变量 `LAN_CONTROL_TEST_WEBKIT=1` 选择本机 Playwright WebKit，`LAN_CONTROL_FRAME_BENCH=1` 加测本地 2800 × 1575 合成 JPEG 的解密、解码和绘制。若要比较同一组输入，可将 `LAN_CONTROL_BENCH_REFERENCE` 指向可信的上一版 `web/dist` 绝对路径。该测试不读取真实桌面。结果受浏览器引擎、显卡和测试机负载影响。

@@ -852,6 +852,7 @@ impl Worker {
                 let mut active_size: Option<(u16, u16)> = None;
                 let mut active_preset: Option<ScreenQualityPreset> = None;
                 let mut active_desktop = DesktopStream::Shared;
+                let mut active_draw_cursor = true;
                 let mut settled = false;
                 let mut sent_initial_fallback = false;
                 let mut next_capture_at: Option<Instant> = None;
@@ -913,7 +914,7 @@ impl Worker {
                         continue;
                     };
 
-                    let draw_cursor = config.desktop == DesktopStream::Shared;
+                    let draw_cursor = config.draw_cursor;
                     let still_encoding = Encoding::still(config.desktop);
                     let lossless = still_encoding.lossless();
                     let regions = config.desktop == DesktopStream::Regions;
@@ -925,7 +926,7 @@ impl Worker {
                         config.preset
                     };
                     let mode_changed = active_desktop != config.desktop;
-                    // These modes use the same cursor-free desktop texture.
+                    // Reuse the native desktop texture while the cursor policy is unchanged.
                     // Moving the crop only changes encoding, not duplication.
                     let native = |mode| {
                         matches!(
@@ -935,10 +936,12 @@ impl Worker {
                     };
                     let reuse = native(active_desktop) && native(config.desktop);
                     let rect_changed = active_rect.is_none_or(|prev| !rect_eq(prev, r))
+                        || active_draw_cursor != draw_cursor
                         || (mode_changed && !reuse);
                     let size_changed = active_size != Some(still_size);
                     let preset_changed = active_preset != Some(config.preset) || mode_changed;
                     active_desktop = config.desktop;
+                    active_draw_cursor = draw_cursor;
                     if rect_changed || size_changed || preset_changed {
                         settled = false;
                     }

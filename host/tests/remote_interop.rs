@@ -133,6 +133,19 @@ async fn zoom_keeps_native_strokes_and_pointer_coordinates_while_panning() {
 }
 
 #[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
+async fn matepad_desktop_mode_workers_zoom_and_keyboard_fit() {
+    let events = exercise_screen("matepad", "--frame").await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.starts_with("ime:") || e.starts_with("combo:")),
+        "{events:?}"
+    );
+}
+
+#[cfg(windows)]
 fn synthetic_desktop(png: &[u8]) -> Vec<u8> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(png))
         .read_info()
@@ -217,8 +230,14 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
     );
     let server = tokio::spawn(serve(listener, state));
     #[cfg(windows)]
-    let desktop = (format == "--zoom").then(|| synthetic_desktop(&image));
+    let desktop = match (script, format) {
+        (_, "--zoom") => Some(synthetic_desktop(&image)),
+        // Full JPEGs during motion, real Windows crop encoding after a pinch.
+        ("matepad", _) => Some(synthetic_desktop(&screen_fixture("--zoom"))),
+        _ => None,
+    };
     let period = match format {
+        _ if script == "matepad" => 100,
         "--bench" | "--indexed" => 16,
         "--regions" => 220,
         _ => 300,

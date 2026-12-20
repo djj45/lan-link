@@ -17,6 +17,7 @@ import {
   type SharedFileItem,
 } from "./files.ts";
 import {
+  correctedTabletLabel,
   distinguishPeerLabels,
   extractSafeHttpUrl,
   filterOtherOnlinePeers,
@@ -50,6 +51,28 @@ export class TransferPanelController {
   bind(): void {
     this.bindClipboard();
     this.bindFileTransfer();
+  }
+
+  async correctTabletLabel(session: RemoteSession): Promise<void> {
+    const label = correctedTabletLabel(session, navigator.userAgent, navigator.maxTouchPoints);
+    if (label) await this.renameDevice(session, label, session.deviceLabel);
+  }
+
+  private async renameDevice(session: RemoteSession, label: string, expectedLabel?: string): Promise<boolean> {
+    try {
+      const res = await encryptedJsonFetch<{ ok: boolean; deviceLabel?: string }>(
+        session, "POST", "/api/device/rename", { label, expectedLabel },
+      );
+      if (session !== this.hooks.getSession()) return false;
+      if (res.ok && res.data?.ok) {
+        if (expectedLabel && session.deviceLabel !== expectedLabel) return false;
+        session.pairing.deviceLabel = res.data.deviceLabel ?? label;
+        this.hooks.onSessionUpdated(session);
+        this.renderTransferTargets();
+        return true;
+      }
+    } catch { /* Preserve the previous name on failure. */ }
+    return false;
   }
 
   setOnlinePeers(peers: OnlinePeer[]): void {
@@ -557,24 +580,11 @@ export class TransferPanelController {
       const label = renameInput.value.trim();
       const session = this.hooks.getSession();
       if (!label || !session) return;
-      try {
-        const res = await encryptedJsonFetch<{ ok: boolean; deviceLabel?: string }>(
-          session,
-          "POST",
-          "/api/device/rename",
-          { label },
-        );
-        if (res.ok && res.data) {
-          if (session !== this.hooks.getSession()) return;
-          session.pairing.deviceLabel = res.data.deviceLabel ?? label;
-          this.hooks.onSessionUpdated(session);
-          renameBox.classList.add("hidden");
-          this.renderTransferTargets();
-          return;
-        }
-      } catch {
-        // Keep the input available to retry.
+      if (await this.renameDevice(session, label)) {
+        renameBox.classList.add("hidden");
+        return;
       }
+      if (session !== this.hooks.getSession()) return;
       this.hooks.showBanner("未能保存设备名称，请检查电脑连接和存储权限后重试。");
     };
 

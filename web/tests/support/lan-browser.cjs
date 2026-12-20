@@ -1,55 +1,78 @@
 const assert = require("node:assert/strict");
 
+// Playwright's page.routeWebSocket does not see a dedicated worker's
+// socket. Route both contexts through the same per-page loopback listener.
+// Only the disposable hosts supplied by this test can receive traffic.
+const http = require("node:http");
 async function remote(browser, destinations, desktop = false) {
-  const page = await browser.newPage(desktop ? {viewport: {width: 1200, height: 900}} :
-    { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-  page.setDefaultTimeout(7000);
+  for (const address of destinations.values()) assert.equal(new URL(address).hostname, "127.0.0.1");
   const sessions = [];
   const requests = [];
   const errors = [];
   let socket;
-  page.on("pageerror", e => errors.push(e.name));
-  await page.route("**/*", async route => {
-    const url = new URL(route.request().url());
-    // WebKit also intercepts in-memory blob URLs. No LAN hop is necessary.
-    if (url.protocol === "blob:" && destinations.has(url.origin)) return route.continue();
-    requests.push(url.pathname);
-    const origin = destinations.get(url.origin);
-    if (!origin || url.hash || url.href.includes("ticket=") || url.href.includes("from=")) {
+  const relay = http.createServer();
+  const forward = (req, response, head) => {
+    const land = "http://" + req.headers.host;
+    const target = destinations.get(land);
+    const url = new URL(req.url, land);
+    const upgrade = head !== undefined;
+    if (!target || url.host !== req.headers.host || url.hash ||
+        url.href.includes("ticket=") || url.href.includes("from=") ||
+        (upgrade && (url.pathname !== "/ws" || req.headers.origin !== land))) {
       errors.push("unexpected_resource");
-      return route.abort();
+      return response.destroy();
     }
-    // Translate both ends of the simulated LAN hop together. The real Host
-    // checks the TCP destination and Origin and emits a matching WS policy.
-    const headers = route.request().headers();
-    if (headers.origin === url.origin) headers.origin = origin;
-    const response = await route.fetch({ url: origin + url.pathname + url.search, headers, maxRedirects: 0 });
-    const reply = response.headers();
-    if (reply["content-security-policy"]) {
-      reply["content-security-policy"] = reply["content-security-policy"]
-        .replace("ws://" + new URL(origin).host + ";", "ws://" + url.host + ";");
-    }
-    await route.fulfill({ response, headers: reply });
-  });
-  await page.routeWebSocket("**/ws?*", route => {
-    const url = new URL(route.url());
-    const origin = destinations.get(url.origin.replace("ws:", "http:"));
-    assert.ok(origin);
-    sessions.push(url.searchParams.get("sid"));
-    const wire = new WebSocket(origin.replace("http:", "ws:") + "/ws" + url.search);
-    socket = wire;
-    const pending = [];
-    wire.binaryType = "arraybuffer";
-    wire.onopen = () => pending.forEach(message => wire.send(message));
-    wire.onmessage = e => route.send(Buffer.from(e.data));
-    wire.onclose = () => route.close().catch(() => {});
-    route.onMessage(message => {
-      if (wire.readyState === WebSocket.CONNECTING) pending.push(message);
-      else if (wire.readyState === WebSocket.OPEN) wire.send(message);
+    const local = new URL(target);
+    const headers = { ...req.headers, host: local.host };
+    delete headers["proxy-connection"];
+    if (headers.origin === land) headers.origin = target;
+    const upstream = http.request({
+      hostname: local.hostname, port: local.port, method: req.method,
+      path: url.pathname + url.search, headers,
     });
-    route.onClose(() => wire.close());
-    page.once("close", () => wire.close());
+    upstream.on("error", () => response.destroy());
+    if (!upgrade) {
+      requests.push(url.pathname);
+      upstream.on("response", reply => {
+        const policy = reply.headers["content-security-policy"];
+        if (policy) reply.headers["content-security-policy"] =
+          policy.replace("ws://" + local.host + ";", "ws://" + url.host + ";");
+        response.writeHead(reply.statusCode, reply.headers);
+        reply.pipe(response);
+      });
+      req.pipe(upstream);
+      return;
+    }
+    sessions.push(url.searchParams.get("sid"));
+    socket = response;
+    upstream.on("response", () => response.destroy());
+    upstream.on("upgrade", (reply, wire, extra) => {
+      const headers = Object.entries(reply.headers).map(([key, value]) => key + ": " + value);
+      response.write(["HTTP/1.1 101 Switching Protocols", ...headers, "", ""].join("\r\n"));
+      if (extra.length) response.write(extra);
+      if (head.length) wire.write(head);
+      wire.on("error", () => response.destroy());
+      response.on("error", () => wire.destroy());
+      response.on("close", () => wire.destroy());
+      wire.pipe(response).pipe(wire);
+    });
+    upstream.end();
+  };
+  relay.on("request", forward);
+  relay.on("upgrade", forward);
+  relay.on("connect", (req, client, head) => {
+    if (!destinations.has("http://" + req.url) || head.length) return client.destroy();
+    client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    relay.emit("connection", client);
   });
+  await new Promise(resolve => relay.listen(0, "127.0.0.1", resolve));
+  relay.unref();
+  const proxy = { server: "http://127.0.0.1:" + relay.address().port };
+  const page = await browser.newPage(desktop ? {proxy, viewport: {width: 1200, height: 900}} :
+    { proxy, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  page.setDefaultTimeout(7000);
+  page.once("close", () => { socket?.destroy(); relay.close(); });
+  page.on("pageerror", e => errors.push(e.name));
 
   async function connected() {
     await page.getByText("已加密连接", { exact: true }).waitFor();
@@ -67,7 +90,7 @@ async function remote(browser, destinations, desktop = false) {
     return info.pairing.deviceId;
   }
 
-  return { page, requests, sessions, connected, disconnect: () => socket.close(), errors };
+  return { page, requests, sessions, connected, disconnect: () => socket.destroy(), errors };
 }
 
 // A Windows cross-build can use the same local Chromium as the native build.

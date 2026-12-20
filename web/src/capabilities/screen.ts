@@ -154,14 +154,14 @@ export function buildScreenSubscribeCommand(
     display: String(displayIndex),
     flow: "ack",
   };
-  if (viewer?.desktop) {
-    args.cursor = "local";
+  if (viewer) {
+    if (viewer.desktop) args.cursor = "local";
     if (preset === "native" || preset === "pixel" || preset === "auto") args.still = "png";
     if (screenQueue(viewer, preset, backgroundFrames) === "latest") args.queue = "latest";
-    if (viewer.macSafari && (preset === "native" || preset === "pixel")) args.regions = "png";
+    if ((!viewer.desktop || viewer.macSafari) && (preset === "native" || preset === "pixel")) args.regions = "png";
     if (preset === "auto") args.motion = "1080";
   }
-  if (viewer?.desktop && preset === "native" && targetViewport?.detail) {
+  if (viewer && preset === "native" && targetViewport?.detail) {
     args.detail = targetViewport.detail;
   } else if (
     preset !== "pixel" && targetViewport &&
@@ -775,7 +775,7 @@ export function renderScreenHelp(platform: string): void {
 }
 
 // The socket has already authenticated these frames in order. Only overlap
-// independent large palette images. Patches, idle refreshes and detail views
+// complete JPEGs and palette PNGs. Patches, idle refreshes and detail views
 // wait for both slots and never race a change of reference.
 export class ScreenDecoder {
   private version = 0;
@@ -823,8 +823,8 @@ export class ScreenDecoder {
     const frame = decodeScreenFrame(bytes);
     // The PNG IHDR colour type is at byte 25, relative to the image payload.
     const indexed = !!frame?.png && !frame.detail && !frame.region && frame.jpegBytes[25] === 3;
-    const large = indexed && frame.width * frame.height >= 2560 * 1440;
-    if (this.active && !large) return;
+    const independent = !!frame && !frame.region && !frame.detail && (!frame.png || indexed);
+    if (this.active && !independent) return;
     this.queued = undefined;
     if (!frame) {
       this.stats?.count("errors");
@@ -836,7 +836,7 @@ export class ScreenDecoder {
     const version = this.version;
     // Arrival order also handles a wrapping u32 sequence and a same-seq retry.
     const order = ++this.issued;
-    this.parallel = large;
+    this.parallel = independent;
     if (++this.active === 2) this.stats?.count("parallelDecodes");
     let decoded = false;
     try {
@@ -979,11 +979,11 @@ export class ScreenCanvasView {
     const rot = resolveRot(this.cssW, this.cssH);
     const logicalDev = toLogicalViewportSize(baseDevW, baseDevH, rot);
     const scaled = nativeScreenViewport(logicalDev.width, logicalDev.height, transform.zoom, transform.stretchFill);
-    if (desktopFrame && preset === "native" && transform.zoom > 1 && !transform.stretchFill &&
-        !transform.keyboardOpen && rot === 0 && desktopFrame.width > 0 && desktopFrame.height > 0) {
-      const rect = transform.computeImageRect(this.cssW, this.cssH, desktopFrame.width, desktopFrame.height);
-      const target = desktopZoomViewport(rect, this.cssW, this.cssH, logicalDev, transform.zoom);
-      if (target) return target;
+    if (desktopFrame && preset === "native" && transform.zoom > 1 && desktopFrame.width > 0 && desktopFrame.height > 0) {
+      const css = toLogicalViewportSize(this.cssW, this.cssH, rot);
+      const rect = transform.computeImageRect(css.width, css.height, desktopFrame.width, desktopFrame.height);
+      const target = desktopZoomViewport(rect, css.width, css.height, logicalDev, transform.zoom);
+      if (target?.detail || (target && !transform.keyboardOpen && !transform.stretchFill)) return target;
     }
     return scaled;
   }
@@ -1128,7 +1128,7 @@ export class ScreenCanvasView {
     limitBackingStore = false,
     pixels = false,
     detail?: DetailLayout,
-    desktopZoom = false,
+    nativeScaling = false,
   ): void {
     if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
     const cssW = this.cssW;
@@ -1229,8 +1229,8 @@ export class ScreenCanvasView {
       }
     }
 
-    const previewZoom = desktopZoom && transform.zoom > 1 && !transform.stretchFill && !transform.keyboardOpen;
-    this.magnifier.draw(ctx, bitmap, devRect, devLogical.width, devLogical.height, frameW, frameH, detail, rot === 0, previewZoom);
+    const filterFull = nativeScaling && !transform.stretchFill && !transform.keyboardOpen;
+    this.magnifier.draw(ctx, bitmap, devRect, lw, lh, frameW, frameH, detail, rot, filterFull);
     ctx.restore();
     if (this.previewRaf === null) this.drawPreview();
   }
@@ -1371,8 +1371,9 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
   };
   closeKbBtn.addEventListener("click", closeMiniKeyboard);
 
-  // Prevent mobile tap on Send / Backspace / Enter from blurring quickInput and collapsing IME.
-  for (const btn of [sendTextBtn, backspaceBtn, enterBtn]) {
+  // Keep the bar in place through pointerup. Even Close must not blur
+  // the editor and move its own hit target before the click is delivered.
+  for (const btn of [sendTextBtn, backspaceBtn, enterBtn, closeKbBtn]) {
     btn.addEventListener("pointerdown", (ev) => ev.preventDefault());
   }
 

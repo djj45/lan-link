@@ -106,31 +106,7 @@ async function tablet(browser, origin) {
       await page.screenshot({ path: path.join(process.env.LAN_CONTROL_TEST_PREVIEW, name + ".png") });
     }
   };
-  const cdp = process.env.LAN_CONTROL_TEST_WEBKIT ? null : await page.context().newCDPSession(page);
-  let fingers = [];
-  const touch = async (type, ...positions) => {
-    if (cdp) return cdp.send("Input.dispatchTouchEvent", {
-      type, touchPoints: positions.map((x, i) => ({ x, y: 368, id: i + 1 })),
-    });
-    // Playwright exposes no WebKit CDP touch stream. Exercise the same
-    // pointer controller with DOM events for holds, multi-touch and cancel.
-    const pointType = {touchStart:"pointerdown", touchMove:"pointermove", touchEnd:"pointerup", touchCancel:"pointercancel"}[type];
-    const points = positions.length ? positions : fingers;
-    fingers = positions;
-    await canvas.evaluate((el, {pointType, points}) => {
-      // Untrusted DOM events have no OS contact to capture.
-      const capture = el.setPointerCapture;
-      el.setPointerCapture = () => {};
-      try {
-        points.forEach((x,i) => el.dispatchEvent(new PointerEvent(pointType, {
-          pointerId: i+100, pointerType: "touch", clientX: x, clientY: 368, isPrimary: i === 0,
-          bubbles: true, cancelable: true, buttons: ["pointerdown","pointermove"].includes(pointType) ? 1 : 0,
-        })));
-      } finally {
-        el.setPointerCapture = capture;
-      }
-    }, {pointType, points});
-  };
+  const touch = await touchInput(page, canvas, 368);
 
   // The mock capture source resets when the fullscreen viewport changes.
   // Wait for a fresh batch after that resize, just as a tablet would.
@@ -196,6 +172,36 @@ async function tablet(browser, origin) {
   assert.deepEqual(errors, []);
 }
 
+async function touchInput(page, canvas, y) {
+  const cdp = process.env.LAN_CONTROL_TEST_WEBKIT ? null : await page.context().newCDPSession(page);
+  let fingers = [];
+  return async (type, ...positions) => {
+    if (cdp) return cdp.send("Input.dispatchTouchEvent", {
+      type, touchPoints: positions.map((x, i) => ({ x, y, id: i + 1 })),
+    });
+    // Playwright exposes no WebKit CDP touch stream. Exercise the same
+    // pointer controller with DOM events for holds, multi-touch and cancel.
+    const pointType = {touchStart:"pointerdown", touchMove:"pointermove", touchEnd:"pointerup", touchCancel:"pointercancel"}[type];
+    const points = positions.length ? positions : fingers;
+    fingers = positions;
+    await canvas.evaluate((el, {pointType, points, y}) => {
+      // Untrusted DOM events have no OS contact to capture.
+      const capture = el.setPointerCapture;
+      el.setPointerCapture = () => {};
+      try {
+        points.forEach((x,i) => el.dispatchEvent(new PointerEvent(pointType, {
+          pointerId: i+100, pointerType: "touch", clientX: x, clientY: y, isPrimary: i === 0,
+          bubbles: true, cancelable: true, buttons: ["pointerdown","pointermove"].includes(pointType) ? 1 : 0,
+        })));
+      } finally {
+        el.setPointerCapture = capture;
+      }
+    }, {pointType, points, y});
+  };
+}
+
+module.exports = { touchInput };
+
 async function main() {
   const browser = process.env.LAN_CONTROL_TEST_WEBKIT
     ? await require("playwright").webkit.launch({ headless: true }) : await headlessChromium();
@@ -207,7 +213,7 @@ async function main() {
   }
 }
 
-main().catch(error => {
+if (require.main === module) main().catch(error => {
   console.error(error.stack.replace(/(ticket|auth)=[^\s]+/g, "$1=[hidden]"));
   process.exitCode = 1;
 });

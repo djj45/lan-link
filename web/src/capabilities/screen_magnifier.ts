@@ -1,4 +1,4 @@
-import type { ContainedRect } from "./screen.ts";
+import type { ContainedRect, ScreenRotationDeg } from "./screen.ts";
 import { detailRect, type DetailLayout } from "./screen_detail.ts";
 
 // A larger drawImage can still be bilinear at "high" quality. Interpolate
@@ -17,7 +17,8 @@ uniform vec2 preview;
 uniform vec4 desktop;
 uniform vec2 origin;
 uniform vec2 stepSize;
-uniform float height;
+uniform vec2 viewport;
+uniform int rotation;
 out vec4 pixel;
 
 vec3 sampleAt(vec2 p) {
@@ -25,7 +26,12 @@ vec3 sampleAt(vec2 p) {
   return texture(source, uv).rgb;
 }
 void main() {
-  vec2 pos = origin + vec2(gl_FragCoord.x, height - gl_FragCoord.y) * stepSize - 0.5;
+  // Invert the same quarter turn as the input canvas. The overlay and
+  // the local drag magnifier always stay in physical screen orientation.
+  vec2 point = vec2(gl_FragCoord.x, viewport.y - gl_FragCoord.y);
+  if (rotation == 90) point = viewport - gl_FragCoord.yx;
+  else if (rotation == 270) point = gl_FragCoord.yx;
+  vec2 pos = origin + point * stepSize - 0.5;
   // Panning can reveal pixels outside this crop before a new one arrives.
   // Keep the same filter on the overlap and fill only the newly exposed strip.
   vec2 local = pos + 0.5;
@@ -35,8 +41,8 @@ void main() {
       pixel = vec4(6.,8.,12.,255.) / 255.;
       return;
     }
-    vec2 point = world * preview / desktop.zw;
-    vec2 uv = clamp(point,vec2(0.5),preview - 0.5) + vec2(0.,crop.y);
+    vec2 overview = world * preview / desktop.zw;
+    vec2 uv = clamp(overview,vec2(0.5),preview - 0.5) + vec2(0.,crop.y);
     pixel = textureLod(source,uv / vec2(textureSize(source,0)),0.);
     return;
   }
@@ -48,6 +54,18 @@ void main() {
   vec3 low = min(min(a,b),min(c,d));
   vec3 high = max(max(a,b),max(c,d));
   vec3 luma = vec3(0.299,0.587,0.114);
+  // A shared desktop may have more pixels than the tablet. Widen the
+  // sample footprint towards a 2x2 box as the reduction approaches 2:1.
+  if (max(stepSize.x,stepSize.y) > 1.) {
+    vec2 halfSpan = max(stepSize - 1., vec2(0.)) * 0.5;
+    vec2 diag = vec2(halfSpan.x, -halfSpan.y);
+    vec3 avg = (sampleAt(pos-halfSpan) + sampleAt(pos+halfSpan)
+              + sampleAt(pos-diag) + sampleAt(pos+diag)) * 0.25;
+    vec3 centre = sampleAt(pos);
+    float edge = clamp(dot(centre-avg,luma)*0.35,-0.06,0.06);
+    pixel = vec4(clamp(avg+edge,low,high),1.);
+    return;
+  }
   float contrast = smoothstep(0.04,0.40,dot(high-low,luma));
   // Favour the diagonal with similar end points to preserve slanted strokes.
   float e1 = abs(dot(a-d,luma)), e2 = abs(dot(b-c,luma));
@@ -96,7 +114,8 @@ function createFilter(onLost: () => void) {
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
   gl.disable(gl.DITHER);
   const uniform = (name: string) => gl.getUniformLocation(program, name);
-  const crop = uniform("crop"), origin = uniform("origin"), step = uniform("stepSize"), height = uniform("height");
+  const crop = uniform("crop"), origin = uniform("origin"), step = uniform("stepSize");
+  const viewport = uniform("viewport"), rotation = uniform("rotation");
   const desktop = uniform("desktop"), preview = uniform("preview");
   const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
   let last: Image | undefined;
@@ -116,12 +135,13 @@ function createFilter(onLost: () => void) {
   canvas.addEventListener("webglcontextlost", onLost);
   return {
     canvas, releaseImage,
-    draw(image: Image, area: ContainedRect, vw: number, vh: number, fw: number, fh: number, detail: DetailLayout) {
+    draw(image: Image, area: ContainedRect, vw: number, vh: number, fw: number, fh: number, detail: DetailLayout, rot: ScreenRotationDeg) {
       if (gl.isContextLost() || Math.max(image.width,image.height,vw,vh) > max) return false;
-      if (canvas.width !== vw || canvas.height !== vh) {
-        canvas.width = vw;
-        canvas.height = vh;
-        gl.viewport(0,0,vw,vh);
+      const width = rot ? vh : vw, height = rot ? vw : vh;
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+        gl.viewport(0,0,width,height);
       }
       // Region updates mutate the same source canvas between draws.
       if (image !== last || "getContext" in image) {
@@ -134,10 +154,11 @@ function createFilter(onLost: () => void) {
       gl.uniform4f(desktop,detail.x,detail.y,fw,fh);
       gl.uniform2f(origin,-area.left*sx,-area.top*sy);
       gl.uniform2f(step,sx,sy);
-      gl.uniform1f(height,vh);
+      gl.uniform2f(viewport,vw,vh);
+      gl.uniform1i(rotation,rot);
       gl.drawArrays(gl.TRIANGLES,0,3);
       if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) return false;
-      return gl.drawingBufferWidth === vw && gl.drawingBufferHeight === vh;
+      return gl.drawingBufferWidth === width && gl.drawingBufferHeight === height;
     },
     dispose() {
       canvas.removeEventListener("webglcontextlost", onLost);
@@ -178,10 +199,13 @@ export class Magnifier {
   // Do that once, after a quiet period, never in a gesture or frame callback.
   prepare(): void {
     if (this.timer !== undefined || this.filter || this.unavailable) return;
+    const deadline = performance.now() + 1500;
     const initialize = () => {
       this.timer = undefined;
       if (document.hidden || this.unavailable) return;
-      if (performance.now() - this.lastDraw < 180) {
+      // A continuous stream may never go idle. Once a zoom actually needs
+      // the filter, bound the wait so it can still become sharp mid-scroll.
+      if (performance.now() - this.lastDraw < 180 && (this.mode === "normal" || performance.now() < deadline)) {
         this.timer = window.setTimeout(initialize, 200);
         return;
       }
@@ -212,13 +236,16 @@ export class Magnifier {
   }
 
   draw(ctx: CanvasRenderingContext2D, image: Image, rect: ContainedRect,
-    vw: number, vh: number, fw: number, fh: number, detail?: DetailLayout, upright = true,
-    previewZoom = false): void {
+    vw: number, vh: number, fw: number, fh: number, detail?: DetailLayout, rot: ScreenRotationDeg = 0,
+    filterFull = false): void {
     if (this.timer !== undefined) this.lastDraw = performance.now();
     // The gesture moves locally before the host can deliver the new crop.
     // Treat the previous complete frame as a texture with no overview.
-    const enlarge = upright && rect.width > fw * 1.04 && rect.height > fh * 1.04 && vw * vh <= 10_000_000;
-    if (!detail && !(previewZoom && enlarge)) {
+    // Preserve true 1:1 pixels. Let the browser resample reductions beyond
+    // the filter's two-pixel footprint and very large backing stores.
+    const resample = (rect.width !== fw || rect.height !== fh) && vw * vh <= 10_000_000 &&
+      rect.width * 2 >= fw && rect.height * 2 >= fh;
+    if (!detail && !(filterFull && resample)) {
       // Erase desktop pixels but keep the compiled program until the screen
       // session ends. Pinching back and forth should not recreate WebGL.
       if (this.mode !== "normal") {
@@ -234,11 +261,11 @@ export class Magnifier {
     const area = detail ? detailRect(detail,rect,fw,fh) : rect;
     const covers = (r: ContainedRect) =>
       r.left <= 0 && r.top <= 0 && r.left + r.width >= vw && r.top + r.height >= vh;
-    if (enlarge && !this.filter) this.prepare();
-    if (enlarge && this.filter && !this.unavailable) {
+    if (resample && !this.filter) this.prepare();
+    if (resample && this.filter && !this.unavailable) {
       const started = performance.now();
       try {
-        if (this.filter.draw(image, area, vw, vh, fw, fh, layout)) {
+        if (this.filter.draw(image, area, vw, vh, fw, fh, layout, rot)) {
           this.releaseStage();
           // Present directly. Copying WebGL back into the 2D canvas makes
           // WebKit wait for every Retina-sized frame to finish on the GPU.

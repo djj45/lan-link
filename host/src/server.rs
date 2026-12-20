@@ -383,6 +383,8 @@ async fn api_peers_list(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 #[derive(Deserialize)]
 struct RenameDeviceRequest {
     label: String,
+    #[serde(rename = "expectedLabel")]
+    expected_label: Option<String>,
 }
 
 async fn api_device_rename(
@@ -402,6 +404,13 @@ async fn api_device_rename(
         let mut store = state.pairing.lock().expect("pairing lock");
         if ctx.revoked.has_changed().is_err() {
             return UNTRUSTED.into_response();
+        }
+        // A delayed default-name correction must not overwrite a manual
+        // rename from another tab. Compare and update under the same lock.
+        if let Some(expected) = req.expected_label {
+            if store.device_label(&ctx.device_id) != Some(expected) {
+                return (StatusCode::CONFLICT, "label_changed").into_response();
+            }
         }
         store.rename_device(&ctx.device_id, &req.label)
     };

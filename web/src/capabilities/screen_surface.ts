@@ -71,12 +71,12 @@ class BitmapSlot {
 }
 
 // Give each outstanding image its own worker and cancellation handler. The
-// second worker starts only when a large indexed frame overlaps another one.
+// second worker starts only when independent frames overlap.
 export class BitmapDecoder {
   private readonly first: BitmapSlot;
   private readonly second: BitmapSlot;
 
-  constructor(background: boolean) {
+  constructor(background = true) {
     this.first = new BitmapSlot(background);
     this.second = new BitmapSlot(background);
   }

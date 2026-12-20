@@ -165,7 +165,7 @@ impl CursorState {
         frame: &mut [u8],
         frame_size: (u16, u16),
         src_size: (u32, u32),
-        patch: &mut SavedPatch,
+        patch: Option<&mut SavedPatch>,
     ) {
         if !self.visible
             || self.data.is_empty()
@@ -207,14 +207,16 @@ impl CursorState {
         }
 
         let frame_w = fw as usize;
-        patch.save(
-            frame,
-            frame_w,
-            clip_x0 as usize,
-            clip_y0 as usize,
-            (clip_x1 - clip_x0) as usize,
-            (clip_y1 - clip_y0) as usize,
-        );
+        if let Some(patch) = patch {
+            patch.save(
+                frame,
+                frame_w,
+                clip_x0 as usize,
+                clip_y0 as usize,
+                (clip_x1 - clip_x0) as usize,
+                (clip_y1 - clip_y0) as usize,
+            );
+        }
 
         let pitch = self.pitch as usize;
         for py in clip_y0..clip_y1 {
@@ -830,7 +832,7 @@ impl DxgiCapture {
                     &mut self.frame_bgra,
                     self.dst_size,
                     self.src_size,
-                    &mut self.saved_patch,
+                    Some(&mut self.saved_patch),
                 );
             }
             return Ok(true);
@@ -875,6 +877,12 @@ impl DxgiCapture {
             &mut still.pixels,
             &self.desktop_cache,
         )?;
+        // The adaptive still has its own size and fresh readback. Leave the
+        // motion buffer's cursor restore patch intact for mouse-only updates.
+        if self.draw_cursor {
+            self.cursor
+                .draw_onto(&mut still.pixels, size, self.src_size, None);
+        }
         Ok(&still.pixels)
     }
 
@@ -978,7 +986,7 @@ impl DxgiCapture {
                     &mut self.frame_bgra,
                     self.dst_size,
                     self.src_size,
-                    &mut self.saved_patch,
+                    Some(&mut self.saved_patch),
                 );
             }
             return Ok(DxgiStep::Updated {
@@ -998,7 +1006,7 @@ impl DxgiCapture {
                     &mut self.frame_bgra,
                     self.dst_size,
                     self.src_size,
-                    &mut self.saved_patch,
+                    Some(&mut self.saved_patch),
                 );
             }
             return Ok(DxgiStep::Updated {
@@ -1112,12 +1120,16 @@ mod tests {
             ],
         };
         let mut patch = SavedPatch::default();
-        cursor.draw_onto(&mut frame, (8, 8), (8, 8), &mut patch);
+        cursor.draw_onto(&mut frame, (8, 8), (8, 8), Some(&mut patch));
         let p0 = (2 * 8 + 2) * 4;
         assert_eq!(&frame[p0..p0 + 3], &[200, 50, 10]);
         let p1 = (2 * 8 + 3) * 4;
         assert_eq!(&frame[p1..p1 + 3], &[100, 100, 100]);
 
+        let mut still = vec![100u8; 16 * 16 * 4];
+        cursor.draw_onto(&mut still, (16, 16), (8, 8), None);
+        let start = (4 * 16 + 4) * 4;
+        assert_eq!(&still[start..start + 3], &[200, 50, 10]);
         patch.restore(&mut frame, 8);
         assert_eq!(frame, original);
     }

@@ -76,22 +76,22 @@ test("Retina chooses a bounded crop at 130% and excludes the window's unused bla
   assert.ok(at(win,1.95)?.detail);
 });
 
-test("only the native desktop opts in, without asking the host to shrink the desktop first", () => {
+test("native viewers request a crop without downscaling first and keep their cursor policy", () => {
   const vp = {width:2880,height:1806,stretch:false,detail:"3750,3606,6250,6394"};
   const mac = {desktop:true,macSafari:true};
-  for (const viewer of [mac,{...mac,macSafari:false}]) {
+  for (const viewer of [mac,{...mac,macSafari:false},{desktop:false,macSafari:false}]) {
     const args = buildScreenSubscribeCommand("1","native",0,vp,viewer,true).args;
     assert.equal(args.detail,vp.detail);
     assert.equal(args.vw,undefined);
     assert.equal(args.vh,undefined);
     assert.equal(args.flow,"ack");
-    assert.equal(args.cursor,"local");
+    assert.equal(args.cursor, viewer.desktop ? "local" : undefined);
     assert.equal(args.still,"png");
   }
   for (const quality of ["pixel","hd","auto","balanced","eco"] as const) {
     assert.equal(buildScreenSubscribeCommand("2",quality,0,vp,mac).args.detail,undefined);
   }
-  assert.equal(buildScreenSubscribeCommand("3","native",0,vp,{desktop:false,macSafari:false}).args.detail,undefined);
+  assert.equal(buildScreenSubscribeCommand("3","native",0,vp).args.detail,undefined);
 });
 
 test("the packed JPEG or PNG must have the declared dimensions and fit the original desktop", () => {

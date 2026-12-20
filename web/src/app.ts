@@ -167,7 +167,7 @@ class LanControlApp {
       this.syncLiveScreenViewport(false);
     }
   }, this.viewer.macSafari);
-  private readonly imageDecoder = new BitmapDecoder(this.viewer.macSafari);
+  private readonly imageDecoder = new BitmapDecoder();
   private readonly screenDecoder = new ScreenDecoder(
     (frame, image) => this.showScreenFrame(frame, image),
     frame => this.imageDecoder.decode(frame),
@@ -356,7 +356,7 @@ class LanControlApp {
     this.setConnectionState("connecting", "正在加密握手…");
     try {
       const res = await pairFromQr(frag, stored, (id) =>
-        formatDistinctDeviceLabel(detectMobileDeviceLabel(navigator.userAgent), id),
+        formatDistinctDeviceLabel(detectMobileDeviceLabel(navigator.userAgent, navigator.maxTouchPoints), id),
       );
       if (!res.ok) {
         if (res.error === "unauthorized") {
@@ -387,7 +387,7 @@ class LanControlApp {
   }
 
   private async resumeSession(session: StoredSession): Promise<void> {
-    const result = await verifyForRemote(session, this.viewer.macSafari);
+    const result = await verifyForRemote(session);
     if (result.status === "retry") {
       this.scheduleReconnect(session);
       return;
@@ -432,6 +432,7 @@ class LanControlApp {
       this.refreshQualityOptions?.();
       document.body.classList.toggle("transfer-only", session.access === "transfer");
       this.transferPanel.renderTransferTargets();
+      void this.transferPanel.correctTabletLabel(session);
       this.reconnectAttempt = 0;
       this.setConnectionState("connected", "已加密连接", session.hostFingerprint);
       this.showBanner(null);
@@ -623,7 +624,7 @@ class LanControlApp {
       this.screenQuality,
       this.screenTransform,
       (w, h) => this.currentScreenRotation(w, h),
-      this.viewer.desktop && this.currentSession?.hostPlatform === "windows"
+      this.currentSession?.hostPlatform === "windows"
         ? {width: this.latestFrameW, height: this.latestFrameH} : undefined,
     );
   }
@@ -635,7 +636,7 @@ class LanControlApp {
   }
 
   private syncLiveScreenViewport(immediate = false): void {
-    const zoomed = this.viewer.desktop && this.screenQuality === "native" &&
+    const zoomed = this.screenQuality === "native" &&
       this.screenTransform.zoom >= MIN_DETAIL_ZOOM && !!this.currentTargetViewport()?.detail;
     if (this.viewportSubTimer !== null) {
       // Keep refreshing the crop during a long pan. The callback samples the
@@ -757,7 +758,7 @@ class LanControlApp {
     this.surface.apply(parsed, bitmap);
     if (firstFrame) {
       this.nativeKeyboard?.setReady(true);
-      if (this.viewer.desktop && this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native") {
+      if (this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native") {
         this.screenView.prepareZoom();
       }
     }
@@ -766,7 +767,7 @@ class LanControlApp {
     this.latestFrameH = parsed.height;
     this.screenDisplayIdx = parsed.displayIndex;
     this.screenDisplayCount = parsed.displayCount;
-    if (changedSize && this.viewer.desktop && this.screenTransform.zoom >= MIN_DETAIL_ZOOM) this.syncLiveScreenViewport();
+    if (changedSize && this.screenTransform.zoom >= MIN_DETAIL_ZOOM) this.syncLiveScreenViewport();
 
     if (!this.screenPermCard.classList.contains("hidden")) {
       this.screenPermCard.classList.add("hidden");
@@ -909,7 +910,7 @@ class LanControlApp {
       this.viewer.macSafari && this.screenQuality !== "native" && this.screenQuality !== "pixel",
       this.screenQuality === "pixel",
       this.surface.detail,
-      this.viewer.desktop && this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native",
+      this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native",
     );
     if (this.surface.image && this.frameAwaitingPaint) {
       this.diagnostics.painted(performance.now() - started);
@@ -1108,8 +1109,7 @@ class LanControlApp {
 
       qualityPopover.innerHTML = "";
       for (const opt of SCREEN_QUALITY_OPTIONS) {
-        if (opt.key === "pixel" && !this.viewer.desktop) continue;
-        if (opt.key === "auto" && (!this.viewer.desktop || this.currentSession?.hostPlatform !== "windows")) continue;
+        if (opt.key === "auto" && this.currentSession?.hostPlatform !== "windows") continue;
         const selected = opt.key === this.screenQuality;
         const row = document.createElement("button");
         row.type = "button";
@@ -1125,7 +1125,8 @@ class LanControlApp {
         title.textContent = opt.label;
         const detail = document.createElement("span");
         detail.className = "quality-opt-detail";
-        detail.textContent = opt.detail;
+        detail.textContent = opt.key === "pixel" && !this.viewer.desktop
+          ? "按源像素读小字，可拖动画面查看边缘" : opt.detail;
         textWrap.append(title, detail);
 
         const check = document.createElement("span");

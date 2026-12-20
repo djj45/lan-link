@@ -1,3 +1,5 @@
+import { detectMobileDeviceLabel, isDesktopModeTablet } from "../protocol/device.ts";
+
 export interface OnlinePeer {
   deviceId: string;
   deviceLabel: string;
@@ -18,6 +20,13 @@ export function formatDistinctDeviceLabel(baseLabel: string, deviceId: string): 
     .replace(/\s+Browser$/i, "")
     .trim();
   return suffix ? `${shortBase} · ${suffix}` : baseLabel;
+}
+
+// Correct only the old generated label, including this pairing's own suffix.
+export function correctedTabletLabel(peer: OnlinePeer, ua: string, touches: number): string | undefined {
+  if (!isDesktopModeTablet(ua, touches) ||
+      peer.deviceLabel !== formatDistinctDeviceLabel(detectMobileDeviceLabel(ua), peer.deviceId)) return;
+  return formatDistinctDeviceLabel(detectMobileDeviceLabel(ua, touches), peer.deviceId);
 }
 
 export function filterOtherOnlinePeers(

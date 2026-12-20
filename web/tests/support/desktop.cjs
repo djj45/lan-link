@@ -162,7 +162,8 @@ async function run() {
     assert.ok(log.samples.some(s => s.quality === "native" && s.painted > 0));
     const sample = log.samples.find(s => s.painted > 0);
     assert.equal(sample.wasm, "simd");
-    assert.equal(sample.frameThread, webkit ? "worker" : "page");
+    assert.equal(sample.frameThread, "worker");
+    assert.equal(sample.decodeThread, "worker");
     await page.locator("#diag-pause").click();
     await page.locator("#diag-clear").click();
     assert.deepEqual((await report(page)).events, []);

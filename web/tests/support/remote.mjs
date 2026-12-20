@@ -120,6 +120,9 @@ if (phase === "pair") {
   [alice, bob, carol] = await Promise.all([alice, bob, carol].map(s => connect(s)));
   const renamed = await encryptedJsonFetch(alice, "POST", "/api/device/rename", { label: "手机 A" });
   assert.equal(renamed.data.deviceLabel, "手机 A");
+  const stale = await encryptedJsonFetch(alice, "POST", "/api/device/rename",
+    { label: "安卓平板", expectedLabel: "Linux 电脑" });
+  assert.equal(stale.status, 409);
   await upload(alice, filename, "bob");
   await upload(alice, "电脑.txt", "host");
   await consoleApi("files/upload?name=public.txt", "shared");

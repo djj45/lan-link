@@ -7,6 +7,24 @@ import {
   switchUrl,
 } from "../src/capabilities/computers.ts";
 import { detectMobileDeviceLabel } from "../src/protocol/session_client.ts";
+import { correctedTabletLabel, formatDistinctDeviceLabel } from "../src/capabilities/peers.ts";
+
+test("desktop-mode Android tablets replace only their own generated Linux label", () => {
+  const ua = "Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0 Safari/537.36 Edg/159";
+  assert.equal(detectMobileDeviceLabel(ua, 0), "Linux 电脑");
+  assert.equal(detectMobileDeviceLabel(ua, 1), "Linux 电脑");
+  assert.equal(detectMobileDeviceLabel(ua, 5), "安卓平板");
+  assert.equal(detectMobileDeviceLabel("X11; CrOS x86_64", 10), "Chromebook");
+  assert.equal(detectMobileDeviceLabel("Linux; Android 14; Mobile", 5), "Android Browser");
+  assert.equal(detectMobileDeviceLabel("Macintosh; Intel Mac OS X", 5), "iPad Safari");
+  const deviceId = "rem_example_ABcd";
+  const old = { deviceId, deviceLabel: formatDistinctDeviceLabel("Linux 电脑", deviceId) };
+  assert.equal(correctedTabletLabel(old, ua, 5), "安卓平板 · ABcd");
+  assert.equal(correctedTabletLabel(old, ua, 0), undefined);
+  for (const deviceLabel of ["我的平板", "Linux 电脑", "Linux 电脑 · abcd", "安卓平板 · ABcd"]) {
+    assert.equal(correctedTabletLabel({ deviceId, deviceLabel }, ua, 5), undefined);
+  }
+});
 
 test("computer shortcuts accept only private LAN endpoints and HTTPS DNS names", () => {
   assert.equal(computerOrigin(" 192.168.1.2 ", "http:"), "http://192.168.1.2:9845");

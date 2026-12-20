@@ -11,12 +11,16 @@ test("diagnostics only export the platform, coarse browser version and touch cap
     { platform: "macOS", browser: "Safari", major: 18, touch: false });
   assert.equal(browserInfo(safari, 5).platform, "iPadOS");
   assert.equal(browserInfo(edge, 0).browser, "Edge");
+  const desktopUA = "Mozilla/5.0 (X11; Linux x86_64) Chrome/159 Safari/537.36 Edg/159";
+  assert.deepEqual(browserInfo(desktopUA, 5), { platform: "Android", browser: "Edge", major: 159, touch: true });
+  for (const points of [0, 1]) assert.equal(browserInfo(desktopUA, points).platform, "Other");
+  assert.equal(browserInfo("X11; CrOS x86_64", 5).platform, "Other");
   assert.equal(browserInfo("Android unknown build 888 #ticket=secret", 3).platform, "Android");
   assert.deepEqual(browserInfo("Some private device label 192.0.2.11", 0),
     { platform: "Other", browser: "Other", major: 0, touch: false });
 });
 
-test("desktop Safari pipelines every worker preset while main-thread and tablet fallbacks stay bounded", () => {
+test("all worker presets pipeline and touch requests lossless updates with a host cursor", () => {
   const mac = viewerProfile(safari, 0, true);
   const tablet = viewerProfile(safari, 5, true);
   const chrome = viewerProfile(edge, 0, true);
@@ -26,7 +30,12 @@ test("desktop Safari pipelines every worker preset while main-thread and tablet 
   assert.equal(viewerProfile(safari, 0, false).desktop, false);
   const vp = { width: 2880, height: 1806, stretch: false };
   const args = { preset: "native", display: "0", flow: "ack", vw: "2880", vh: "1806" };
-  assert.deepEqual(buildScreenSubscribeCommand("1", "native", 0, vp, tablet).args, args);
+  assert.deepEqual(buildScreenSubscribeCommand("1", "native", 0, vp, tablet).args,
+    { ...args, still: "png", regions: "png" });
+  assert.deepEqual(buildScreenSubscribeCommand("1", "pixel", 0, vp, tablet, true).args,
+    { preset: "native", display: "0", flow: "ack", still: "png", regions: "png" });
+  assert.deepEqual(buildScreenSubscribeCommand("1", "auto", 0, vp, tablet, true).args,
+    { ...args, still: "png", motion: "1080" });
   assert.deepEqual(buildScreenSubscribeCommand("1", "native", 0, vp, chrome).args,
     { ...args, cursor: "local", still: "png" });
   assert.deepEqual(buildScreenSubscribeCommand("1", "auto", 0, vp, mac).args,
@@ -40,7 +49,10 @@ test("desktop Safari pipelines every worker preset while main-thread and tablet 
     assert.equal(args.queue, undefined, preset);
     assert.equal(args.flow, "ack");
     assert.equal(buildScreenSubscribeCommand("2", preset, 0, vp, mac).args.queue, "latest");
-    assert.equal(buildScreenSubscribeCommand("3", preset, 0, vp, tablet).args.queue, undefined);
+    const touch = buildScreenSubscribeCommand("3", preset, 0, vp, tablet, true).args;
+    assert.equal(touch.queue, undefined);
+    assert.equal(touch.cursor, undefined);
+    assert.equal(touch.flow, "ack");
   }
   assert.equal(buildScreenSubscribeCommand("1", "auto", 0, vp, chrome).args.queue, "latest");
   assert.equal(buildScreenSubscribeCommand("1", "auto", 0, vp, chrome, true).args.motion, "1080");

@@ -106,6 +106,7 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "app.js" => Some(ASSET_APP_JS),
         "protocol/crypto.js" => Some(ASSET_CRYPTO_JS),
         "protocol/frames.js" => Some(ASSET_FRAMES_JS),
+        "protocol/device.js" => Some(web_asset!("assets/protocol/device.js")),
         "protocol/session_client.js" => Some(ASSET_SESSION_CLIENT_JS),
         "protocol/session_store.js" => Some(ASSET_SESSION_STORE_JS),
         "protocol/channel.js" => Some(web_asset!("assets/protocol/channel.js")),

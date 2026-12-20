@@ -98,6 +98,9 @@ export function bindNativeKeyboard(hooks: KeyboardHooks): NativeKeyboardControll
   const canvas = document.getElementById("screen-canvas")!;
   const buttons = document.querySelectorAll<HTMLButtonElement>("[data-native-keyboard]");
   const apple = /Macintosh|Mac OS X|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const finePointer = matchMedia("(any-pointer: fine)");
+  const touch = navigator.maxTouchPoints > 0 || matchMedia("(pointer: coarse)").matches;
+  let hardwareKeySeen = false;
   let enabled = false;
   let ready = false;
   let composing = false;
@@ -109,10 +112,25 @@ export function bindNativeKeyboard(hooks: KeyboardHooks): NativeKeyboardControll
     !!hooks.host() && !document.querySelector("dialog[open]");
   const active = () => focused && document.activeElement === field && canFocus();
 
+  // A Bluetooth keyboard need not come with a mouse. Only reveal the
+  // opt-in control on a trusted physical key release outside an editor.
+  // Never forward, prevent or store this event.
+  function revealKeyboard(ev: KeyboardEvent): void {
+    if (!ready || !hooks.host() || !ev.isTrusted || ev.isComposing || ev.keyCode === 229 ||
+        !ev.code || ev.code === "Unidentified" || !(ev.target instanceof Element) ||
+        ev.target.closest("input, textarea, select, [contenteditable], dialog")) return;
+    hardwareKeySeen = true;
+    render();
+  }
+
   function render(): void {
+    const hidden = touch && !finePointer.matches && !hardwareKeySeen && !enabled;
+    if (hidden && ready) document.addEventListener("keyup", revealKeyboard);
+    else document.removeEventListener("keyup", revealKeyboard);
     field.disabled = !ready || !enabled;
     const mapping = apple && hooks.host() === "windows" ? "⌘ → Ctrl，⌥ → Alt。 " : "";
     for (const btn of buttons) {
+      btn.hidden = hidden;
       btn.disabled = !ready;
       btn.classList.toggle("active", focused);
       btn.setAttribute("aria-pressed", String(enabled));
@@ -260,6 +278,7 @@ export function bindNativeKeyboard(hooks: KeyboardHooks): NativeKeyboardControll
     field.addEventListener(type, event => event.preventDefault());
   }
 
+  finePointer.addEventListener?.("change", render);
   render();
   return {
     setReady(value) {

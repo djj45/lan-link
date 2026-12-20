@@ -1,3 +1,5 @@
+import { isDesktopModeTablet } from "../protocol/device.ts";
+
 // Keep only fixed, numeric observations and enumerated states in tab memory.
 // Never take an Error, URL, raw UA, command, clipboard, or session as log data.
 const WINDOW_MS = 300_000;
@@ -20,7 +22,7 @@ export function browserInfo(ua: string, touches: number) {
     return ["Other", 0];
   })();
   const platform = /iPad/.test(ua) || (/Macintosh/.test(ua) && touches > 1) ? "iPadOS"
-    : /iPhone|iPod/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android"
+    : /iPhone|iPod/.test(ua) ? "iOS" : /Android/.test(ua) || isDesktopModeTablet(ua, touches) ? "Android"
     : /Macintosh/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : "Other";
   return { platform, browser, major, touch: touches > 0 };
 }

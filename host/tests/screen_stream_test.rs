@@ -151,6 +151,7 @@ fn desktop_screen_modes_are_negotiated_without_changing_mobile_defaults() {
     let (cfg, vp, ack) = ScreenStreamConfig::from_subscribe_args(&args);
     assert!(ack);
     assert_eq!(cfg.desktop, DesktopStream::Shared);
+    assert!(cfg.draw_cursor);
     assert_eq!(
         cfg.preset.output_size_for_viewport(3840, 2160, vp, 1),
         Some((2880, 1620))
@@ -158,8 +159,24 @@ fn desktop_screen_modes_are_negotiated_without_changing_mobile_defaults() {
     let mode = |a: &std::collections::BTreeMap<String, String>| {
         ScreenStreamConfig::from_subscribe_args(a).0.desktop
     };
+    let mut touch = args.clone();
+    touch.insert("still".into(), "png".into());
+    touch.insert("regions".into(), "png".into());
+    assert_eq!(mode(&touch), DesktopStream::Regions);
+    assert!(
+        ScreenStreamConfig::from_subscribe_args(&touch)
+            .0
+            .draw_cursor
+    );
+    touch.insert("motion".into(), "1080".into());
+    assert_eq!(mode(&touch), DesktopStream::Adaptive);
+    touch.remove("motion");
+    touch.remove("flow");
+    assert_eq!(mode(&touch), DesktopStream::Text);
+
     args.insert("cursor".into(), "local".into());
-    assert_eq!(mode(&args), DesktopStream::LocalCursor);
+    assert!(!ScreenStreamConfig::from_subscribe_args(&args).0.draw_cursor);
+    assert_eq!(mode(&args), DesktopStream::Shared);
     args.insert("still".into(), "png".into());
     assert_eq!(mode(&args), DesktopStream::Text);
     args.insert("regions".into(), "png".into());
@@ -170,7 +187,7 @@ fn desktop_screen_modes_are_negotiated_without_changing_mobile_defaults() {
     args.insert("motion".into(), "1080".into());
     assert_eq!(mode(&args), DesktopStream::Adaptive);
     args.insert("preset".into(), "eco".into());
-    assert_eq!(mode(&args), DesktopStream::LocalCursor);
+    assert_eq!(mode(&args), DesktopStream::Shared);
     let mgr = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
     let rx = mgr.subscribe(cfg);
     mgr.inject_test_frame(b"\x89PNG\r\n\x1a\n", 2880, 1620);

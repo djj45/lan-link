@@ -87,7 +87,24 @@ test("switching desktops invalidates both slots and their ACKs without blocking 
   assert.deepEqual(t.closed, [1, 2]);
 });
 
-test("small palettes, JPEG, true-colour refresh, detail and regional PNG serialize on both sides", async () => {
+test("touch JPEG and small palettes overlap even at 720p and suppress late frames", async () => {
+  for (const [width, height] of [[2800,1575], [2560,1440], [1920,1080], [1280,720]]) {
+    for (const [first, second] of [[0,0], [0,3], [3,0], [3,3]]) {
+      const t = controlled();
+      t.decoder.push(packet(1, first, width, height));
+      t.decoder.push(packet(2, second, width, height));
+      assert.deepEqual(t.outstanding(), [1, 2]);
+      await t.finish(2);
+      await t.finish(1);
+      assert.deepEqual(t.acks, [[2, true]]);
+      assert.deepEqual(t.drawn, [2]);
+      assert.deepEqual(t.closed, [1]);
+      assert.deepEqual(t.events, ["parallelDecodes", "skipped"]);
+    }
+  }
+});
+
+test("true-colour refreshes, detail and regions serialize on both sides", async () => {
   const region = packet(2);
   region.set([3], 3);
   region.set([0,0,0,1,0,8,0,4,0,40,0,40,
@@ -101,9 +118,13 @@ test("small palettes, JPEG, true-colour refresh, detail and regional PNG seriali
   header.setUint32(40, 1120);
   header.setUint32(44, 974);
   assert.ok(decodeScreenFrame(detail)?.detail);
-  for (const barrier of [packet(2, 3, 1929, 1085), packet(2, 0), packet(2, 2), region, detail]) {
+  const jpegDetail = detail.slice();
+  jpegDetail[3] = 4;
+  jpegDetail.set([0xff,0xd8,0xff,0xc0,0,8,8,3,206,4,96,1], 24);
+  assert.ok(decodeScreenFrame(jpegDetail)?.detail);
+  for (const barrier of [packet(2, 2), region, detail, jpegDetail]) {
     const t = controlled();
-    t.decoder.push(packet(1));
+    t.decoder.push(packet(1, 0));
     t.decoder.push(barrier);
     assert.deepEqual(t.outstanding(), [1]);
     await t.finish(1);
@@ -147,7 +168,7 @@ test("bitmap workers start lazily, fail independently and cancel without a page 
     });
   }
   const frame = decodeScreenFrame(packet(1))!;
-  const decoder = new BitmapDecoder(true);
+  const decoder = new BitmapDecoder();
   assert.equal(decoder.workers, 0);
   const first = decoder.decode(frame);
   assert.equal(decoder.workers, 1);
