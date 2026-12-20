@@ -19,17 +19,122 @@ static SCStreamConfiguration *streamConfiguration(LanScreenSettings settings) {
     SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
     config.width = settings.width;
     config.height = settings.height;
-    config.minimumFrameInterval = CMTimeMake(1, (int32_t)settings.fps);
+    // Leave ~1.5 ms headroom before a 16.67 ms 60 Hz VSync so ScreenCaptureKit
+    // never drops every second VSync on minor display clock jitter, while still
+    // pacing 120 Hz ProMotion displays around ~60-66 Hz.
+    int32_t targetFps = settings.fps >= 60 ? 66 : (int32_t)(settings.fps > 0 ? settings.fps : 30);
+    config.minimumFrameInterval = CMTimeMake(1, targetFps);
     config.pixelFormat = kCVPixelFormatType_32BGRA;
     config.showsCursor = settings.shows_cursor != 0;
     config.scalesToFit = YES;
-    config.queueDepth = 3;
+    config.queueDepth = 5;
     return config;
 }
 
+static BOOL sameStreamConfig(LanScreenSettings a, LanScreenSettings b) {
+    return a.width == b.width && a.height == b.height
+        && a.fps == b.fps && a.shows_cursor == b.shows_cursor;
+}
+
 static BOOL sameSettings(LanScreenSettings a, LanScreenSettings b) {
-    return a.width == b.width && a.height == b.height && a.fps == b.fps
-        && a.quality == b.quality && a.shows_cursor == b.shows_cursor;
+    return sameStreamConfig(a, b)
+        && a.quality == b.quality && a.motion_quality == b.motion_quality
+        && a.regions == b.regions;
+}
+
+static BOOL sampleBufferAllowsCapture(CMSampleBufferRef sampleBuffer, BOOL hasReferenceForSize) {
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (!attachments || CFArrayGetCount(attachments) == 0) {
+        return YES;
+    }
+    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+    if (![info isKindOfClass:[NSDictionary class]]) {
+        return YES;
+    }
+    NSNumber *status = info[SCStreamFrameInfoStatus];
+    if (status && status.integerValue != SCFrameStatusComplete) {
+        return NO;
+    }
+    // The initial frame of a newly started or resized stream can report a single
+    // zero-sized dirty rect; always let it through to establish a reference.
+    if (!hasReferenceForSize) {
+        return YES;
+    }
+    NSArray *dirtyRects = info[SCStreamFrameInfoDirtyRects];
+    if (![dirtyRects isKindOfClass:[NSArray class]]) {
+        return YES;
+    }
+    for (id item in dirtyRects) {
+        CGRect rect = CGRectZero;
+        if (CFGetTypeID((__bridge CFTypeRef)item) == CFDictionaryGetTypeID()) {
+            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)item, &rect)
+                && !CGRectIsEmpty(rect)) {
+                return YES;
+            }
+        } else if ([item isKindOfClass:[NSValue class]]) {
+            rect = [(NSValue *)item rectValue];
+            if (!CGRectIsEmpty(rect)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static NSData *encodeLockedRegionPng(
+    const uint8_t *baseAddr,
+    size_t bytesPerRow,
+    size_t width,
+    size_t height,
+    CGColorSpaceRef colorSpace,
+    CGRect cropRect
+) {
+    CGDataProviderRef provider = CGDataProviderCreateWithData(
+        NULL,
+        baseAddr,
+        height * bytesPerRow,
+        NULL
+    );
+    if (!provider) {
+        return nil;
+    }
+    CGImageRef fullImage = CGImageCreate(
+        width,
+        height,
+        8,
+        32,
+        bytesPerRow,
+        colorSpace,
+        kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+        provider,
+        NULL,
+        false,
+        kCGRenderingIntentDefault
+    );
+    CGDataProviderRelease(provider);
+    if (!fullImage) {
+        return nil;
+    }
+    CGImageRef cropped = CGImageCreateWithImageInRect(fullImage, cropRect);
+    CGImageRelease(fullImage);
+    if (!cropped) {
+        return nil;
+    }
+    NSMutableData *pngData = [NSMutableData dataWithCapacity:16 * 1024];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)pngData,
+        CFSTR("public.png"),
+        1,
+        NULL
+    );
+    BOOL ok = NO;
+    if (dest) {
+        CGImageDestinationAddImage(dest, cropped, NULL);
+        ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+    }
+    CGImageRelease(cropped);
+    return (ok && pngData.length > 0) ? pngData : nil;
 }
 
 @interface LanScreenStreamCapture : NSObject <SCStreamOutput, SCStreamDelegate>
@@ -39,10 +144,16 @@ static BOOL sameSettings(LanScreenSettings a, LanScreenSettings b) {
 @property (nonatomic, assign) CGColorSpaceRef colorSpace;
 @property (nonatomic, assign) const void *userData;
 @property (nonatomic, assign) LanScreenSettingsCallback settings;
+@property (nonatomic, assign) LanScreenPlanCallback planFrame;
 @property (nonatomic, assign) LanScreenFrameCallback callback;
 @property (nonatomic, assign) LanScreenSettings activeSettings;
 @property (nonatomic, assign) uint32_t sourceWidth;
 @property (nonatomic, assign) uint32_t sourceHeight;
+@property (nonatomic, assign) size_t lastEncodedWidth;
+@property (nonatomic, assign) size_t lastEncodedHeight;
+@property (nonatomic, assign, nullable) CVImageBufferRef pendingSettleBuffer;
+@property (nonatomic, assign) uint64_t settleGeneration;
+@property (nonatomic, assign) BOOL settleTimerArmed;
 @property (nonatomic, assign) BOOL configuring;
 @property (nonatomic, assign) uint8_t displayIndex;
 @property (nonatomic, assign) uint8_t displayCount;
@@ -69,28 +180,76 @@ static BOOL sameSettings(LanScreenSettings a, LanScreenSettings b) {
     return self;
 }
 
+- (void)clearPendingSettleBuffer {
+    if (_pendingSettleBuffer) {
+        CVBufferRelease(_pendingSettleBuffer);
+        _pendingSettleBuffer = NULL;
+    }
+    _settleTimerArmed = NO;
+    _settleGeneration++;
+}
+
+- (void)scheduleSettleForBuffer:(CVImageBufferRef)pixelBuffer resetDeadline:(BOOL)resetDeadline {
+    CVBufferRetain(pixelBuffer);
+    if (_pendingSettleBuffer) {
+        CVBufferRelease(_pendingSettleBuffer);
+    }
+    _pendingSettleBuffer = pixelBuffer;
+    if (resetDeadline || !self.settleTimerArmed) {
+        self.settleTimerArmed = YES;
+        uint64_t gen = ++self.settleGeneration;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(185 * NSEC_PER_MSEC)),
+            self.sampleQueue,
+            ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.stopped
+                    || strongSelf.settleGeneration != gen) {
+                    return;
+                }
+                strongSelf.settleTimerArmed = NO;
+                CVImageBufferRef settleBuf = strongSelf.pendingSettleBuffer;
+                if (!settleBuf) {
+                    return;
+                }
+                strongSelf.pendingSettleBuffer = NULL;
+                @autoreleasepool {
+                    [strongSelf encodePixelBuffer:settleBuf settlePass:YES];
+                }
+                CVBufferRelease(settleBuf);
+            }
+        );
+    }
+}
+
 - (void)dealloc {
+    [self clearPendingSettleBuffer];
     if (_colorSpace) {
         CGColorSpaceRelease(_colorSpace);
         _colorSpace = NULL;
     }
 }
 
-// All stream state and both Rust callbacks live on sampleQueue. Read the
-// newest request after each asynchronous operation, coalescing resizes even
-// when the first subscribe is still waiting for the display list.
+// All stream state and Rust callbacks live on sampleQueue. Read the newest
+// request after each asynchronous operation, coalescing resizes even when the
+// first subscribe is still waiting for the display list.
 - (void)applyLatestSettings {
-    if (self.stopped || !self.stream || self.configuring) {
+    if (self.stopped || !self.stream || self.configuring || !self.settings) {
         return;
     }
     LanScreenSettings next = self.settings(self.userData, self.sourceWidth, self.sourceHeight);
     if (!next.width || !next.height || sameSettings(self.activeSettings, next)) {
         return;
     }
+    if (sameStreamConfig(self.activeSettings, next)) {
+        self.activeSettings = next;
+        return;
+    }
     self.configuring = YES;
     [self.stream updateConfiguration:streamConfiguration(next) completionHandler:^(NSError *error) {
         dispatch_async(self.sampleQueue, ^{
-            if (self.stopped) {
+            if (self.stopped || !self.settings) {
                 return;
             }
             self.configuring = NO;
@@ -126,6 +285,10 @@ static BOOL sameSettings(LanScreenSettings a, LanScreenSettings b) {
     }
     self.sourceWidth = width;
     self.sourceHeight = height;
+    if (!self.settings) {
+        self.stopped = YES;
+        return;
+    }
     LanScreenSettings initial = self.settings(self.userData, width, height);
     if (!initial.width || !initial.height) {
         self.stopped = YES;
@@ -163,6 +326,104 @@ static BOOL sameSettings(LanScreenSettings a, LanScreenSettings b) {
     }];
 }
 
+- (void)encodePixelBuffer:(CVImageBufferRef)pixelBuffer settlePass:(BOOL)settlePass {
+    if (self.stopped || !pixelBuffer || !self.planFrame || !self.callback) {
+        return;
+    }
+    size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    if (width == 0 || height == 0 || width > 65535 || height > 65535) {
+        return;
+    }
+
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return;
+    }
+    const uint8_t *baseAddr = (const uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    if (!baseAddr) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+
+    LanScreenFramePlan plan = self.planFrame(
+        self.userData,
+        baseAddr,
+        bytesPerRow,
+        (uint16_t)width,
+        (uint16_t)height,
+        self.activeSettings,
+        settlePass ? 1 : 0
+    );
+    if (plan.kind == LAN_SC_FRAME_SKIP) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return;
+    }
+    if (plan.kind == LAN_SC_FRAME_DEFER_SETTLE) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        [self scheduleSettleForBuffer:pixelBuffer resetDeadline:NO];
+        return;
+    }
+
+    NSData *regionPng = nil;
+    if (plan.kind == LAN_SC_FRAME_JPEG_WITH_REGION_PNG && plan.region_w > 0 && plan.region_h > 0) {
+        CGRect crop = CGRectMake(plan.region_x, plan.region_y, plan.region_w, plan.region_h);
+        regionPng = encodeLockedRegionPng(baseAddr, bytesPerRow, width, height, self.colorSpace, crop);
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+    if (plan.is_clean_base) {
+        [self clearPendingSettleBuffer];
+    } else {
+        [self scheduleSettleForBuffer:pixelBuffer resetDeadline:(plan.arm_settle != 0)];
+    }
+
+    CIImage *ciImage = [CIImage imageWithCVImageBuffer:pixelBuffer];
+    if (!ciImage) {
+        return;
+    }
+    NSDictionary *options = @{
+        (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(plan.jpeg_quality)
+    };
+    NSData *jpegData = [self.ciContext JPEGRepresentationOfImage:ciImage
+                                                      colorSpace:self.colorSpace
+                                                         options:options];
+    if (!jpegData || jpegData.length == 0 || self.stopped || !self.callback) {
+        return;
+    }
+
+    self.lastEncodedWidth = width;
+    self.lastEncodedHeight = height;
+
+    LanScreenFrameMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.display_index = self.displayIndex;
+    meta.display_count = self.displayCount;
+    meta.is_clean_base = plan.is_clean_base;
+    meta.pixel_width = (uint16_t)width;
+    meta.pixel_height = (uint16_t)height;
+    if (regionPng && regionPng.length > 0) {
+        meta.region_x = plan.region_x;
+        meta.region_y = plan.region_y;
+        meta.region_w = plan.region_w;
+        meta.region_h = plan.region_h;
+        meta.region_base_seq = plan.region_base_seq;
+    }
+    meta.logical_x = self.logicalFrame.origin.x;
+    meta.logical_y = self.logicalFrame.origin.y;
+    meta.logical_width = self.logicalFrame.size.width;
+    meta.logical_height = self.logicalFrame.size.height;
+
+    self.callback(
+        self.userData,
+        (const uint8_t *)jpegData.bytes,
+        (size_t)jpegData.length,
+        regionPng ? (const uint8_t *)regionPng.bytes : NULL,
+        regionPng ? (size_t)regionPng.length : 0,
+        meta
+    );
+}
+
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
@@ -173,47 +434,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!pixelBuffer) {
         return;
     }
-
+    size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    BOOL hasReferenceForSize = (width > 0 && width == self.lastEncodedWidth && height == self.lastEncodedHeight);
+    if (!sampleBufferAllowsCapture(sampleBuffer, hasReferenceForSize)) {
+        return;
+    }
     @autoreleasepool {
-        size_t width = CVPixelBufferGetWidth(pixelBuffer);
-        size_t height = CVPixelBufferGetHeight(pixelBuffer);
-        if (width == 0 || height == 0) {
-            return;
-        }
-
-        CIImage *ciImage = [CIImage imageWithCVImageBuffer:pixelBuffer];
-        if (!ciImage) {
-            return;
-        }
-
-        NSDictionary *options = @{
-            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(self.activeSettings.quality)
-        };
-        NSData *jpegData = [self.ciContext JPEGRepresentationOfImage:ciImage
-                                                          colorSpace:self.colorSpace
-                                                             options:options];
-        if (!jpegData || jpegData.length == 0 || self.stopped) {
-            return;
-        }
-
-        LanScreenFrameMeta meta;
-        meta.display_index = self.displayIndex;
-        meta.display_count = self.displayCount;
-        meta.pixel_width = (uint16_t)(width > 65535 ? 65535 : width);
-        meta.pixel_height = (uint16_t)(height > 65535 ? 65535 : height);
-        meta.logical_x = self.logicalFrame.origin.x;
-        meta.logical_y = self.logicalFrame.origin.y;
-        meta.logical_width = self.logicalFrame.size.width;
-        meta.logical_height = self.logicalFrame.size.height;
-
-        if (self.callback && !self.stopped) {
-            self.callback(
-                self.userData,
-                (const uint8_t *)jpegData.bytes,
-                (size_t)jpegData.length,
-                meta
-            );
-        }
+        [self encodePixelBuffer:pixelBuffer settlePass:NO];
     }
 }
 
@@ -227,11 +455,13 @@ void *lan_sc_stream_start(
     uint32_t display_index,
     const void *user_data,
     LanScreenSettingsCallback settings,
+    LanScreenPlanCallback plan_frame,
     LanScreenFrameCallback callback
 ) {
     LanScreenStreamCapture *capturer = [[LanScreenStreamCapture alloc] init];
     capturer.userData = user_data;
     capturer.settings = settings;
+    capturer.planFrame = plan_frame;
     capturer.callback = callback;
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
@@ -273,7 +503,9 @@ void lan_sc_stream_stop(void *handle) {
     // Drain callbacks unconditionally, including during asynchronous startup.
     // Rust drops its context immediately after this function returns.
     dispatch_sync(capturer.sampleQueue, ^{
+        [capturer clearPendingSettleBuffer];
         capturer.callback = NULL;
+        capturer.planFrame = NULL;
         capturer.settings = NULL;
         capturer.userData = NULL;
         SCStream *stream = capturer.stream;

@@ -432,8 +432,16 @@ mod macos_ffi {
     pub struct LanScreenFrameMeta {
         pub display_index: u8,
         pub display_count: u8,
+        pub is_clean_base: u8,
+        pub _pad1: u8,
         pub pixel_width: u16,
         pub pixel_height: u16,
+        pub region_x: u16,
+        pub region_y: u16,
+        pub region_w: u16,
+        pub region_h: u16,
+        pub region_base_seq: u32,
+        pub _pad2: u32,
         pub logical_x: f64,
         pub logical_y: f64,
         pub logical_width: f64,
@@ -446,10 +454,22 @@ mod macos_ffi {
         source_height: u32,
     ) -> super::macos::Settings;
 
+    pub type LanScreenPlanCallback = extern "C" fn(
+        user_data: *const c_void,
+        bgra_ptr: *const u8,
+        bytes_per_row: usize,
+        pixel_width: u16,
+        pixel_height: u16,
+        settings: super::macos::Settings,
+        settle_pass: u8,
+    ) -> super::macos::FramePlan;
+
     pub type LanScreenFrameCallback = extern "C" fn(
         user_data: *const c_void,
         jpeg_ptr: *const u8,
         jpeg_len: usize,
+        region_png_ptr: *const u8,
+        region_png_len: usize,
         meta: LanScreenFrameMeta,
     );
 
@@ -460,6 +480,7 @@ mod macos_ffi {
             display_index: u32,
             user_data: *const c_void,
             settings: LanScreenSettingsCallback,
+            plan_frame: LanScreenPlanCallback,
             callback: LanScreenFrameCallback,
         ) -> *mut c_void;
         pub fn lan_sc_stream_update(handle: *mut c_void) -> u8;
@@ -471,6 +492,8 @@ mod macos_ffi {
 struct SharedCaptureContext {
     #[cfg(target_os = "macos")]
     plan: Mutex<macos::CapturePlan>,
+    #[cfg(target_os = "macos")]
+    tracker: Mutex<macos::FrameTracker>,
     #[cfg(windows)]
     motion_stats: Arc<Mutex<MotionStats>>,
     watch_tx: watch::Sender<Option<Arc<ScreenFrame>>>,
@@ -517,10 +540,46 @@ extern "C" fn macos_settings(
 }
 
 #[cfg(target_os = "macos")]
+extern "C" fn macos_plan_frame(
+    user_data: *const std::ffi::c_void,
+    bgra_ptr: *const u8,
+    bytes_per_row: usize,
+    pixel_width: u16,
+    pixel_height: u16,
+    settings: macos::Settings,
+    settle_pass: u8,
+) -> macos::FramePlan {
+    if user_data.is_null() || bgra_ptr.is_null() || pixel_width == 0 || pixel_height == 0 {
+        return macos::FramePlan::skip();
+    }
+    let Some(total_len) = (usize::from(pixel_height) - 1)
+        .checked_mul(bytes_per_row)
+        .and_then(|n| n.checked_add(usize::from(pixel_width) * 4))
+    else {
+        return macos::FramePlan::skip();
+    };
+    unsafe {
+        let ctx = &*user_data.cast::<SharedCaptureContext>();
+        let bgra = std::slice::from_raw_parts(bgra_ptr, total_len);
+        let mut tracker = ctx.tracker.lock().unwrap_or_else(|err| err.into_inner());
+        tracker.plan(
+            bgra,
+            bytes_per_row,
+            (pixel_width, pixel_height),
+            settings,
+            settle_pass != 0,
+            std::time::Instant::now(),
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
 extern "C" fn on_macos_frame(
     user_data: *const std::ffi::c_void,
     jpeg_ptr: *const u8,
     jpeg_len: usize,
+    region_png_ptr: *const u8,
+    region_png_len: usize,
     meta: macos_ffi::LanScreenFrameMeta,
 ) {
     if user_data.is_null() || jpeg_ptr.is_null() || jpeg_len == 0 {
@@ -538,8 +597,8 @@ extern "C" fn on_macos_frame(
         if let Ok(mut guard) = ctx.active_rect.lock() {
             *guard = Some(rect);
         }
-        let seq = ctx.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let frame = ScreenFrame::encode_new(
+        let seq = ctx.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let mut frame = ScreenFrame::encode_new(
             seq,
             meta.display_index,
             meta.display_count,
@@ -548,6 +607,23 @@ extern "C" fn on_macos_frame(
             rect,
             jpeg_slice,
         );
+        if !region_png_ptr.is_null()
+            && region_png_len > 0
+            && meta.region_w > 0
+            && meta.region_h > 0
+        {
+            let png_slice = std::slice::from_raw_parts(region_png_ptr, region_png_len);
+            frame.with_region(
+                meta.region_base_seq,
+                [meta.region_x, meta.region_y, meta.region_w, meta.region_h],
+                png_slice,
+                ctx.watch_tx.borrow().as_deref(),
+            );
+        }
+        ctx.tracker
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .record_published(seq, meta.is_clean_base != 0);
         let _ = ctx.watch_tx.send_replace(Some(Arc::new(frame)));
     }
 }
@@ -899,6 +975,7 @@ impl ScreenStreamManager {
             let _ = subscribers;
             let context = Arc::new(SharedCaptureContext {
                 plan: Mutex::new(macos::CapturePlan::new(config, viewport)),
+                tracker: Mutex::new(macos::FrameTracker::default()),
                 watch_tx: self.watch_tx.clone(),
                 active_rect: self.active_rect.clone(),
                 seq: AtomicU32::new(0),
@@ -908,6 +985,7 @@ impl ScreenStreamManager {
                     config.display_index,
                     Arc::as_ptr(&context).cast(),
                     macos_settings,
+                    macos_plan_frame,
                     on_macos_frame,
                 )
             };

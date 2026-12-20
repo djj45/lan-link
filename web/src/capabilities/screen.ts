@@ -19,6 +19,13 @@ export function viewerProfile(userAgent: string, touches: number, finePointer: b
   return { desktop, macSafari };
 }
 
+export function supportsNativeZoomFilter(
+  hostPlatform: string | undefined,
+  quality: ScreenQualityName,
+): boolean {
+  return (hostPlatform === "windows" || hostPlatform === "macos") && quality === "native";
+}
+
 // Keep the CSS rectangle unchanged for input. A scaled-down stream has no
 // extra source detail to paint into a much larger Retina backing store.
 export function fitCanvasToSource(

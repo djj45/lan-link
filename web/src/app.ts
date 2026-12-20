@@ -55,6 +55,7 @@ import { TransferPanelController } from "./capabilities/transfer_ui.ts";
 import { MIN_DETAIL_ZOOM } from "./capabilities/screen_detail.ts";
 import {
   renderScreenHelp,
+  supportsNativeZoomFilter,
   bindScreenInputViewport,
   buildNormDragCommand,
   buildNormMoveCommand,
@@ -755,7 +756,7 @@ class LanControlApp {
     this.surface.apply(parsed, bitmap);
     if (firstFrame) {
       this.nativeKeyboard?.setReady(true);
-      if (this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native") {
+      if (supportsNativeZoomFilter(this.currentSession?.hostPlatform, this.screenQuality)) {
         this.screenView.prepareZoom();
       }
     }
@@ -907,7 +908,7 @@ class LanControlApp {
       this.viewer.macSafari && this.screenQuality !== "native" && this.screenQuality !== "pixel",
       this.screenQuality === "pixel",
       this.surface.detail,
-      this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native",
+      supportsNativeZoomFilter(this.currentSession?.hostPlatform, this.screenQuality),
     );
     if (this.surface.image && this.frameAwaitingPaint) {
       this.diagnostics.painted(performance.now() - started);

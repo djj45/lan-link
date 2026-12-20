@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildScreenSubscribeCommand, decodeScreenFrame, desktopZoomViewport, ScreenViewportTransform, snapRectToDevicePixels,
+  supportsNativeZoomFilter,
 } from "../src/capabilities/screen.ts";
 import { detailRect, useDetail, visibleDetail } from "../src/capabilities/screen_detail.ts";
 import { ScreenSurface } from "../src/capabilities/screen_surface.ts";
@@ -146,4 +147,14 @@ test("a pan beyond the guard band fills exposed desktop from this frame and keep
   m.draw(ctx,bitmap,r,1440,903,3840,2160);
   assert.deepEqual(draws[2],[bitmap,-1600,-800,3840,2160]);
   assert.equal(m.mode,"normal");
+});
+
+test("macOS and Windows native streams both enable sharp zoom magnification while fixed presets do not", () => {
+  assert.equal(supportsNativeZoomFilter("macos", "native"), true);
+  assert.equal(supportsNativeZoomFilter("windows", "native"), true);
+  for (const quality of ["pixel", "auto", "hd", "balanced", "eco"] as const) {
+    assert.equal(supportsNativeZoomFilter("macos", quality), false);
+    assert.equal(supportsNativeZoomFilter("windows", quality), false);
+  }
+  assert.equal(supportsNativeZoomFilter(undefined, "native"), false);
 });
