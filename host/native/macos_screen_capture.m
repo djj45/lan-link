@@ -15,14 +15,35 @@ uint8_t lan_sc_request_permission(void) {
     return CGRequestScreenCaptureAccess() ? 1 : 0;
 }
 
+static SCStreamConfiguration *streamConfiguration(LanScreenSettings settings) {
+    SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+    config.width = settings.width;
+    config.height = settings.height;
+    config.minimumFrameInterval = CMTimeMake(1, (int32_t)settings.fps);
+    config.pixelFormat = kCVPixelFormatType_32BGRA;
+    config.showsCursor = settings.shows_cursor != 0;
+    config.scalesToFit = YES;
+    config.queueDepth = 3;
+    return config;
+}
+
+static BOOL sameSettings(LanScreenSettings a, LanScreenSettings b) {
+    return a.width == b.width && a.height == b.height && a.fps == b.fps
+        && a.quality == b.quality && a.shows_cursor == b.shows_cursor;
+}
+
 @interface LanScreenStreamCapture : NSObject <SCStreamOutput, SCStreamDelegate>
 @property (nonatomic, strong, nullable) SCStream *stream;
 @property (nonatomic, strong) dispatch_queue_t sampleQueue;
 @property (nonatomic, strong) CIContext *ciContext;
 @property (nonatomic, assign) CGColorSpaceRef colorSpace;
-@property (nonatomic, assign) void *userData;
+@property (nonatomic, assign) const void *userData;
+@property (nonatomic, assign) LanScreenSettingsCallback settings;
 @property (nonatomic, assign) LanScreenFrameCallback callback;
-@property (nonatomic, assign) float jpegQuality;
+@property (nonatomic, assign) LanScreenSettings activeSettings;
+@property (nonatomic, assign) uint32_t sourceWidth;
+@property (nonatomic, assign) uint32_t sourceHeight;
+@property (nonatomic, assign) BOOL configuring;
 @property (nonatomic, assign) uint8_t displayIndex;
 @property (nonatomic, assign) uint8_t displayCount;
 @property (nonatomic, assign) CGRect logicalFrame;
@@ -55,6 +76,93 @@ uint8_t lan_sc_request_permission(void) {
     }
 }
 
+// All stream state and both Rust callbacks live on sampleQueue. Read the
+// newest request after each asynchronous operation, coalescing resizes even
+// when the first subscribe is still waiting for the display list.
+- (void)applyLatestSettings {
+    if (self.stopped || !self.stream || self.configuring) {
+        return;
+    }
+    LanScreenSettings next = self.settings(self.userData, self.sourceWidth, self.sourceHeight);
+    if (!next.width || !next.height || sameSettings(self.activeSettings, next)) {
+        return;
+    }
+    self.configuring = YES;
+    [self.stream updateConfiguration:streamConfiguration(next) completionHandler:^(NSError *error) {
+        dispatch_async(self.sampleQueue, ^{
+            if (self.stopped) {
+                return;
+            }
+            self.configuring = NO;
+            if (!error) {
+                self.activeSettings = next;
+            } else {
+                // Keep the working stream on failure. Don't loop on a
+                // rejected size, but don't lose a newer request either.
+                LanScreenSettings latest = self.settings(self.userData, self.sourceWidth, self.sourceHeight);
+                if (sameSettings(latest, next)) {
+                    return;
+                }
+            }
+            [self applyLatestSettings];
+        });
+    }];
+}
+
+- (void)startDisplay:(SCDisplay *)display {
+    self.logicalFrame = display.frame;
+    // Keep input in display points even when encoding a smaller Retina frame.
+    uint32_t width = (uint32_t)display.width;
+    uint32_t height = (uint32_t)display.height;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
+    if (mode) {
+        size_t pixelW = CGDisplayModeGetPixelWidth(mode);
+        size_t pixelH = CGDisplayModeGetPixelHeight(mode);
+        if (pixelW >= width && pixelH >= height) {
+            width = (uint32_t)pixelW;
+            height = (uint32_t)pixelH;
+        }
+        CGDisplayModeRelease(mode);
+    }
+    self.sourceWidth = width;
+    self.sourceHeight = height;
+    LanScreenSettings initial = self.settings(self.userData, width, height);
+    if (!initial.width || !initial.height) {
+        self.stopped = YES;
+        return;
+    }
+    self.activeSettings = initial;
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter
+                                        configuration:streamConfiguration(initial)
+                                             delegate:self];
+    NSError *error = nil;
+    BOOL ok = [stream addStreamOutput:self
+                                 type:SCStreamOutputTypeScreen
+                   sampleHandlerQueue:self.sampleQueue
+                                error:&error];
+    if (!ok || error || self.stopped) {
+        self.stopped = YES;
+        return;
+    }
+    // Publish the stream only after startup. If the last viewer leaves
+    // during startup, stop it once running without touching the Rust context.
+    [stream startCaptureWithCompletionHandler:^(NSError *startError) {
+        dispatch_async(self.sampleQueue, ^{
+            if (startError) {
+                self.stopped = YES;
+                return;
+            }
+            if (self.stopped) {
+                [stream stopCaptureWithCompletionHandler:nil];
+                return;
+            }
+            self.stream = stream;
+            [self applyLatestSettings];
+        });
+    }];
+}
+
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
@@ -79,7 +187,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         }
 
         NSDictionary *options = @{
-            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(self.jpegQuality)
+            (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(self.activeSettings.quality)
         };
         NSData *jpegData = [self.ciContext JPEGRepresentationOfImage:ciImage
                                                           colorSpace:self.colorSpace
@@ -117,90 +225,43 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 void *lan_sc_stream_start(
     uint32_t display_index,
-    uint32_t max_width,
-    uint32_t target_fps,
-    float jpeg_quality,
-    void *user_data,
+    const void *user_data,
+    LanScreenSettingsCallback settings,
     LanScreenFrameCallback callback
 ) {
     LanScreenStreamCapture *capturer = [[LanScreenStreamCapture alloc] init];
     capturer.userData = user_data;
+    capturer.settings = settings;
     capturer.callback = callback;
-    capturer.jpegQuality = (jpeg_quality < 0.2f) ? 0.2f : ((jpeg_quality > 0.96f) ? 0.96f : jpeg_quality);
-
-    uint32_t clampedFps = (target_fps < 1) ? 1 : ((target_fps > 60) ? 60 : target_fps);
-    // max_width == 0 denotes full 1:1 native Retina physical resolution (capped safely at 4096px)
-    uint32_t clampedMaxW = (max_width == 0)
-        ? 4096
-        : ((max_width < 480) ? 480 : ((max_width > 4096) ? 4096 : max_width));
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:YES
                                                  completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-        if (error || !content || content.displays.count == 0 || capturer.stopped) {
-            return;
-        }
-
-        NSUInteger total = content.displays.count;
-        NSUInteger idx = (display_index < total) ? display_index : 0;
-        SCDisplay *display = content.displays[idx];
-
-        capturer.displayIndex = (uint8_t)idx;
-        capturer.displayCount = (uint8_t)(total > 255 ? 255 : total);
-        capturer.logicalFrame = display.frame;
-
-        // Query true physical Retina pixel dimensions (e.g. 3024x1964 instead of 1512x982 logical points)
-        double srcW = (double)display.width;
-        double srcH = (double)display.height;
-        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display.displayID);
-        if (mode) {
-            size_t pixelW = CGDisplayModeGetPixelWidth(mode);
-            size_t pixelH = CGDisplayModeGetPixelHeight(mode);
-            if (pixelW >= (size_t)display.width && pixelH >= (size_t)display.height) {
-                srcW = (double)pixelW;
-                srcH = (double)pixelH;
-            }
-            CGDisplayModeRelease(mode);
-        }
-        if (srcW < 1.0) srcW = 1920.0;
-        if (srcH < 1.0) srcH = 1080.0;
-
-        double scale = ((double)clampedMaxW < srcW) ? ((double)clampedMaxW / srcW) : 1.0;
-        // ScreenCaptureKit requires even pixel dimensions
-        NSUInteger outW = ((NSUInteger)(srcW * scale) / 2) * 2;
-        NSUInteger outH = ((NSUInteger)(srcH * scale) / 2) * 2;
-        if (outW < 320) outW = 320;
-        if (outH < 200) outH = 200;
-
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
-        SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-        config.width = outW;
-        config.height = outH;
-        config.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
-        config.pixelFormat = kCVPixelFormatType_32BGRA;
-        config.showsCursor = YES;
-        config.scalesToFit = YES;
-        config.queueDepth = 3;
-
-        NSError *addErr = nil;
-        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:capturer];
-        BOOL ok = [stream addStreamOutput:capturer
-                                     type:SCStreamOutputTypeScreen
-                       sampleHandlerQueue:capturer.sampleQueue
-                                    error:&addErr];
-        if (!ok || addErr || capturer.stopped) {
-            return;
-        }
-
-        capturer.stream = stream;
-        [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startError) {
-            if (startError) {
+        dispatch_async(capturer.sampleQueue, ^{
+            if (error || !content || content.displays.count == 0 || capturer.stopped) {
                 capturer.stopped = YES;
+                return;
             }
-        }];
+            NSUInteger total = content.displays.count;
+            NSUInteger idx = (display_index < total) ? display_index : 0;
+            capturer.displayIndex = (uint8_t)idx;
+            capturer.displayCount = (uint8_t)(total > 255 ? 255 : total);
+            [capturer startDisplay:content.displays[idx]];
+        });
     }];
 
     return (__bridge_retained void *)capturer;
+}
+
+uint8_t lan_sc_stream_update(void *handle) {
+    LanScreenStreamCapture *capturer = (__bridge LanScreenStreamCapture *)handle;
+    if (!capturer || capturer.stopped) {
+        return 0;
+    }
+    dispatch_async(capturer.sampleQueue, ^{
+        [capturer applyLatestSettings];
+    });
+    return 1;
 }
 
 void lan_sc_stream_stop(void *handle) {
@@ -209,16 +270,14 @@ void lan_sc_stream_stop(void *handle) {
     }
     LanScreenStreamCapture *capturer = (__bridge_transfer LanScreenStreamCapture *)handle;
     capturer.stopped = YES;
-    capturer.callback = NULL;
-    SCStream *stream = capturer.stream;
-    capturer.stream = nil;
-    if (stream) {
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
-            dispatch_semaphore_signal(sem);
-        }];
-        // Wait briefly (up to 400ms) so in-flight sampleQueue callbacks drain before user_data frees
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)));
-        dispatch_sync(capturer.sampleQueue, ^{});
-    }
+    // Drain callbacks unconditionally, including during asynchronous startup.
+    // Rust drops its context immediately after this function returns.
+    dispatch_sync(capturer.sampleQueue, ^{
+        capturer.callback = NULL;
+        capturer.settings = NULL;
+        capturer.userData = NULL;
+        SCStream *stream = capturer.stream;
+        capturer.stream = nil;
+        [stream stopCaptureWithCompletionHandler:nil];
+    });
 }

@@ -34,6 +34,8 @@ function currentBrowser() {
 
 interface ViewState {
   screen: boolean;
+  hostPlatform?: string;
+  requestedViewport: [number, number] | null;
   nativeKeyboard: "off" | "active" | "paused";
   quality: "auto" | "native" | "pixel" | "hd" | "balanced" | "eco";
   mode: "direct" | "trackpad";
@@ -174,9 +176,12 @@ export class Diagnostics {
     const signature = JSON.stringify(layout);
     if (signature !== this.lastLayout) this.event("viewport");
     this.lastLayout = signature;
+    const host = view.hostPlatform;
     const stats = Object.fromEntries(Object.entries(this.stats).map(([k,v]) => [k, Math.round(v * 10) / 10]));
     this.samples.push({
       t: this.time(), duration, state: this.connection, rttMs: this.rtt, ...layout,
+      hostPlatform: host === "macos" || host === "windows" ? host : "unknown",
+      requestedViewport: view.screen ? view.requestedViewport : null,
       nativeKeyboard: view.nativeKeyboard, wasm: view.wasm, frameThread: view.frameThread, decodeThread: view.decodeThread,
       decodeWorkers: view.decodeWorkers, frameQueue: view.frameQueue, scaling: view.scaling, gpuSetupMs: view.gpuSetupMs,
       screen: view.screen, quality: view.quality, mode: view.mode, zoom: Math.round(view.zoom * 100) / 100,

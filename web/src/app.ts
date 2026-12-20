@@ -179,6 +179,7 @@ class LanControlApp {
   private screenInputCtrl: ScreenInputController | null = null;
   private viewportSubTimer: number | null = null;
   private lastSubSignature = "";
+  private requestedViewport: [number, number] | null = null;
   private pushedFullscreenHistory = false;
   private preferredPortraitRot: 90 | 270 = 90;
 
@@ -209,6 +210,8 @@ class LanControlApp {
   async boot(rawHash: string): Promise<void> {
     this.diagnostics.bind(() => ({
       screen: this.activePanelId === "screen", quality: this.screenQuality, mode: this.screenTouchMode,
+      hostPlatform: this.currentSession?.hostPlatform,
+      requestedViewport: this.lastSubSignature ? this.requestedViewport : null,
       zoom: this.screenTransform.zoom, stretch: this.screenTransform.stretchFill,
       queuedBytes: this.ws?.bufferedAmount ?? 0,
       wasm: this.currentSession instanceof BackgroundSession ? this.currentSession.variant : wasmVariant,
@@ -654,20 +657,23 @@ class LanControlApp {
       const vp = this.currentTargetViewport();
       const sig = this.formatSubSignature(vp);
       if (sig === this.lastSubSignature) return;
-      this.lastSubSignature = sig;
-      this.sendCommand(
-        buildScreenSubscribeCommand(
-          this.nextReqId(),
-          this.screenQuality,
-          this.screenDisplayIdx,
-          vp,
-          this.viewer,
-          this.currentSession instanceof BackgroundSession,
-        ),
-      );
+      this.sendCommand(this.screenSubscription(vp, sig));
     };
     if (immediate) run();
     else this.viewportSubTimer = window.setTimeout(run, zoomed ? 80 : 140);
+  }
+
+  private screenSubscription(vp?: ScreenTargetViewport, signature = this.formatSubSignature(vp)) {
+    const cmd = buildScreenSubscribeCommand(
+      this.nextReqId(), this.screenQuality, this.screenDisplayIdx, vp,
+      this.viewer, this.currentSession instanceof BackgroundSession,
+    );
+    // Capture the negotiated bounds only. Pixel and detail requests omit
+    // them, and a pending resize may not match the last subscription yet.
+    this.lastSubSignature = signature;
+    this.requestedViewport = cmd.args.vw && cmd.args.vh
+      ? [Number(cmd.args.vw), Number(cmd.args.vh)] : null;
+    return cmd;
   }
 
   private syncScreenSubscription(subscribe: boolean): void {
@@ -690,16 +696,7 @@ class LanControlApp {
     }
     hud.textContent = "正在连接加密桌面画面流…";
     this.screenView.refreshSize();
-    const vp = this.currentTargetViewport();
-    this.lastSubSignature = this.formatSubSignature(vp);
-    const cmd = buildScreenSubscribeCommand(
-      this.nextReqId(),
-      this.screenQuality,
-      this.screenDisplayIdx,
-      vp,
-      this.viewer,
-      this.currentSession instanceof BackgroundSession,
-    );
+    const cmd = this.screenSubscription(this.currentTargetViewport());
     this.pendingReplies.set(cmd.id, (data, ok) => {
       if (!ok || !data) return;
       try {

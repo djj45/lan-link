@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", test))]
+mod macos;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -438,8 +440,14 @@ mod macos_ffi {
         pub logical_height: f64,
     }
 
+    pub type LanScreenSettingsCallback = extern "C" fn(
+        user_data: *const c_void,
+        source_width: u32,
+        source_height: u32,
+    ) -> super::macos::Settings;
+
     pub type LanScreenFrameCallback = extern "C" fn(
-        user_data: *mut c_void,
+        user_data: *const c_void,
         jpeg_ptr: *const u8,
         jpeg_len: usize,
         meta: LanScreenFrameMeta,
@@ -450,18 +458,19 @@ mod macos_ffi {
         pub fn lan_sc_request_permission() -> u8;
         pub fn lan_sc_stream_start(
             display_index: u32,
-            max_width: u32,
-            target_fps: u32,
-            jpeg_quality: f32,
-            user_data: *mut c_void,
+            user_data: *const c_void,
+            settings: LanScreenSettingsCallback,
             callback: LanScreenFrameCallback,
         ) -> *mut c_void;
+        pub fn lan_sc_stream_update(handle: *mut c_void) -> u8;
         pub fn lan_sc_stream_stop(handle: *mut c_void);
     }
 }
 
 #[cfg(any(target_os = "macos", windows))]
 struct SharedCaptureContext {
+    #[cfg(target_os = "macos")]
+    plan: Mutex<macos::CapturePlan>,
     #[cfg(windows)]
     motion_stats: Arc<Mutex<MotionStats>>,
     watch_tx: watch::Sender<Option<Arc<ScreenFrame>>>,
@@ -475,7 +484,7 @@ struct NativeCaptureSession {
     #[cfg(target_os = "macos")]
     raw_handle: *mut std::ffi::c_void,
     #[cfg(target_os = "macos")]
-    ctx_ptr: *mut SharedCaptureContext,
+    context: Arc<SharedCaptureContext>,
 }
 
 // Raw Objective-C SCStream handle is thread-safe and managed strictly under Mutex
@@ -490,17 +499,26 @@ impl Drop for NativeCaptureSession {
                 macos_ffi::lan_sc_stream_stop(self.raw_handle);
                 self.raw_handle = std::ptr::null_mut();
             }
-            if !self.ctx_ptr.is_null() {
-                drop(Box::from_raw(self.ctx_ptr));
-                self.ctx_ptr = std::ptr::null_mut();
-            }
         }
     }
 }
 
+// Both callbacks run on the native sample queue. Stop drains that queue
+// before dropping the session's Arc, including when startup is still pending.
+#[cfg(target_os = "macos")]
+extern "C" fn macos_settings(
+    user_data: *const std::ffi::c_void,
+    width: u32,
+    height: u32,
+) -> macos::Settings {
+    let ctx = unsafe { &*user_data.cast::<SharedCaptureContext>() };
+    let plan = *ctx.plan.lock().unwrap_or_else(|err| err.into_inner());
+    plan.resolve(width, height)
+}
+
 #[cfg(target_os = "macos")]
 extern "C" fn on_macos_frame(
-    user_data: *mut std::ffi::c_void,
+    user_data: *const std::ffi::c_void,
     jpeg_ptr: *const u8,
     jpeg_len: usize,
     meta: macos_ffi::LanScreenFrameMeta,
@@ -706,15 +724,12 @@ impl ScreenStreamManager {
         };
         let (config, viewport) = viewer.shared_plan(&state.viewers);
         let display_changed = state.config.display_index != config.display_index;
-        let changed = state.config != config || state.viewport != viewport;
         state.config = config;
         state.viewport = viewport;
-        if !self.test_mode && state.session.is_none() {
+        // Same-display changes keep the last valid frame and input bounds.
+        // Retry a stopped capture even if the requested size hasn't changed.
+        if display_changed || (!self.test_mode && !self.sync_live_worker_plan(state)) {
             self.restart(state);
-        } else if changed {
-            self.apply_config_update(state, display_changed);
-        } else {
-            self.sync_live_worker_plan(state);
         }
     }
 
@@ -728,18 +743,15 @@ impl ScreenStreamManager {
             });
             return true;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(session) = &state.session {
+            *session.context.plan.lock().expect("capture plan lock") =
+                macos::CapturePlan::new(state.config, state.viewport);
+            // No plan lock is held while passing control to ScreenCaptureKit.
+            return unsafe { macos_ffi::lan_sc_stream_update(session.raw_handle) != 0 };
+        }
         let _ = state;
         false
-    }
-
-    fn apply_config_update(&self, state: &mut ManagerState, display_changed: bool) {
-        // Synthetic frames have no capture session to restart. Match the
-        // live Windows worker: a viewport change keeps the last valid frame.
-        // Sending None here would falsely signal a locked desktop to viewers.
-        if !display_changed && (self.test_mode || self.sync_live_worker_plan(state)) {
-            return;
-        }
-        self.restart(state);
     }
 
     fn clear_frame(&self) {
@@ -884,33 +896,27 @@ impl ScreenStreamManager {
     ) -> Option<NativeCaptureSession> {
         #[cfg(target_os = "macos")]
         {
-            let _ = (viewport, subscribers);
-            let (max_width, fps, quality) = config.preset.params();
-            let ctx = Box::new(SharedCaptureContext {
+            let _ = subscribers;
+            let context = Arc::new(SharedCaptureContext {
+                plan: Mutex::new(macos::CapturePlan::new(config, viewport)),
                 watch_tx: self.watch_tx.clone(),
                 active_rect: self.active_rect.clone(),
                 seq: AtomicU32::new(0),
             });
-            let ctx_ptr = Box::into_raw(ctx);
             let raw_handle = unsafe {
                 macos_ffi::lan_sc_stream_start(
                     config.display_index,
-                    max_width,
-                    fps,
-                    quality,
-                    ctx_ptr as *mut std::ffi::c_void,
+                    Arc::as_ptr(&context).cast(),
+                    macos_settings,
                     on_macos_frame,
                 )
             };
             if raw_handle.is_null() {
-                unsafe {
-                    drop(Box::from_raw(ctx_ptr));
-                }
                 return None;
             }
             Some(NativeCaptureSession {
                 raw_handle,
-                ctx_ptr,
+                context,
             })
         }
         #[cfg(windows)]

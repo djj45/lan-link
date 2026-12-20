@@ -162,6 +162,10 @@ async function run() {
     assert.ok(log.samples.some(s => s.quality === "native" && s.painted > 0));
     const sample = log.samples.find(s => s.painted > 0);
     assert.equal(sample.wasm, "simd");
+    const host = process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : "unknown";
+    assert.equal(sample.hostPlatform, host);
+    assert.ok(log.samples.some(s => s.painted && s.quality === "native" &&
+      s.requestedViewport?.[0] === 2880 && s.requestedViewport[1] === 1806));
     assert.equal(sample.frameThread, "worker");
     assert.equal(sample.decodeThread, "worker");
     await page.locator("#diag-pause").click();

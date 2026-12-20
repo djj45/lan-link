@@ -40,6 +40,8 @@ cargo run --locked --release -p lan-control-host -- --open
 
 - 在 Mac「系统设置 → 隐私与安全性 → 录屏与系统录音」允许实际启动 Host 的应用录屏，按系统提示重启应用。需要反向键鼠操作时再按系统提示授予辅助功能或设备控制权限。单纯在 Mac 浏览器接收 Windows 画面无需 Mac 录屏权限。
 - Mac 通过本机控制台授权 Windows 浏览器，或由 Mac 开启加入、Windows 发起申请。Mac 使用「系统设置 → 显示器 → 用作」选择扩展，保留原主屏。Windows 在「电脑画面」选屏。先用现有外接屏。没有外接屏时，可在用户同意后评估 [BetterDisplay 的独立虚拟屏](https://betterdisplay.pro/guide/tutorials/dedicated-recording-and-sharing-desktop/)，实测当前 macOS 和机型能否枚举、采集并正确映射坐标。
+- 更新 Mac 主机后，在 Windows 浏览器里刷新一次。选择「原生超清」和等比显示，先在窗口内滚动，再切换到全屏和「1:1 像素」对比。Mac 会按浏览器请求的物理像素范围等比采集，小窗口最高 60 FPS。较大的画面会降低采集频率，1:1 沿用 30 FPS 和最长边 4096 像素的限制。调整窗口时，同一显示器保留上一帧，切换显示器时清空旧画面。
+- 在 Windows 导出的诊断日志里，确认 `hostPlatform` 为 `macos`。对照 `requestedViewport`（最近一次请求的尺寸）与 `frame`（解码后的画面尺寸）。黑边不占用传输像素，奇数尺寸可能对齐到相邻偶数。1:1 没有视口约束，`requestedViewport` 为 `null`。多人同时观看时采集尺寸和光标会兼顾其他设备。
 - macOS 版当前把配对状态放在启动工作目录。联调使用固定的本地私有目录，不在电脑之间复制配对状态和密钥。加入互联只建立应用连接，不会同步源码、启动对方的主机或授予终端访问。
 
 ### 出现问题时
