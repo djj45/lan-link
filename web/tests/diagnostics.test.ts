@@ -16,7 +16,7 @@ test("diagnostics only export the platform, coarse browser version and touch cap
     { platform: "Other", browser: "Other", major: 0, touch: false });
 });
 
-test("only desktop Safari selects adaptive playback, never a touch iPad reporting Macintosh", () => {
+test("desktop Safari can pipeline native frames without changing tablet and adaptive queues", () => {
   const mac = viewerProfile(safari, 0, true);
   const tablet = viewerProfile(safari, 5, true);
   const chrome = viewerProfile(edge, 0, true);
@@ -31,7 +31,12 @@ test("only desktop Safari selects adaptive playback, never a touch iPad reportin
     { ...args, cursor: "local", still: "png" });
   assert.deepEqual(buildScreenSubscribeCommand("1", "auto", 0, vp, mac).args,
     { ...args, cursor: "local", still: "png", motion: "1080", queue: "latest" });
-  assert.equal(buildScreenSubscribeCommand("1", "native", 0, vp, mac).args.motion, undefined);
+  assert.deepEqual(buildScreenSubscribeCommand("1", "native", 0, vp, mac).args,
+    { ...args, cursor: "local", still: "png", regions: "png", queue: "latest" });
+  assert.deepEqual(buildScreenSubscribeCommand("1", "native", 0, vp, mac, true).args,
+    { ...args, cursor: "local", still: "png", regions: "png" });
+  assert.equal(buildScreenSubscribeCommand("1", "pixel", 0, vp, mac, true).args.queue, undefined);
+  assert.equal(buildScreenSubscribeCommand("1", "auto", 0, vp, mac, true).args.queue, "latest");
   assert.equal(buildScreenSubscribeCommand("1", "balanced", 0, undefined, mac).args.still, undefined);
 });
 

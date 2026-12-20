@@ -4,7 +4,7 @@ import {
   downloadEncryptedFileBlob,
   encryptedJsonFetch,
   uploadEncryptedFileWithProgress,
-  type ActiveSession,
+  type RemoteSession,
 } from "../protocol/session_client.ts";
 import {
   buildClipboardPullCommand,
@@ -30,8 +30,8 @@ import {
 export interface TransferPanelHooks {
   nextReqId: () => string;
   sendCommand: (cmd: CommandEnvelope, onReply?: (data: string | undefined, ok: boolean) => void) => void;
-  getSession: () => ActiveSession | null;
-  onSessionUpdated: (updated: ActiveSession) => void;
+  getSession: () => RemoteSession | null;
+  onSessionUpdated: (updated: RemoteSession) => void;
   showBanner: (msg: string | null) => void;
   logPaste?: (event: "paste_preview" | "paste_cancel" | "paste_send") => void;
 }
@@ -173,7 +173,7 @@ export class TransferPanelController {
     }
   }
 
-  private appendImageCopy(parent: HTMLElement, file: SharedFileItem, session: ActiveSession): void {
+  private appendImageCopy(parent: HTMLElement, file: SharedFileItem, session: RemoteSession): void {
     if (!isPreviewableImageName(file.name) || file.sizeBytes > IMAGE_LIMIT) return;
     parent.append(imageCopyButton(
       () => downloadEncryptedFileBlob(session, file.name, guessMimeTypeFromFileName(file.name), IMAGE_LIMIT),

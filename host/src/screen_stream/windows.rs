@@ -5,6 +5,7 @@
 //! All D3D11/DXGI/GDI handles stay on the capture thread; only owned JPEG bytes
 //! travel to WebSocket tasks.
 mod dxgi;
+mod region;
 
 use std::{
     ptr::{null, null_mut},
@@ -459,6 +460,28 @@ impl Drop for Surface {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Jpeg,
+    Still,
+    Reference,
+    Local,
+}
+
+impl Encoding {
+    fn still(desktop: DesktopStream) -> Self {
+        match desktop {
+            DesktopStream::Regions => Self::Reference,
+            DesktopStream::Text | DesktopStream::Adaptive => Self::Still,
+            _ => Self::Jpeg,
+        }
+    }
+
+    fn lossless(self) -> bool {
+        matches!(self, Self::Still | Self::Reference)
+    }
+}
+
 struct EncodeJob {
     order: u64,
     generation: u64,
@@ -467,7 +490,7 @@ struct EncodeJob {
     size: (u16, u16),
     quality: u8,
     sampling: SamplingFactor,
-    lossless: bool,
+    encoding: Encoding,
     pixels: Vec<u8>,
 }
 
@@ -477,6 +500,7 @@ struct PoolState {
     next_order: u64,
     last_published_order: u64,
     pending: Option<EncodeJob>,
+    reference: Option<(u32, Arc<Vec<u8>>)>,
     free_buffers: Vec<Vec<u8>>,
 }
 
@@ -504,6 +528,7 @@ impl EncodePool {
                 next_order: 0,
                 last_published_order: 0,
                 pending: None,
+                reference: None,
                 free_buffers: Vec::new(),
             }),
             Condvar::new(),
@@ -527,6 +552,7 @@ impl EncodePool {
         let mut state = lock.lock().expect("encode pool lock");
         state.generation = state.generation.wrapping_add(1);
         state.last_published_order = 0;
+        state.reference = None;
         if let Some(old) = state.pending.take() {
             state.recycle(old.pixels);
         }
@@ -539,7 +565,7 @@ impl EncodePool {
         logical_rect: LogicalDisplayRect,
         size: (u16, u16),
         params: (u8, SamplingFactor),
-        lossless: bool,
+        encoding: Encoding,
         src_pixels: &[u8],
     ) {
         let (quality, sampling) = params;
@@ -573,7 +599,7 @@ impl EncodePool {
             size,
             quality,
             sampling,
-            lossless,
+            encoding,
             pixels: buf,
         }) {
             state.recycle(superseded.pixels);
@@ -602,21 +628,30 @@ impl Drop for EncodePool {
 fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedCaptureContext>) {
     let (lock, cv) = &*shared;
     let mut encoded_buf = Vec::<u8>::with_capacity(512 * 1024);
+    let mut region_buf = Vec::new();
     loop {
-        let job = {
+        let (job, reference) = {
             let mut state = lock.lock().expect("encode pool lock");
             loop {
                 if state.stopped {
                     return;
                 }
                 if let Some(job) = state.pending.take() {
-                    break job;
+                    let reference = if job.encoding == Encoding::Local {
+                        state.reference.clone()
+                    } else {
+                        None
+                    };
+                    break (job, reference);
                 }
                 state = cv.wait(state).expect("encode pool condvar");
             }
         };
 
-        let encoded = if job.lossless {
+        let update = reference.and_then(|(seq, before)| {
+            region::encode(&before, &job.pixels, job.size, &mut region_buf).map(|rect| (seq, rect))
+        });
+        let encoded = if job.encoding.lossless() {
             encode_still_png(&job.pixels, job.size, &mut encoded_buf)
         } else {
             None
@@ -635,14 +670,14 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
         let mut state = lock.lock().expect("encode pool lock");
         let valid = !state.stopped
             && state.generation == job.generation
-            && (!job.lossless || job.order == state.next_order)
+            && (!job.encoding.lossless() || job.order == state.next_order)
             && job.order > state.last_published_order
             && encoded.is_some()
             && interactive();
         if valid {
             state.last_published_order = job.order;
             let seq = ctx.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            let frame = ScreenFrame::encode_new(
+            let mut frame = ScreenFrame::encode_new(
                 seq,
                 job.display.0,
                 job.display.1,
@@ -651,7 +686,25 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
                 job.logical_rect,
                 &encoded_buf,
             );
+            if let Some((base, rect)) = update {
+                if state
+                    .reference
+                    .as_ref()
+                    .is_some_and(|(seq, _)| *seq == base)
+                {
+                    frame.with_region(base, rect, &region_buf);
+                }
+            }
+            if let Some((_, previous)) = state.reference.take() {
+                if let Ok(buf) = Arc::try_unwrap(previous) {
+                    state.recycle(buf);
+                }
+            }
             publish_frame(&ctx, frame);
+            if matches!(job.encoding, Encoding::Reference | Encoding::Local) {
+                state.reference = Some((seq, Arc::new(job.pixels)));
+                continue;
+            }
         }
         if !state.stopped && state.generation == job.generation {
             state.recycle(job.pixels);
@@ -769,10 +822,9 @@ impl Worker {
                     };
 
                     let draw_cursor = config.desktop == DesktopStream::Shared;
-                    let lossless = matches!(
-                        config.desktop,
-                        DesktopStream::Text | DesktopStream::Adaptive
-                    );
+                    let still_encoding = Encoding::still(config.desktop);
+                    let lossless = still_encoding.lossless();
+                    let regions = config.desktop == DesktopStream::Regions;
                     let size = motion_size(config.desktop, still_size);
                     let motion_preset = if config.desktop == DesktopStream::Adaptive {
                         ScreenQualityPreset::Balanced
@@ -827,7 +879,7 @@ impl Worker {
                                         logical_rect,
                                         size,
                                         params,
-                                        false,
+                                        Encoding::Jpeg,
                                         cap.pixels(),
                                     );
                                     pending_settle_at =
@@ -916,13 +968,20 @@ impl Worker {
                                     logical_rect,
                                     frame_size,
                                     params,
-                                    false,
+                                    if detailed && regions {
+                                        Encoding::Local
+                                    } else {
+                                        Encoding::Jpeg
+                                    },
                                     pixels,
                                 );
-                                settled = false;
+                                // Hover/caret updates must stay at the settled resolution.
+                                // Avoid a second full PNG for each local, lossless update.
+                                settled = detailed && regions;
                                 next_capture_at = Some(acquired_at + pace_interval);
-                                pending_settle_at = (lossless
-                                    || needs_settle_after(config.preset, size, motion))
+                                pending_settle_at = (!settled
+                                    && (lossless
+                                        || needs_settle_after(config.preset, size, motion)))
                                 .then(|| Instant::now() + SETTLE_DELAY);
                             }
                             Ok(
@@ -942,12 +1001,13 @@ impl Worker {
                                             );
                                             unavailable = false;
                                             sent_initial_fallback = true;
+                                            settled = lossless;
                                             pool.submit(
                                                 (disp_idx, disp_count),
                                                 logical_rect,
                                                 still_size,
                                                 params,
-                                                lossless,
+                                                still_encoding,
                                                 pixels,
                                             );
                                         }
@@ -969,7 +1029,7 @@ impl Worker {
                                             logical_rect,
                                             still_size,
                                             params,
-                                            lossless,
+                                            still_encoding,
                                             pixels,
                                         );
                                     }
@@ -1014,6 +1074,7 @@ impl Worker {
                                     full.as_mut().and_then(|s| s.capture(r, draw_cursor))
                                 };
                                 if let Some(still) = still {
+                                    settled = lossless;
                                     let params = windows_jpeg_params(
                                         config.preset,
                                         still_size,
@@ -1024,7 +1085,7 @@ impl Worker {
                                         logical_rect,
                                         still_size,
                                         params,
-                                        lossless,
+                                        still_encoding,
                                         still,
                                     );
                                 }
@@ -1038,7 +1099,11 @@ impl Worker {
                             logical_rect,
                             size,
                             params,
-                            false,
+                            if settled && regions {
+                                Encoding::Local
+                            } else {
+                                Encoding::Jpeg
+                            },
                             pixels,
                         );
                         pending_settle_at = lossless.then(|| Instant::now() + SETTLE_DELAY);

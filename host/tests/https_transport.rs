@@ -218,6 +218,7 @@ async fn secure_mode_serves_only_verified_https_and_keeps_the_console_local() {
         "/api/health",
         "/api/session/epoch",
         "/vendor/lan-crypto/lan_crypto_bg.wasm",
+        "/vendor/lan-crypto/lan_crypto_simd.wasm",
         "/ws",
     ] {
         assert_eq!(

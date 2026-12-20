@@ -5,7 +5,7 @@ const path = require("node:path");
 const { headlessChromium } = require("./lan-browser.cjs");
 
 async function makeFrame(page) {
-  const url = await page.evaluate(png => {
+  const urls = await page.evaluate(format => {
     const canvas = document.createElement("canvas");
     canvas.width = 2800;
     canvas.height = 1575;
@@ -27,9 +27,43 @@ async function makeFrame(page) {
     ctx.fillStyle = "#fff";
     ctx.font = "36px sans-serif";
     ctx.fillText("→", 682, 800);
-    return canvas.toDataURL(png ? "image/png" : "image/jpeg", 0.94);
-  }, process.argv[2] === "--png");
-  process.stdout.write(Buffer.from(url.split(",")[1], "base64"));
+    if (format === "--bench") {
+      // Recreate a busy high-DPI desktop deterministically without reading
+      // the test machine's screen. Keep the JPEG close to 430 KiB.
+      const strip = ctx.createImageData(2800, 96);
+      let state = 5;
+      for (let i = 0; i < strip.data.length; i += 4) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        strip.data[i] = state & 255;
+        strip.data[i + 1] = (state >>> 8) & 255;
+        strip.data[i + 2] = (state >>> 16) & 255;
+        strip.data[i + 3] = 255;
+      }
+      ctx.putImageData(strip, 0, 0);
+      return [canvas.toDataURL("image/jpeg", 0.86)];
+    }
+    if (format === "--regions") {
+      const region = document.createElement("canvas");
+      region.width = region.height = 40;
+      return ["#21b857", "#d8375c"].flatMap(color => {
+        const paint = region.getContext("2d");
+        paint.fillStyle = color;
+        paint.fillRect(0, 0, 40, 40);
+        ctx.drawImage(region, 1380, 768);
+        return [canvas.toDataURL(), region.toDataURL()];
+      });
+    }
+    return [canvas.toDataURL(format === "--png" ? "image/png" : "image/jpeg", 0.94)];
+  }, process.argv[2]);
+  for (const url of urls) {
+    const bytes = Buffer.from(url.split(",")[1], "base64");
+    if (urls.length > 1) {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(bytes.length);
+      process.stdout.write(len);
+    }
+    process.stdout.write(bytes);
+  }
 }
 
 async function tablet(browser, origin) {
@@ -64,10 +98,31 @@ async function tablet(browser, origin) {
       await page.screenshot({ path: path.join(process.env.LAN_CONTROL_TEST_PREVIEW, name + ".png") });
     }
   };
-  const cdp = await page.context().newCDPSession(page);
-  const touch = (type, ...positions) => cdp.send("Input.dispatchTouchEvent", {
-    type, touchPoints: positions.map((x, i) => ({ x, y: 368, id: i + 1 })),
-  });
+  const cdp = process.env.LAN_CONTROL_TEST_WEBKIT ? null : await page.context().newCDPSession(page);
+  let fingers = [];
+  const touch = async (type, ...positions) => {
+    if (cdp) return cdp.send("Input.dispatchTouchEvent", {
+      type, touchPoints: positions.map((x, i) => ({ x, y: 368, id: i + 1 })),
+    });
+    // Playwright exposes no WebKit CDP touch stream. Exercise the same
+    // pointer controller with DOM events for holds, multi-touch and cancel.
+    const pointType = {touchStart:"pointerdown", touchMove:"pointermove", touchEnd:"pointerup", touchCancel:"pointercancel"}[type];
+    const points = positions.length ? positions : fingers;
+    fingers = positions;
+    await canvas.evaluate((el, {pointType, points}) => {
+      // Untrusted DOM events have no OS contact to capture.
+      const capture = el.setPointerCapture;
+      el.setPointerCapture = () => {};
+      try {
+        points.forEach((x,i) => el.dispatchEvent(new PointerEvent(pointType, {
+          pointerId: i+100, pointerType: "touch", clientX: x, clientY: 368, isPrimary: i === 0,
+          bubbles: true, cancelable: true, buttons: ["pointerdown","pointermove"].includes(pointType) ? 1 : 0,
+        })));
+      } finally {
+        el.setPointerCapture = capture;
+      }
+    }, {pointType, points});
+  };
 
   // The mock capture source resets when the fullscreen viewport changes.
   // Wait for a fresh batch after that resize, just as a tablet would.
@@ -137,7 +192,7 @@ async function main() {
   const browser = process.env.LAN_CONTROL_TEST_WEBKIT
     ? await require("playwright").webkit.launch({ headless: true }) : await headlessChromium();
   try {
-    if (["--frame", "--png"].includes(process.argv[2])) await makeFrame(await browser.newPage());
+    if (["--frame", "--png", "--regions", "--bench"].includes(process.argv[2])) await makeFrame(await browser.newPage());
     else await tablet(browser, process.argv[2]);
   } finally {
     await browser.close();

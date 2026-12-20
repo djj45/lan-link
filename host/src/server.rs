@@ -1,8 +1,11 @@
+mod assets;
 mod console;
 mod listener;
 pub use listener::serve;
 mod pair;
+mod screen_flow;
 mod session;
+use screen_flow::{wait_for_next_screen_frame, ScreenFlowControl};
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -10,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -40,42 +43,6 @@ use crate::screen_stream::{
     ScreenStreamConfig, ScreenStreamManager, TargetViewport,
 };
 use crate::transport::Mode;
-
-macro_rules! web_asset {
-    ($file:literal) => {
-        include_str!(concat!(env!("OUT_DIR"), "/remote/", $file))
-    };
-}
-
-const INDEX_HTML: &str = web_asset!("index.html");
-const STYLES_CSS: &str = web_asset!("styles.css");
-const MANIFEST_JSON: &str = web_asset!("manifest.webmanifest");
-
-const CRYPTO_NOTICES: &str = web_asset!("vendor/lan-crypto/LICENSES.txt");
-const CRYPTO_MODULE_JS: &str = web_asset!("vendor/lan-crypto/lan_crypto.js");
-const CRYPTO_MODULE_WASM: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/remote/vendor/lan-crypto/lan_crypto_bg.wasm"
-));
-
-const ASSET_BOOTSTRAP_JS: &str = web_asset!("assets/bootstrap.js");
-const ASSET_APP_JS: &str = web_asset!("assets/app.js");
-const ASSET_CRYPTO_JS: &str = web_asset!("assets/protocol/crypto.js");
-const ASSET_FRAMES_JS: &str = web_asset!("assets/protocol/frames.js");
-const ASSET_SESSION_CLIENT_JS: &str = web_asset!("assets/protocol/session_client.js");
-const ASSET_SESSION_STORE_JS: &str = web_asset!("assets/protocol/session_store.js");
-const ASSET_REGISTRY_JS: &str = web_asset!("assets/capabilities/registry.js");
-const ASSET_TOUCHPAD_JS: &str = web_asset!("assets/capabilities/touchpad.js");
-const ASSET_KEYBOARD_JS: &str = web_asset!("assets/capabilities/keyboard.js");
-const ASSET_DECK_JS: &str = web_asset!("assets/capabilities/deck.js");
-const ASSET_CLIPBOARD_JS: &str = web_asset!("assets/capabilities/clipboard.js");
-const ASSET_SCREEN_JS: &str = web_asset!("assets/capabilities/screen.js");
-const ASSET_SCREEN_GESTURES_JS: &str = web_asset!("assets/capabilities/screen_gestures.js");
-const ASSET_IMAGE_TRANSFER_JS: &str = web_asset!("assets/capabilities/image_transfer.js");
-const ASSET_FILES_JS: &str = web_asset!("assets/capabilities/files.js");
-const ASSET_PEERS_JS: &str = web_asset!("assets/capabilities/peers.js");
-const ASSET_COMPUTERS_JS: &str = web_asset!("assets/capabilities/computers.js");
-const ASSET_TRANSFER_UI_JS: &str = web_asset!("assets/capabilities/transfer_ui.js");
 
 pub struct AppState {
     pub pairing: Mutex<PairingStore>,
@@ -226,25 +193,7 @@ pub fn is_loopback_peer(addr: SocketAddr) -> bool {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/", get(serve_index))
-        .route("/styles.css", get(serve_styles))
-        .route("/manifest.webmanifest", get(serve_manifest))
-        .route("/assets/{*path}", get(serve_js_asset))
-        .route(
-            "/vendor/lan-crypto/LICENSES.txt",
-            get(async || static_response("text/plain; charset=utf-8", CRYPTO_NOTICES)),
-        )
-        .route(
-            "/vendor/lan-crypto/lan_crypto.js",
-            get(async || {
-                static_response("application/javascript; charset=utf-8", CRYPTO_MODULE_JS)
-            }),
-        )
-        .route(
-            "/vendor/lan-crypto/lan_crypto_bg.wasm",
-            get(async || static_response("application/wasm", CRYPTO_MODULE_WASM)),
-        )
+    assets::routes()
         .route("/api/health", get(api_health))
         .route(
             "/api/pair",
@@ -280,63 +229,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         ))
         .merge(console::routes(state.clone()))
         .with_state(state)
-}
-
-fn static_response(content_type: &'static str, body: impl IntoResponse) -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-async fn serve_index() -> Response {
-    static_response("text/html; charset=utf-8", INDEX_HTML)
-}
-
-async fn serve_styles() -> Response {
-    static_response("text/css; charset=utf-8", STYLES_CSS)
-}
-
-async fn serve_manifest() -> Response {
-    static_response("application/manifest+json; charset=utf-8", MANIFEST_JSON)
-}
-
-async fn serve_js_asset(Path(path): Path<String>) -> Response {
-    let asset = match path.as_str() {
-        "bootstrap.js" => Some(ASSET_BOOTSTRAP_JS),
-        "app.js" => Some(ASSET_APP_JS),
-        "protocol/crypto.js" => Some(ASSET_CRYPTO_JS),
-        "protocol/frames.js" => Some(ASSET_FRAMES_JS),
-        "protocol/session_client.js" => Some(ASSET_SESSION_CLIENT_JS),
-        "protocol/session_store.js" => Some(ASSET_SESSION_STORE_JS),
-        "capabilities/registry.js" => Some(ASSET_REGISTRY_JS),
-        "capabilities/touchpad.js" => Some(ASSET_TOUCHPAD_JS),
-        "capabilities/keyboard.js" => Some(ASSET_KEYBOARD_JS),
-        "capabilities/native_keyboard.js" => {
-            Some(web_asset!("assets/capabilities/native_keyboard.js"))
-        }
-        "capabilities/deck.js" => Some(ASSET_DECK_JS),
-        "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
-        "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
-        "capabilities/diagnostics.js" => Some(web_asset!("assets/capabilities/diagnostics.js")),
-        "capabilities/screen_gestures.js" => Some(ASSET_SCREEN_GESTURES_JS),
-        "capabilities/files.js" => Some(ASSET_FILES_JS),
-        "capabilities/image_transfer.js" => Some(ASSET_IMAGE_TRANSFER_JS),
-        "capabilities/peers.js" => Some(ASSET_PEERS_JS),
-        "capabilities/computers.js" => Some(ASSET_COMPUTERS_JS),
-        "capabilities/transfer_ui.js" => Some(ASSET_TRANSFER_UI_JS),
-        _ => None,
-    };
-
-    match asset {
-        Some(js) => static_response("application/javascript; charset=utf-8", js),
-        None => (StatusCode::NOT_FOUND, "asset not found").into_response(),
-    }
 }
 
 // ============================================================================
@@ -1045,8 +937,15 @@ async fn ws_upgrade(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum IncomingTextEnvelope {
-    Ping { r#type: String, ts: u64 },
-    ScreenAck { r#type: String, seq: u32 },
+    Ping {
+        r#type: String,
+        ts: u64,
+    },
+    ScreenAck {
+        r#type: String,
+        seq: u32,
+        decoded: Option<bool>,
+    },
     Command(Command),
 }
 
@@ -1164,94 +1063,6 @@ impl Drop for ScreenSubGuard {
     }
 }
 
-const SCREEN_MAX_IN_FLIGHT_NATIVE: usize = 2;
-const SCREEN_MAX_IN_FLIGHT_SCALED: usize = 3;
-const SCREEN_ACK_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1200);
-
-struct ScreenFlowControl {
-    enabled: bool,
-    max_in_flight: usize,
-    pending: VecDeque<(u32, std::time::Instant)>,
-}
-
-impl Default for ScreenFlowControl {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_in_flight: SCREEN_MAX_IN_FLIGHT_NATIVE,
-            pending: VecDeque::new(),
-        }
-    }
-}
-
-impl ScreenFlowControl {
-    fn reset(&mut self, enabled: bool, preset: ScreenQualityPreset) {
-        self.enabled = enabled;
-        self.max_in_flight = match preset {
-            ScreenQualityPreset::Native => SCREEN_MAX_IN_FLIGHT_NATIVE,
-            ScreenQualityPreset::Hd | ScreenQualityPreset::Balanced | ScreenQualityPreset::Eco => {
-                SCREEN_MAX_IN_FLIGHT_SCALED
-            }
-        };
-        self.pending.clear();
-    }
-
-    fn can_send(&self, now: std::time::Instant) -> bool {
-        !self.enabled
-            || self.pending.len() < self.max_in_flight
-            || self.pending.front().is_some_and(|(_, sent_at)| {
-                now.saturating_duration_since(*sent_at) >= SCREEN_ACK_STALL_TIMEOUT
-            })
-    }
-
-    fn stall_deadline(&self) -> Option<tokio::time::Instant> {
-        if !self.enabled || self.pending.len() < self.max_in_flight {
-            return None;
-        }
-        self.pending
-            .front()
-            .map(|(_, sent_at)| tokio::time::Instant::from_std(*sent_at + SCREEN_ACK_STALL_TIMEOUT))
-    }
-
-    fn on_sent(&mut self, seq: u32, now: std::time::Instant) {
-        if !self.enabled {
-            return;
-        }
-        while self.pending.len() >= self.max_in_flight {
-            self.pending.pop_front();
-        }
-        self.pending.push_back((seq, now));
-    }
-
-    fn on_ack(&mut self, seq: u32) {
-        if !self.enabled {
-            return;
-        }
-        if let Some(pos) = self.pending.iter().position(|(s, _)| *s == seq) {
-            self.pending.drain(..=pos);
-        }
-    }
-}
-
-async fn wait_for_next_screen_frame(
-    rx_opt: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
-    flow: &ScreenFlowControl,
-) -> Option<Arc<ScreenFrame>> {
-    let Some(rx) = rx_opt else {
-        return std::future::pending().await;
-    };
-    if !flow.can_send(std::time::Instant::now()) {
-        if let Some(deadline) = flow.stall_deadline() {
-            tokio::time::sleep_until(deadline).await;
-        }
-    }
-    if rx.changed().await.is_ok() {
-        rx.borrow_and_update().clone()
-    } else {
-        std::future::pending().await
-    }
-}
-
 async fn send_encrypted_ws(
     revoked: &mut watch::Receiver<()>,
     socket: &mut WebSocket,
@@ -1348,8 +1159,12 @@ async fn handle_control_session(
                                         break;
                                     }
                                 }
-                                Ok(IncomingTextEnvelope::ScreenAck { r#type, seq }) if r#type == "screen_ack" => {
-                                    screen_flow.on_ack(seq);
+                                Ok(IncomingTextEnvelope::ScreenAck { r#type, seq, decoded }) if r#type == "screen_ack" => {
+                                    if screen_flow.on_ack(seq, decoded) {
+                                        if let Some(rx) = &mut screen_rx {
+                                            rx.mark_changed();
+                                        }
+                                    }
                                 }
                                 Ok(IncomingTextEnvelope::Command(cmd)) => {
                                     let id = cmd.id.clone();
@@ -1370,10 +1185,8 @@ async fn handle_control_session(
                                         if cmd.action == "subscribe" {
                                             let was_subscribed = screen_guard.viewer.is_some();
                                             let (cfg, vp, flow_ack) = ScreenStreamConfig::from_subscribe_args(&cmd.args);
-                                            screen_flow.reset(flow_ack, cfg.preset);
-                                            if cmd.args.get("queue").is_some_and(|v| v == "latest") {
-                                                screen_flow.max_in_flight = 1;
-                                            }
+                                            let latest = cmd.args.get("queue").is_some_and(|v| v == "latest");
+                                            screen_flow.configure(flow_ack, cfg, latest);
                                             screen_guard.subscribe_or_update(cfg, vp, &mut screen_rx);
                                             if !was_subscribed {
                                                 if let Some(rx) = &mut screen_rx {
@@ -1381,7 +1194,7 @@ async fn handle_control_session(
                                                 }
                                             }
                                         } else {
-                                            screen_flow.reset(false, ScreenQualityPreset::Native);
+                                            screen_flow = ScreenFlowControl::default();
                                             screen_guard.unsubscribe(&mut screen_rx);
                                         }
 
@@ -1402,8 +1215,8 @@ async fn handle_control_session(
                                             }
                                         }
                                         if let Some(frame) = initial_frame {
-                                            screen_flow.on_sent(frame.seq, std::time::Instant::now());
-                                            if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, &frame.wire_bytes).await {
+                                            let bytes = screen_flow.next_bytes(&frame);
+                                            if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, bytes).await {
                                                 break;
                                             }
                                         }
@@ -1467,17 +1280,14 @@ async fn handle_control_session(
                 }
             }
             frame = wait_for_next_screen_frame(&mut screen_rx, &screen_flow) => {
-                let (kind, bytes, sent_seq) = match &frame {
-                    Some(frame) => (WS_KIND_BINARY, frame.wire_bytes.as_slice(), Some(frame.seq)),
+                let (kind, bytes) = match &frame {
+                    Some(frame) => (WS_KIND_BINARY, screen_flow.next_bytes(frame)),
                     None if cfg!(windows) => {
-                        screen_flow.pending.clear();
-                        (WS_KIND_TEXT, br#"{"type":"screen_unavailable"}"#.as_slice(), None)
+                        screen_flow.clear();
+                        (WS_KIND_TEXT, br#"{"type":"screen_unavailable"}"#.as_slice())
                     }
                     None => continue,
                 };
-                if let Some(seq) = sent_seq {
-                    screen_flow.on_sent(seq, std::time::Instant::now());
-                }
                 if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, kind, bytes).await {
                     break;
                 }

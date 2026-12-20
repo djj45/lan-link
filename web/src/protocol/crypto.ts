@@ -8,14 +8,21 @@ import initialize, {
   hkdfSha256 as expand,
 } from "../../vendor/lan-crypto/lan_crypto.js";
 
-// Node integration tests load exactly the artifact that ships in the Host.
+// Validate a tiny function returning i8x16.splat(0). Pick the implementation
+// before loading any keys. A load failure still stops pairing and control.
+const simd = WebAssembly.validate(new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0,
+  1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 8, 1, 6, 0, 65, 0, 253, 15, 11,
+]));
+export const wasmVariant = simd ? "simd" : "baseline";
+const file = new URL(simd ? "../../vendor/lan-crypto/lan_crypto_simd.wasm" :
+  "../../vendor/lan-crypto/lan_crypto_bg.wasm", import.meta.url);
 if (import.meta.url.startsWith("file:")) {
   const nodeFs = "node:fs/promises";
   const { readFile } = await import(nodeFs);
-  const file = new URL("../../vendor/lan-crypto/lan_crypto_bg.wasm", import.meta.url);
   await initialize({ module_or_path: await readFile(file) });
 } else {
-  await initialize();
+  await initialize({ module_or_path: file });
 }
 
 export { FrameCipher, base64urlDecode, base64urlEncode, chacha20Poly1305Open, chacha20Poly1305Seal };

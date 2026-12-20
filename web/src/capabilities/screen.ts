@@ -1,3 +1,4 @@
+import { readRegion, type Region } from "./screen_surface.ts";
 import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
 import { type Diagnostics, nativeFullscreen } from "./diagnostics.ts";
 import { buildImeCommitCommand } from "./keyboard.ts";
@@ -79,6 +80,7 @@ export interface DecodedScreenFrame {
   height: number;
   seq: number;
   png?: boolean;
+  region?: Region;
   jpegBytes: Uint8Array;
 }
 
@@ -94,14 +96,18 @@ export function decodeScreenFrame(bytes: Uint8Array): DecodedScreenFrame | null 
     return null;
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = view.getUint8(3);
+  if (flags !== 0 && flags !== 1 && flags !== 3) return null;
+  const width = view.getUint16(4), height = view.getUint16(6);
+  const region = flags === 3 ? readRegion(view, width, height) : undefined;
+  if (region === null) return null;
   return {
-    ...(view.getUint8(3) & 1 ? { png: true } : {}),
+    ...(flags & 1 ? { png: true } : {}),
+    ...(region ? { region } : {}),
     displayIndex: view.getUint8(1),
     displayCount: Math.max(1, view.getUint8(2)),
-    width: view.getUint16(4, false),
-    height: view.getUint16(6, false),
-    seq: view.getUint32(8, false),
-    jpegBytes: bytes.subarray(SCREEN_FRAME_HEADER_BYTES),
+    width, height, seq: view.getUint32(8),
+    jpegBytes: bytes.subarray(region ? 24 : SCREEN_FRAME_HEADER_BYTES),
   };
 }
 
@@ -111,6 +117,7 @@ export function buildScreenSubscribeCommand(
   displayIndex = 0,
   targetViewport?: ScreenTargetViewport,
   viewer?: ReturnType<typeof viewerProfile>,
+  backgroundFrames = false,
 ): CommandEnvelope {
   const args: Record<string, string> = {
     preset: preset === "auto" || preset === "pixel" ? "native" : preset,
@@ -120,7 +127,10 @@ export function buildScreenSubscribeCommand(
   if (viewer?.desktop) {
     args.cursor = "local";
     if (preset === "native" || preset === "pixel" || preset === "auto") args.still = "png";
-    if (viewer.macSafari || preset === "auto") args.queue = "latest";
+    // The worker can authenticate the next native frame during image decode.
+    const pipeline = backgroundFrames && (preset === "native" || preset === "pixel");
+    if ((viewer.macSafari && !pipeline) || preset === "auto") args.queue = "latest";
+    if (viewer.macSafari && (preset === "native" || preset === "pixel")) args.regions = "png";
     if (preset === "auto") args.motion = "1080";
   }
   if (
@@ -728,14 +738,14 @@ export class ScreenDecoder {
   private queued: Uint8Array | null = null;
   private readonly draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void;
   private readonly decode: (frame: DecodedScreenFrame) => Promise<ImageBitmap>;
-  private readonly onAck?: (seq: number) => void;
+  private readonly onAck?: (seq: number, decoded: boolean) => void;
   private readonly stats?: Diagnostics;
 
   constructor(
     draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void,
     decode = (frame: DecodedScreenFrame) =>
       createImageBitmap(new Blob([frame.jpegBytes as BlobPart], { type: frame.png ? "image/png" : "image/jpeg" })),
-    onAck?: (seq: number) => void,
+    onAck?: (seq: number, decoded: boolean) => void,
     stats?: Diagnostics,
   ) {
     this.draw = draw;
@@ -759,20 +769,29 @@ export class ScreenDecoder {
     this.busy = true;
     while (this.queued) {
       const version = this.version;
-      const frame = decodeScreenFrame(this.queued);
+      const bytes = this.queued;
       this.queued = null;
-      if (!frame) { this.stats?.count("errors"); continue; }
+      const frame = decodeScreenFrame(bytes);
+      if (!frame) {
+        this.stats?.count("errors");
+        if (bytes.length >= SCREEN_FRAME_HEADER_BYTES && bytes[0] === SCREEN_FRAME_OPCODE) {
+          this.onAck?.(new DataView(bytes.buffer, bytes.byteOffset).getUint32(8), false);
+        }
+        continue;
+      }
+      let decoded = false;
       try {
         const start = performance.now();
         const bitmap = await this.decode(frame);
         if (version === this.version) {
-          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start);
           this.draw(frame, bitmap);
+          decoded = true;
+          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start, !!frame.region);
         } else bitmap.close();
       } catch {
-        this.stats?.count("errors");
+        if (version === this.version) this.stats?.count("errors");
       } finally {
-        if (version === this.version) this.onAck?.(frame.seq);
+        if (version === this.version) this.onAck?.(frame.seq, decoded);
       }
     }
     this.busy = false;
@@ -1014,7 +1033,7 @@ export class ScreenCanvasView {
   }
 
   draw(
-    bitmap: ImageBitmap | null,
+    bitmap: ImageBitmap | HTMLCanvasElement | null,
     frameW: number,
     frameH: number,
     transform: ScreenViewportTransform,

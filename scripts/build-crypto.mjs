@@ -40,10 +40,25 @@ for (const pkg of manifest.packages) {
 }
 for (const dir of registries) flags.push(`--remap-path-prefix=${dir}=cargo`);
 flags.push(`--remap-path-prefix=${path.resolve(cwd)}=.`);
-run("cargo", ["build", "--locked", "-p", "lan-crypto", "--target", target, "--profile", "browser"],
-  { ...process.env, CARGO_ENCODED_RUSTFLAGS: flags.join("\x1f") });
-run("wasm-bindgen", ["--target", "web", "--out-dir", output, "--remove-name-section",
-  path.join(manifest.target_directory, target, "browser", "lan_crypto.wasm")]);
+// Both variants use exactly the same Rust code, public interface, and crypto
+// suite. Keep the baseline for browsers without WebAssembly SIMD support.
+function build(dir, simd) {
+  const features = simd ? "+simd128" : "-simd128";
+  const rustflags = [...flags, "-C", "target-feature=" + features];
+  run("cargo", ["build", "--locked", "-p", "lan-crypto", "--target", target, "--profile", "browser"],
+    { ...process.env, CARGO_ENCODED_RUSTFLAGS: rustflags.join("\x1f") });
+  run("wasm-bindgen", ["--target", "web", "--out-dir", dir, "--remove-name-section",
+    path.join(manifest.target_directory, target, "browser", "lan_crypto.wasm")]);
+}
+const accelerated = path.join(manifest.target_directory, target, "browser", "bindgen-simd");
+build(output, false);
+build(accelerated, true);
+for (const file of ["lan_crypto.js", "lan_crypto.d.ts", "lan_crypto_bg.wasm.d.ts"]) {
+  if (!fs.readFileSync(path.join(output, file)).equals(fs.readFileSync(path.join(accelerated, file)))) {
+    throw new Error("SIMD interface differs from baseline: " + file);
+  }
+}
+fs.copyFileSync(path.join(accelerated, "lan_crypto_bg.wasm"), path.join(output, "lan_crypto_simd.wasm"));
 const sections = [...notices].map(([text, crates]) => crates.sort().join(", ") + "\n\n" + text);
 fs.writeFileSync(path.join(output, "LICENSES.txt"),
   "LAN Control WebAssembly dependencies\n\n" + sections.sort().join("\n\n---\n\n") + "\n");

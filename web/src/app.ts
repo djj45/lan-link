@@ -4,7 +4,7 @@ import {
   utf8Encode,
   WS_KIND_BINARY,
   WS_KIND_TEXT,
-  type WsCipherSession,
+  wasmVariant,
 } from "./protocol/crypto.ts";
 import {
   absoluteAxis,
@@ -15,13 +15,13 @@ import {
   type CommandEnvelope,
 } from "./protocol/frames.ts";
 import {
-  buildEncryptedWsConnect,
   computeReconnectDelayMs,
   detectMobileDeviceLabel,
   extractPairingFromHash,
   pairingForCurrentHost,
   uploadEncryptedFileWithProgress,
   type ActiveSession,
+  type RemoteSession,
   type QrPairingFragment,
   type StoredSession,
 } from "./protocol/session_client.ts";
@@ -32,8 +32,9 @@ import {
   pairFromQr,
   saveStoredSession,
   updateStoredSession,
-  verifyStoredSession,
 } from "./protocol/session_store.ts";
+import { BackgroundSession, verifyForRemote } from "./protocol/background_session.ts";
+import { openChannel, type SecureChannel } from "./protocol/channel.ts";
 import {
   bindDesktopMouse,
   eventTimeMs,
@@ -79,6 +80,7 @@ import {
   type ScreenTargetViewport,
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
+import { BitmapDecoder, ScreenSurface } from "./capabilities/screen_surface.ts";
 import { bindScreenPointers } from "./capabilities/screen_gestures.ts";
 
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
@@ -121,8 +123,7 @@ function saveTouchpadPrefs(prefs: TouchpadPreferences): void {
 }
 
 class LanControlApp {
-  private ws: WebSocket | null = null;
-  private wsCipher: WsCipherSession | null = null;
+  private ws: SecureChannel | null = null;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
@@ -130,13 +131,13 @@ class LanControlApp {
   private dragLocked = false;
   private nativeKeyboard?: NativeKeyboardController;
   private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
-  private currentSession: ActiveSession | null = null;
+  private currentSession: RemoteSession | null = null;
 
   private activePanelId = "pointer";
   private readonly diagnostics = new Diagnostics();
   private readonly viewer = viewerProfile(navigator.userAgent, navigator.maxTouchPoints ?? 0,
     window.matchMedia("(hover: hover) and (pointer: fine)").matches);
-  private screenQuality: ScreenQualityName = this.viewer.macSafari ? "auto" : "native";
+  private screenQuality: ScreenQualityName = "native";
   private fitQuality: ScreenQualityName = this.screenQuality;
   private refreshQualityOptions?: () => void;
   private screenDisplayIdx = 0;
@@ -145,7 +146,7 @@ class LanControlApp {
   private readonly screenTransform = new ScreenViewportTransform(loadStretchFillPref());
   private readonly overlayTrackpad = new TouchpadGestureEngine(loadTouchpadPrefs());
   private cancelScreenPointers?: () => void;
-  private latestBitmap: ImageBitmap | null = null;
+  private readonly surface = new ScreenSurface();
   private latestFrameW = 0;
   private latestFrameH = 0;
   private frameCounter = 0;
@@ -163,10 +164,11 @@ class LanControlApp {
       this.syncLiveScreenViewport(false);
     }
   });
+  private readonly imageDecoder = new BitmapDecoder(this.viewer.macSafari);
   private readonly screenDecoder = new ScreenDecoder(
     (frame, image) => this.showScreenFrame(frame, image),
-    undefined,
-    (seq) => this.sendScreenAck(seq),
+    frame => this.imageDecoder.decode(frame),
+    (seq, decoded) => this.sendScreenAck(seq, decoded),
     this.diagnostics,
   );
   private readonly fsCtrl = new FullscreenStateController();
@@ -205,6 +207,9 @@ class LanControlApp {
       screen: this.activePanelId === "screen", quality: this.screenQuality, mode: this.screenTouchMode,
       zoom: this.screenTransform.zoom, stretch: this.screenTransform.stretchFill,
       queuedBytes: this.ws?.bufferedAmount ?? 0,
+      wasm: this.currentSession instanceof BackgroundSession ? this.currentSession.variant : wasmVariant,
+      frameThread: this.currentSession instanceof BackgroundSession ? "worker" : "page",
+      decodeThread: this.imageDecoder.thread,
       nativeKeyboard: this.nativeKeyboard?.status() ?? "off",
     }), async file => {
       const session = this.currentSession;
@@ -374,7 +379,7 @@ class LanControlApp {
   }
 
   private async resumeSession(session: StoredSession): Promise<void> {
-    const result = await verifyStoredSession(session);
+    const result = await verifyForRemote(session, this.viewer.macSafari);
     if (result.status === "retry") {
       this.scheduleReconnect(session);
       return;
@@ -401,29 +406,16 @@ class LanControlApp {
     }
   }
 
-  private connectWebSocket(session: ActiveSession): void {
+  private connectWebSocket(session: ActiveSession | BackgroundSession): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     this.setConnectionState("connecting", "建立加密通道…");
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const { url, cipher } = buildEncryptedWsConnect(session, proto, window.location.host);
-    const ws = new WebSocket(url);
-    ws.binaryType = "arraybuffer";
-    this.ws = ws;
-    this.wsCipher = cipher;
-
-    const deadline = window.setTimeout(() => ws.close(), 15000);
-    const disconnect = () => {
-      session.close();
-      ws.close();
-    };
-    window.addEventListener("pagehide", disconnect, { once: true });
-
-    ws.addEventListener("open", () => {
+    const disconnect = () => ws.close();
+    const open = () => {
       window.clearTimeout(deadline);
-      if (session.signal.aborted) return;
+      if (session.signal.aborted || this.ws !== ws) return;
       this.currentSession = session;
       renderHostKeyboard(session.hostPlatform);
       renderHostDeck(session.hostPlatform);
@@ -443,39 +435,25 @@ class LanControlApp {
       } else if (this.activePanelId === "screen") {
         this.syncScreenSubscription(true);
       }
-    });
-
-    ws.addEventListener("message", (ev) => {
-      if (!(ev.data instanceof ArrayBuffer) || !this.wsCipher) {
-        ws.close();
-        return;
-      }
-      try {
-        const start = performance.now();
-        const opened = this.wsCipher.openFrame(new Uint8Array(ev.data));
-        if (opened.kind === WS_KIND_BINARY) {
-          if (this.activePanelId === "screen" && !document.hidden && session.access === "control") {
-            this.diagnostics.receive(opened.payload.byteLength, performance.now() - start);
-            this.screenDecoder.push(opened.payload);
-          }
-        } else if (opened.kind === WS_KIND_TEXT) {
-          this.onDecryptedTextFrame(utf8Decode(opened.payload), session);
+    };
+    const frame = (kind: number, payload: Uint8Array, decryptMs: number) => {
+      if (session.signal.aborted || this.ws !== ws) return;
+      if (kind === WS_KIND_BINARY) {
+        if (this.activePanelId === "screen" && !document.hidden && session.access === "control") {
+          this.diagnostics.receive(payload.byteLength, decryptMs);
+          this.screenDecoder.push(payload);
         }
-      } catch {
-        this.diagnostics.event("frame_error");
-        // Reject tampered or replayed frame by terminating connection
-        ws.close();
+      } else if (kind === WS_KIND_TEXT) {
+        this.onDecryptedTextFrame(utf8Decode(payload), session);
       }
-    });
-
-    ws.addEventListener("close", () => {
+    };
+    const close = () => {
       window.clearTimeout(deadline);
       window.removeEventListener("pagehide", disconnect);
-      session.close();
+      if (this.ws !== ws) return;
       this.diagnostics.event("disconnected");
       this.stopHeartbeat();
       this.ws = null;
-      this.wsCipher = null;
       this.currentSession = null;
       this.nativeKeyboard?.disable();
       this.lastSubSignature = "";
@@ -489,10 +467,15 @@ class LanControlApp {
       document.getElementById("btn-drag-lock")!.setAttribute("aria-pressed", "false");
       this.transferPanel.setOnlinePeers([]);
       this.scheduleReconnect(session.pairing);
-    });
+    };
+    const events = { open, frame, close, error: () => this.diagnostics.event("frame_error") };
+    const ws = session instanceof BackgroundSession ? session.connect(events) : openChannel(session, events);
+    this.ws = ws;
+    const deadline = window.setTimeout(disconnect, 15000);
+    window.addEventListener("pagehide", disconnect, { once: true });
   }
 
-  private onDecryptedTextFrame(rawText: string, session: ActiveSession): void {
+  private onDecryptedTextFrame(rawText: string, session: RemoteSession): void {
     try {
       const msg = JSON.parse(rawText) as {
         type?: string;
@@ -543,8 +526,8 @@ class LanControlApp {
   }
 
   private sendEncryptedText(text: string): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.wsCipher) {
-      this.ws.send(this.wsCipher.sealFrame(WS_KIND_TEXT, utf8Encode(text)));
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(WS_KIND_TEXT, utf8Encode(text));
     }
   }
 
@@ -579,7 +562,6 @@ class LanControlApp {
       this.currentSession?.access === "control" &&
       this.ws &&
       this.ws.readyState === WebSocket.OPEN &&
-      this.wsCipher &&
       (op === POINTER_OP.ABSOLUTE || dx !== 0 || dy !== 0)
     ) {
       if (op === POINTER_OP.ABSOLUTE) {
@@ -587,7 +569,7 @@ class LanControlApp {
         if (dy === 32767) this.diagnostics.count("bottomEdge");
       } else if (op === POINTER_OP.SCROLL) this.diagnostics.count("scroll");
       const raw9 = encodePointerFrame({ op, dx, dy, dtMs });
-      this.ws.send(this.wsCipher.sealFrame(WS_KIND_BINARY, raw9));
+      this.ws.send(WS_KIND_BINARY, raw9);
     }
   }
 
@@ -664,6 +646,7 @@ class LanControlApp {
           this.screenDisplayIdx,
           vp,
           this.viewer,
+          this.currentSession instanceof BackgroundSession,
         ),
       );
     };
@@ -699,6 +682,7 @@ class LanControlApp {
       this.screenDisplayIdx,
       vp,
       this.viewer,
+      this.currentSession instanceof BackgroundSession,
     );
     this.pendingReplies.set(cmd.id, (data, ok) => {
       if (!ok || !data) return;
@@ -717,9 +701,9 @@ class LanControlApp {
     this.sendCommand(cmd);
   }
 
-  private sendScreenAck(seq: number): void {
+  private sendScreenAck(seq: number, decoded: boolean): void {
     if (this.activePanelId !== "screen" || this.currentSession?.access !== "control") return;
-    this.sendEncryptedText(JSON.stringify({ type: "screen_ack", seq }));
+    this.sendEncryptedText(JSON.stringify({ type: "screen_ack", seq, decoded }));
   }
 
   private scheduleScreenRedraw(): void {
@@ -733,8 +717,8 @@ class LanControlApp {
     this.lastHudText = "";
     this.screenHud.textContent = "等待电脑画面…";
     this.screenDecoder.clear();
-    this.latestBitmap?.close();
-    this.latestBitmap = null;
+    this.imageDecoder.clear();
+    this.surface.clear();
     this.latestFrameW = this.latestFrameH = 0;
     this.screenView.clear();
   }
@@ -753,11 +737,8 @@ class LanControlApp {
   }
 
   private showScreenFrame(parsed: DecodedScreenFrame, bitmap: ImageBitmap): void {
-    if (this.latestBitmap) {
-      this.latestBitmap.close();
-    }
-    const firstFrame = !this.latestBitmap;
-    this.latestBitmap = bitmap;
+    const firstFrame = !this.surface.image;
+    this.surface.apply(parsed, bitmap);
     if (firstFrame) this.nativeKeyboard?.setReady(true);
     this.latestFrameW = parsed.width;
     this.latestFrameH = parsed.height;
@@ -887,16 +868,16 @@ class LanControlApp {
   private redrawScreenCanvas(): void {
     const started = performance.now();
     this.screenView.draw(
-      this.latestBitmap,
+      this.surface.image,
       this.latestFrameW,
       this.latestFrameH,
       this.screenTransform,
       (w, h) => this.currentScreenRotation(w, h),
-      this.viewer.macSafari && this.screenQuality !== "native" && this.screenQuality !== "pixel",
+      this.viewer.macSafari && !["native", "pixel", "auto"].includes(this.screenQuality),
       this.screenQuality === "pixel",
     );
     if (this.screenQuality === "pixel") this.updateScreenHudText();
-    if (this.latestBitmap) this.diagnostics.painted(performance.now() - started);
+    if (this.surface.image) this.diagnostics.painted(performance.now() - started);
   }
 
   private bindScreenViewer(): void {
@@ -955,8 +936,8 @@ class LanControlApp {
     this.nativeKeyboard = bindNativeKeyboard({
       nextReqId: () => this.nextReqId(),
       sendCommand: cmd => this.sendCommand(cmd),
-      host: () => this.activePanelId === "screen" && this.latestBitmap && this.currentSession?.access === "control" &&
-        !this.currentSession.signal.aborted && this.ws?.readyState === WebSocket.OPEN && this.wsCipher
+      host: () => this.activePanelId === "screen" && this.surface.image && this.currentSession?.access === "control" &&
+        !this.currentSession.signal.aborted && this.ws?.readyState === WebSocket.OPEN
         ? this.currentSession.hostPlatform : null,
       closeMiniKeyboard: () => this.screenInputCtrl?.closeMiniKeyboard(),
     });

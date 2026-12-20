@@ -41,7 +41,7 @@ ensureCleanDir(distDir);
 if (cargo) fs.writeFileSync(path.join(distDir, "package.json"), '{"type":"module"}\n');
 const cryptoDir = "vendor/lan-crypto";
 fs.mkdirSync(path.join(distDir, cryptoDir), { recursive: true });
-for (const file of ["lan_crypto.js", "lan_crypto_bg.wasm", "LICENSES.txt"]) {
+for (const file of ["lan_crypto.js", "lan_crypto_bg.wasm", "lan_crypto_simd.wasm", "LICENSES.txt"]) {
   fs.copyFileSync(path.join(webRoot, cryptoDir, file), path.join(distDir, cryptoDir, file));
 }
 for (const staticFile of ["index.html", "styles.css", "manifest.webmanifest"]) {

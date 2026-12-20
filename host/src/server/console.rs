@@ -136,7 +136,10 @@ async fn guard(
 async fn serve_host_console(State(state): State<Arc<AppState>>) -> Response {
     let nonce = base64url_encode(&random_bytes::<18>());
     let html = include_str!("../host_console.html")
-        .replace("__IMAGE_TRANSFER_JS__", super::ASSET_IMAGE_TRANSFER_JS)
+        .replace(
+            "__IMAGE_TRANSFER_JS__",
+            super::assets::ASSET_IMAGE_TRANSFER_JS,
+        )
         .replace("__CONSOLE_TOKEN__", &state.console_token)
         .replace("__SCRIPT_NONCE__", &nonce);
     let csp = format!("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");

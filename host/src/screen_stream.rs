@@ -71,7 +71,7 @@ impl ScreenQualityPreset {
         ))
     }
 
-    /// Computes exact target pixel dimensions for single-subscriber high-DPI tablets/phones
+    /// Computes exact target pixel dimensions for the negotiated device-pixel viewport
     /// so the Host GPU Catmull-Rom + CAS shader outputs 1:1 device pixels without browser blur,
     /// while never upscaling beyond the native monitor resolution.
     pub fn output_size_for_viewport(
@@ -82,7 +82,7 @@ impl ScreenQualityPreset {
         subscribers: usize,
     ) -> Option<(u16, u16)> {
         let base = self.output_size(width, height)?;
-        if self != Self::Native || subscribers > 1 {
+        if self != Self::Native {
             return Some(base);
         }
         let Some(vp) = viewport else {
@@ -92,6 +92,9 @@ impl ScreenQualityPreset {
             return Some(base);
         }
         if vp.stretch {
+            if subscribers > 1 {
+                return Some(base);
+            }
             if vp.width <= base.0 && vp.height <= base.1 {
                 return Some((vp.width, vp.height));
             }
@@ -123,6 +126,7 @@ pub enum DesktopStream {
     Shared,
     LocalCursor,
     Text,
+    Regions,
     Adaptive,
 }
 
@@ -144,15 +148,6 @@ impl Default for ScreenStreamConfig {
 }
 
 impl ScreenStreamConfig {
-    // One shared capture cannot hide the pointer or change codecs for a
-    // second client that did not request these features.
-    fn for_subscribers(mut self, count: usize) -> Self {
-        if count != 1 {
-            self.desktop = DesktopStream::Shared;
-        }
-        self
-    }
-
     pub fn from_subscribe_args(
         args: &BTreeMap<String, String>,
     ) -> (Self, Option<TargetViewport>, bool) {
@@ -164,6 +159,7 @@ impl ScreenStreamConfig {
             .get("preset")
             .map(|s| ScreenQualityPreset::from_name(s))
             .unwrap_or(ScreenQualityPreset::Native);
+        let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
         let desktop = if !args.get("cursor").is_some_and(|v| v == "local") {
             DesktopStream::Shared
         } else if preset != ScreenQualityPreset::Native
@@ -172,10 +168,11 @@ impl ScreenStreamConfig {
             DesktopStream::LocalCursor
         } else if args.get("motion").is_some_and(|v| v == "1080") {
             DesktopStream::Adaptive
+        } else if flow_ack && args.get("regions").is_some_and(|v| v == "png") {
+            DesktopStream::Regions
         } else {
             DesktopStream::Text
         };
-        let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
         let vw = args
             .get("vw")
             .and_then(|s| s.parse::<u16>().ok())
@@ -222,6 +219,14 @@ pub struct ScreenFrame {
     pub pixel_height: u16,
     pub logical_rect: LogicalDisplayRect,
     pub wire_bytes: Vec<u8>,
+    // A complete independent frame is always available to new/slower viewers.
+    pub(crate) region: Option<ScreenRegion>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScreenRegion {
+    pub base: u32,
+    pub bytes: Vec<u8>,
 }
 
 impl ScreenFrame {
@@ -252,6 +257,21 @@ impl ScreenFrame {
             pixel_height,
             logical_rect,
             wire_bytes,
+            region: None,
+        }
+    }
+
+    pub(crate) fn with_region(&mut self, base: u32, rect: [u16; 4], png: &[u8]) {
+        let mut bytes = Vec::with_capacity(SCREEN_FRAME_HEADER_LEN + 12 + png.len());
+        bytes.extend_from_slice(&self.wire_bytes[..SCREEN_FRAME_HEADER_LEN]);
+        bytes[3] = 3; // PNG with a base sequence and x, y, width, height in source pixels.
+        bytes.extend_from_slice(&base.to_be_bytes());
+        for value in rect {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(png);
+        if bytes.len() < self.wire_bytes.len() {
+            self.region = Some(ScreenRegion { base, bytes });
         }
     }
 }
@@ -404,6 +424,47 @@ struct Viewer {
     viewport: Option<TargetViewport>,
 }
 
+impl Viewer {
+    // Select the largest requested pixel bounds. A 1:1 viewer, incompatible
+    // stretch or a legacy client still gets the original aspect and resolution.
+    fn shared_plan(self, viewers: &[Viewer]) -> (ScreenStreamConfig, Option<TargetViewport>) {
+        let mut config = self.config;
+        if viewers.len() == 1 {
+            return (config, self.viewport);
+        }
+        use DesktopStream::*;
+        config.desktop = if viewers.iter().any(|v| v.config.desktop == Shared) {
+            Shared
+        } else if viewers.iter().any(|v| v.config.desktop == LocalCursor) {
+            LocalCursor
+        } else if viewers.iter().all(|v| v.config.desktop == Adaptive) {
+            Adaptive
+        } else if viewers.iter().any(|v| v.config.desktop == Regions) {
+            // Region delivery is negotiated separately on each socket.
+            Regions
+        } else {
+            Text
+        };
+        let viewport = viewers.iter().try_fold(
+            TargetViewport {
+                width: 0,
+                height: 0,
+                stretch: false,
+            },
+            |mut bounds, viewer| {
+                let vp = viewer.viewport?;
+                if vp.stretch || viewer.config.preset != ScreenQualityPreset::Native {
+                    return None;
+                }
+                bounds.width = bounds.width.max(vp.width);
+                bounds.height = bounds.height.max(vp.height);
+                Some(bounds)
+            },
+        );
+        (config, viewport)
+    }
+}
+
 struct ManagerState {
     viewers: Vec<Viewer>,
     next_id: u64,
@@ -522,11 +583,11 @@ impl ScreenStreamManager {
             self.clear_frame();
             return;
         };
-        let config = viewer.config.for_subscribers(state.viewers.len());
+        let (config, viewport) = viewer.shared_plan(&state.viewers);
         let display_changed = state.config.display_index != config.display_index;
-        let changed = state.config != config || state.viewport != viewer.viewport;
+        let changed = state.config != config || state.viewport != viewport;
         state.config = config;
-        state.viewport = viewer.viewport;
+        state.viewport = viewport;
         if !self.test_mode && state.session.is_none() {
             self.restart(state);
         } else if changed {
@@ -602,7 +663,22 @@ impl ScreenStreamManager {
     }
 
     pub fn inject_test_frame(&self, jpeg_bytes: &[u8], width: u16, height: u16) {
-        let seq = self.test_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inject_test_update(jpeg_bytes, width, height, None);
+    }
+
+    #[doc(hidden)]
+    pub fn inject_test_update(
+        &self,
+        image: &[u8],
+        width: u16,
+        height: u16,
+        region: Option<([u16; 4], &[u8])>,
+    ) {
+        assert!(self.test_mode);
+        let seq = self
+            .test_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         let rect = LogicalDisplayRect {
             x: 0.0,
             y: 0.0,
@@ -612,7 +688,10 @@ impl ScreenStreamManager {
         if let Ok(mut guard) = self.active_rect.lock() {
             *guard = Some(rect);
         }
-        let frame = ScreenFrame::encode_new(seq, 0, 1, width, height, rect, jpeg_bytes);
+        let mut frame = ScreenFrame::encode_new(seq, 0, 1, width, height, rect, image);
+        if let Some((rect, png)) = region {
+            frame.with_region(seq.wrapping_sub(1), rect, png);
+        }
         let _ = self.watch_tx.send_replace(Some(Arc::new(frame)));
     }
 
@@ -680,6 +759,52 @@ impl ScreenStreamManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatible_desktops_share_retina_bounds_and_keep_local_cursors() {
+        let manager = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
+        let safari = ScreenStreamConfig {
+            desktop: DesktopStream::Regions,
+            ..Default::default()
+        };
+        let edge = ScreenStreamConfig {
+            desktop: DesktopStream::Text,
+            ..Default::default()
+        };
+        let full = Some(TargetViewport {
+            width: 2880,
+            height: 1806,
+            stretch: false,
+        });
+        let window = Some(TargetViewport {
+            width: 2828,
+            height: 1086,
+            stretch: false,
+        });
+        let (mac, _) = manager.subscribe_viewer(safari, window);
+        let (other, _) = manager.subscribe_viewer(edge, full);
+        let check = |expected, pixels| {
+            let state = manager.state.lock().unwrap();
+            assert_eq!(state.config.desktop, expected);
+            assert_eq!(
+                state.config.preset.output_size_for_viewport(
+                    3840,
+                    2160,
+                    state.viewport,
+                    state.viewers.len()
+                ),
+                Some(pixels)
+            );
+        };
+        check(DesktopStream::Regions, (2880, 1620));
+        manager.update_viewer(Some(other), edge, window);
+        check(DesktopStream::Regions, (1931, 1086));
+        manager.update_viewer(Some(other), edge, None);
+        check(DesktopStream::Regions, (3840, 2160));
+        manager.remove_viewer(Some(other));
+        check(DesktopStream::Regions, (1931, 1086));
+        manager.remove_viewer(Some(mac));
+    }
 
     #[test]
     fn restore_the_remaining_viewers_size_and_cursor_in_both_disconnect_orders() {

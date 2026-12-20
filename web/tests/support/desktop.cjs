@@ -158,7 +158,10 @@ async function run() {
     assert.ok(log.events.some(e => e.event === "mark"));
     assert.ok(log.samples.some(s => s.absolute && s.bottomEdge), JSON.stringify(log.samples));
     assert.ok(log.samples.some(s => s.png > 0 && s.painted > 0));
-    assert.ok(log.samples.some(s => s.quality === (webkit && process.platform === "win32" ? "auto" : "native")));
+    assert.ok(log.samples.some(s => s.quality === "native" && s.painted > 0));
+    const sample = log.samples.find(s => s.painted > 0);
+    assert.equal(sample.wasm, "simd");
+    assert.equal(sample.frameThread, webkit ? "worker" : "page");
     await page.locator("#diag-pause").click();
     await page.locator("#diag-clear").click();
     assert.deepEqual((await report(page)).events, []);

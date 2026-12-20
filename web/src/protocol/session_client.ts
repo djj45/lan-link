@@ -83,6 +83,14 @@ export class ActiveSession {
   toJSON(): never { throw new Error("ephemeral_session"); }
 }
 
+export type Exchange = ReturnType<ActiveSession["beginExchange"]>;
+
+// A worker keeps its negotiated keys inside its own Wasm instance. File and
+// JSON callers only need the short-lived key for one authenticated request.
+export type RemoteSession = Pick<ActiveSession,
+  "access" | "hostPlatform" | "pairing" | "deviceId" | "deviceLabel" | "hostFingerprint" | "signal" | "close"
+> & { beginExchange(method: string, path: string): Exchange | Promise<Exchange> };
+
 export interface QrPairingFragment {
   ticket: string;
   hostPubKeyB64: string;
@@ -290,13 +298,15 @@ export function buildEncryptedAuthHeaders(
 }
 
 export async function encryptedJsonFetch<T>(
-  session: ActiveSession,
+  session: RemoteSession,
   method: "GET" | "POST",
   path: string,
   bodyObj?: unknown,
 ): Promise<{ status: number; ok: boolean; data?: T }> {
-  const { headers, key } = session.beginExchange(method, path);
+  const exchange = session.beginExchange(method, path);
+  const { headers, key } = exchange instanceof Promise ? await exchange : exchange;
   try {
+    if (session.signal.aborted) throw session.signal.reason;
     let body: string | undefined;
     if (bodyObj !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -329,7 +339,7 @@ export function buildEncryptedWsConnect(
 }
 
 export async function uploadEncryptedFileWithProgress(
-  session: ActiveSession,
+  session: RemoteSession,
   file: File,
   targetName: string,
   targetRecipient: string,
@@ -337,9 +347,10 @@ export async function uploadEncryptedFileWithProgress(
 ): Promise<{ ok: boolean; savedName?: string }> {
   if (!targetRecipient.trim()) return { ok: false };
   const path = "/api/files/upload";
-  const { headers: authHeaders, key } = session.beginExchange("POST", path);
+  const { headers: authHeaders, key } = await session.beginExchange("POST", path);
   let cancel: (() => void) | undefined;
   try {
+    if (session.signal.aborted) return { ok: false };
     const sealedMeta = sealB64Token(
       key,
       `file-upload-meta-v2|${session.deviceId}`,
@@ -407,15 +418,16 @@ export async function uploadEncryptedFileWithProgress(
 }
 
 export async function downloadEncryptedFileBlob(
-  session: ActiveSession,
+  session: RemoteSession,
   fileName: string,
   mimeType = "application/octet-stream",
   maxBytes = Infinity,
 ): Promise<Blob | null> {
   const path = "/api/files/download";
-  const { headers, key } = session.beginExchange("POST", path);
+  const { headers, key } = await session.beginExchange("POST", path);
   let decryptor: Lancry1StreamDecryptor | undefined;
   try {
+    if (session.signal.aborted) return null;
     headers["Content-Type"] = "application/json";
     const sealedBody = sealB64Token(
       key,

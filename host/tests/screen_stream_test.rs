@@ -162,6 +162,11 @@ fn desktop_screen_modes_are_negotiated_without_changing_mobile_defaults() {
     assert_eq!(mode(&args), DesktopStream::LocalCursor);
     args.insert("still".into(), "png".into());
     assert_eq!(mode(&args), DesktopStream::Text);
+    args.insert("regions".into(), "png".into());
+    assert_eq!(mode(&args), DesktopStream::Regions);
+    args.remove("flow");
+    assert_eq!(mode(&args), DesktopStream::Text);
+    args.insert("flow".into(), "ack".into());
     args.insert("motion".into(), "1080".into());
     assert_eq!(mode(&args), DesktopStream::Adaptive);
     args.insert("preset".into(), "eco".into());

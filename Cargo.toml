@@ -9,7 +9,8 @@ snow = { version = "0.10.3", default-features = false, features = [
 
 [profile.browser]
 inherits = "release"
-opt-level = "s"
+# Desktop traffic is processed in full on every frame, including on WebKit interpreters.
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

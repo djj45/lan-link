@@ -102,6 +102,15 @@ async fn native_keyboard_only_reaches_the_paired_focused_screen() {
     assert_eq!(events, expected);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
+async fn safari_worker_regions_fallback_and_encrypted_diagnostics() {
+    exercise_screen("safari", "--regions").await;
+    if std::env::var_os("LAN_CONTROL_FRAME_BENCH").is_some() {
+        exercise_screen("frame_bench", "--bench").await;
+    }
+}
+
 async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
     let image = Command::new("node")
         .args(["../web/tests/support/tablet.cjs", format])
@@ -112,11 +121,23 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         "{}",
         String::from_utf8_lossy(&image.stderr)
     );
-    assert!(image.stdout.starts_with(if format == "--png" {
-        &[0x89, 0x50]
+    let mut samples = Vec::new();
+    if format == "--regions" {
+        let mut bytes = image.stdout.as_slice();
+        while !bytes.is_empty() {
+            let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            samples.push(bytes[4..4 + len].to_vec());
+            bytes = &bytes[4 + len..];
+        }
+        assert_eq!(samples.len(), 4);
+        assert!(samples.iter().all(|p| p.starts_with(b"\x89PNG\r\n\x1a\n")));
     } else {
-        &[0xff, 0xd8]
-    }));
+        assert!(image.stdout.starts_with(if format == "--png" {
+            &[0x89, 0x50]
+        } else {
+            &[0xff, 0xd8]
+        }));
+    }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -137,12 +158,30 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         addr.port(),
     );
     let server = tokio::spawn(serve(listener, state));
+    let period = match format {
+        "--bench" => 16,
+        "--regions" => 220,
+        _ => 300,
+    };
     let frames = tokio::spawn(async move {
+        let mut idx = 0;
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(period));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            tick.tick().await;
             if screen.subscriber_count() > 0 {
-                screen.inject_test_frame(&image.stdout, 2800, 1575);
+                if samples.is_empty() {
+                    screen.inject_test_frame(&image.stdout, 2800, 1575);
+                } else {
+                    screen.inject_test_update(
+                        &samples[idx],
+                        2800,
+                        1575,
+                        Some(([1380, 768, 40, 40], &samples[idx + 1])),
+                    );
+                    idx = 2 - idx;
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
     });
     let result = Command::new("node")
@@ -158,6 +197,9 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    if format == "--bench" {
+        println!("{}", String::from_utf8_lossy(&result.stdout));
+    }
     sink.snapshot()
 }
 
@@ -347,6 +389,7 @@ async fn browser_crypto_is_served_by_the_host_for_offline_pairing() {
     for (name, mime) in [
         ("lan_crypto.js", "application/javascript"),
         ("lan_crypto_bg.wasm", "application/wasm"),
+        ("lan_crypto_simd.wasm", "application/wasm"),
         ("LICENSES.txt", "text/plain"),
     ] {
         let req = Request::get(format!("/vendor/lan-crypto/{name}"))
