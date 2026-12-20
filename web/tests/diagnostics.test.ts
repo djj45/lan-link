@@ -48,9 +48,9 @@ test("desktop Safari pipelines every worker preset while main-thread and tablet 
 });
 
 test("diagnostics distinguish indexed motion, true-colour PNG and JPEG in transferred views", async () => {
-  const types: boolean[] = [];
+  const types: Array<{ bytes: number; decryptMs: number } | undefined> = [];
   const stats = new Diagnostics();
-  stats.decoded = (...args) => { types.push(!!args[6]); };
+  stats.decoded = (...args) => { types.push(args[6]); };
   const decoder = new ScreenDecoder(() => {}, async () => ({} as ImageBitmap), undefined, stats);
   for (const [flag, type] of [[1, 3], [1, 2], [0, 3]]) {
     // Large authenticated socket frames retain the original header before
@@ -58,10 +58,29 @@ test("diagnostics distinguish indexed motion, true-colour PNG and JPEG in transf
     const packet = new Uint8Array(64).subarray(9);
     packet.set([16, 0, 1, flag, 7, 137, 4, 61, 0, 0, 0, 1]);
     packet[12 + 25] = type;
-    decoder.push(packet);
+    decoder.push(packet, 3.25);
     await Promise.resolve();
   }
-  assert.deepEqual(types, [true, false, false]);
+  assert.deepEqual(types, [{bytes: 55, decryptMs: 3.25}, undefined, undefined]);
+});
+
+test("indexed costs follow the decoded frame when the intermediate frame is dropped", async () => {
+  const stats = new Diagnostics();
+  const seen: Array<{ bytes: number; decryptMs: number } | undefined> = [];
+  const counts: string[] = [];
+  stats.decoded = (...args) => { seen.push(args[6]); };
+  stats.count = key => { counts.push(key); };
+  const decoder = new ScreenDecoder(() => {}, async () => ({} as ImageBitmap), undefined, stats);
+  for (const seq of [1, 2, 3]) {
+    const packet = new Uint8Array(64 + seq);
+    packet.set([16, 0, 1, 1, 7, 137, 4, 61, 0, 0, 0, seq]);
+    packet[12 + 25] = 3;
+    decoder.push(packet, seq * 2);
+  }
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(counts, ["skipped"]);
+  assert.deepEqual(seen, [{bytes: 65, decryptMs: 2}, {bytes: 67, decryptMs: 6}]);
 });
 
 test("Retina backing stores match motion or still source and preserve black bars", () => {

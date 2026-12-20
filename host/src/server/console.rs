@@ -181,6 +181,8 @@ struct HostConsoleStatusResponse {
     ticket_expires_at_sec: u64,
     permissions: PermissionStatus,
     screen_subscribers: usize,
+    #[cfg(windows)]
+    screen_motion: crate::screen_stream::MotionStats,
     files_dir: String,
     files: Vec<SharedFileEntry>,
     nics: Vec<HostNicOption>,
@@ -268,6 +270,8 @@ async fn build_host_status_payload(
         ticket_expires_at_sec: ticket.expires_at_sec,
         permissions: check_input_permissions(),
         screen_subscribers: state.screen.subscriber_count(),
+        #[cfg(windows)]
+        screen_motion: state.screen.motion_stats(),
         files_dir,
         files,
         nics,

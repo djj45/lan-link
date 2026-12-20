@@ -2,26 +2,102 @@
 //! This deliberately quantizes colours during movement only. Never use a
 //! palette frame as a source for local updates or as the final RGB refresh.
 const SLOTS: usize = 1 << 15;
-const MAX_COLOURS: usize = 6144;
+// An icon may occupy thousands of bins but only a small part of the image.
+const COMMON_BINS: usize = 6144;
+// Five-bit bins can split nearly identical shades across an 8-level
+// boundary. Do not spend extra entries on such noise in small surfaces.
+const CLOSE_RGB_SQUARED: u32 = 5 * 5;
 
-// Avoid a second encoding attempt on busy photographs, video and gradients.
-// Count runs of varying colour in both directions, ignoring undefined alpha.
-pub(super) fn looks_like_text(pixels: &[[u8; 4]], width: usize) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Skip {
+    Invalid,
+    Backoff,
+    Texture,
+    Colours,
+    CommonError,
+    MeanError,
+    Oversize,
+    Encoder,
+}
+
+// Local aggregate counters for the authenticated loopback console. They count
+// encoder decisions, not transmissions (a newer frame may win the race).
+#[derive(Clone, Copy, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MotionStats {
+    indexed: u64,
+    indexed_bytes: u64,
+    texture: u64,
+    colours: u64,
+    common_error: u64,
+    mean_error: u64,
+    oversize: u64,
+    backoff: u64,
+    failed: u64,
+}
+
+impl MotionStats {
+    pub(super) fn record(&mut self, result: Result<(), Skip>, bytes: usize) {
+        match result {
+            Ok(()) => {
+                self.indexed += 1;
+                self.indexed_bytes += bytes as u64;
+            }
+            Err(Skip::Texture) => self.texture += 1,
+            Err(Skip::Colours) => self.colours += 1,
+            Err(Skip::CommonError) => self.common_error += 1,
+            Err(Skip::MeanError) => self.mean_error += 1,
+            Err(Skip::Oversize) => self.oversize += 1,
+            Err(Skip::Backoff) => self.backoff += 1,
+            Err(Skip::Invalid | Skip::Encoder) => self.failed += 1,
+        }
+    }
+}
+
+// During motion, treat small variations in shadows and composited chrome
+// as one surface. The palette itself always sees the original RGB values.
+// A zero tolerance keeps the still encoder's exact-match filter selection.
+pub(super) fn looks_like_text<const TOLERANCE: u8>(pixels: &[[u8; 4]], width: usize) -> bool {
+    let different = |a: &[u8; 4], b: &[u8; 4]| {
+        if TOLERANCE == 0 {
+            a[..3] != b[..3]
+        } else {
+            a[0].abs_diff(b[0])
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]))
+                > TOLERANCE
+        }
+    };
     let mut dense = 0;
-    let mut different = 0;
+    let mut changes = 0;
+    let mut ramps = 0;
     let mut count = 0;
+    let span = 16 * width;
     for start in (0..pixels.len().saturating_sub(width + 16)).step_by(97) {
         let mut dx = 0;
         let mut dy = 0;
         for i in start..start + 16 {
-            dx += usize::from(pixels[i][..3] != pixels[i + 1][..3]);
-            dy += usize::from(pixels[i][..3] != pixels[i + width][..3]);
+            dx += usize::from(different(&pixels[i], &pixels[i + 1]));
+            dy += usize::from(different(&pixels[i], &pixels[i + width]));
+        }
+        // A large smooth gradient can have no individual edges, yet would
+        // show bands when quantized. Check the span of quiet runs as well.
+        let other = if start + span < pixels.len() {
+            start + span
+        } else {
+            start.saturating_sub(span)
+        };
+        if TOLERANCE != 0
+            && ((dx == 0 && different(&pixels[start], &pixels[start + 16]))
+                || (dy == 0 && different(&pixels[start], &pixels[other])))
+        {
+            ramps += 1;
         }
         dense += usize::from(dx >= 15 && dy >= 15);
-        different += dx;
+        changes += dx;
         count += 1;
     }
-    dense * 100 < count && different < 3 * count
+    dense * 100 < count && changes < 3 * count && ramps * 2 < count
 }
 
 fn key(p: &[u8; 4]) -> usize {
@@ -41,7 +117,7 @@ struct Colour {
     error: u32,
 }
 
-fn palette(pixels: &[[u8; 4]], map: &mut [u8]) -> Option<Vec<u8>> {
+fn palette(pixels: &[[u8; 4]], map: &mut [u8]) -> Result<Vec<u8>, Skip> {
     // Bin by the five high bits of each channel, retaining the full RGB
     // average. At most 4096² pixels contribute to any one channel sum.
     let mut bins = vec![Bin::default(); SLOTS];
@@ -59,9 +135,6 @@ fn palette(pixels: &[[u8; 4]], map: &mut [u8]) -> Option<Vec<u8>> {
         if bin.count == 0 {
             continue;
         }
-        if colours.len() >= MAX_COLOURS {
-            return None;
-        }
         colours.push(Colour {
             slot,
             count: bin.count,
@@ -71,20 +144,35 @@ fn palette(pixels: &[[u8; 4]], map: &mut [u8]) -> Option<Vec<u8>> {
     }
     // A stable tie break keeps the palette independent of scroll direction.
     colours.sort_unstable_by_key(|c| (std::cmp::Reverse(c.count), c.slot));
+    // Keep the work bounded by the 15-bit histogram. Judge the tail by
+    // coverage rather than vetoing a desktop for a few colourful icons.
+    if colours.len() > COMMON_BINS
+        && colours[COMMON_BINS..]
+            .iter()
+            .map(|c| c.count as usize)
+            .sum::<usize>()
+            > pixels.len() / 200
+    {
+        return Err(Skip::Colours);
+    }
     let mut entries = Vec::with_capacity(256 * 3);
     if colours.len() <= 256 {
         for (i, c) in colours.iter().enumerate() {
             map[c.slot] = i as u8;
             entries.extend_from_slice(&c.rgb);
         }
-        return Some(entries);
+        return Ok(entries);
     }
 
     // Reserve common background and ink colours first. Spend remaining
     // entries on the largest weighted errors, including small coloured icons.
     let mut next = colours[0].rgb;
     for i in 0..256 {
-        if i < 20 && colours[i].count as usize >= pixels.len() / 2000 {
+        if i < 20
+            && colours[i].count as usize >= pixels.len() / 2000
+            && (colours[i].error > CLOSE_RGB_SQUARED
+                || colours[i].count as usize >= pixels.len() / 32)
+        {
             next = colours[i].rgb;
         }
         let center = next;
@@ -98,7 +186,14 @@ fn palette(pixels: &[[u8; 4]], map: &mut [u8]) -> Option<Vec<u8>> {
                 map[c.slot] = i as u8;
                 c.error = error;
             }
-            let priority = c.error * (40 + c.count.min(256));
+            // Account for repeated antialiasing shades on Retina-sized
+            // surfaces before spending the remaining slots on icon outliers.
+            let weight = if c.error > CLOSE_RGB_SQUARED {
+                c.count.min(1024)
+            } else {
+                0
+            };
+            let priority = c.error * (40 + weight);
             if priority > score {
                 next = c.rgb;
                 score = priority;
@@ -109,21 +204,32 @@ fn palette(pixels: &[[u8; 4]], map: &mut [u8]) -> Option<Vec<u8>> {
         }
     }
 
-    // Reject a poor fit even if most of the picture is one flat colour.
+    validate_error(&colours, pixels.len())?;
+    Ok(entries)
+}
+
+fn validate_error(colours: &[Colour], total: usize) -> Result<(), Skip> {
+    // Protect common colours individually. All colours, including the rare
+    // ones, still contribute to the same area-weighted error budget.
+    let common = total.div_ceil(4096);
     let mut sum = 0;
     for c in colours {
-        if c.error > 36 * 36 {
-            return None;
+        if c.count as usize >= common && c.error > 36 * 36 {
+            return Err(Skip::CommonError);
         }
         sum += u64::from(c.error) * u64::from(c.count);
     }
-    (sum <= 9 * pixels.len() as u64).then_some(entries)
+    if sum > 9 * total as u64 {
+        return Err(Skip::MeanError);
+    }
+    Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct MotionPng {
     indices: Vec<u8>,
     retry_in: u8,
+    retry_size: (u16, u16),
 }
 
 impl MotionPng {
@@ -132,21 +238,22 @@ impl MotionPng {
         pixels: &[u8],
         size: (u16, u16),
         out: &mut Vec<u8>,
-    ) -> Option<()> {
+    ) -> Result<(), Skip> {
         let (w, h) = (usize::from(size.0), usize::from(size.1));
         if !(320..=4096).contains(&w) || !(240..=4096).contains(&h) || pixels.len() != w * h * 4 {
-            return None;
+            return Err(Skip::Invalid);
         }
-        if self.retry_in != 0 {
+        if self.retry_in != 0 && self.retry_size == size {
             self.retry_in -= 1;
-            return None;
+            return Err(Skip::Backoff);
         }
         let pixels = pixels.as_chunks::<4>().0;
-        if !looks_like_text(pixels, w) {
-            return None;
+        if !looks_like_text::<3>(pixels, w) {
+            return Err(Skip::Texture);
         }
         // If an unusual scene defeats the cheap probe, avoid paying for
         // two codecs on every frame. The JPEG path is always available.
+        self.retry_size = size;
         self.retry_in = 12;
         let mut map = vec![0; SLOTS];
         let entries = palette(pixels, &mut map)?;
@@ -160,14 +267,16 @@ impl MotionPng {
         encoder.set_palette(entries);
         encoder.set_deflate_compression(png::DeflateCompression::Level(2));
         encoder.set_filter(png::Filter::NoFilter);
-        let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&self.indices).ok()?;
-        writer.finish().ok()?;
+        let mut writer = encoder.write_header().map_err(|_| Skip::Encoder)?;
+        writer
+            .write_image_data(&self.indices)
+            .map_err(|_| Skip::Encoder)?;
+        writer.finish().map_err(|_| Skip::Encoder)?;
         if out.len() > (w * h / 6).clamp(96 * 1024, 768 * 1024) {
-            return None;
+            return Err(Skip::Oversize);
         }
         self.retry_in = 0;
-        Some(())
+        Ok(())
     }
 }
 
@@ -252,16 +361,162 @@ mod tests {
     }
 
     #[test]
+    fn faint_window_chrome_is_not_dense_texture_or_a_visible_ramp() {
+        let mut bgra = vec![255; 640 * 360 * 4];
+        for (i, p) in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .take(640 * 60)
+            .enumerate()
+        {
+            let tone = ((i + i / 640) % 4) as u8;
+            *p = [235 + tone, 224 + tone, 230 - tone, i as u8];
+        }
+        let mut out = Vec::new();
+        let mut codec = MotionPng::default();
+        codec.encode(&bgra, (640, 360), &mut out).unwrap();
+        let rgb = decode(&out);
+        assert_eq!(rgb.len(), 640 * 360 * 3);
+        for (p, q) in bgra.as_chunks::<4>().0.iter().zip(rgb.as_chunks::<3>().0) {
+            for i in 0..3 {
+                assert!(p[i].abs_diff(q[2 - i]) <= 3);
+            }
+        }
+        assert!(!looks_like_text::<0>(bgra.as_chunks::<4>().0, 640));
+        assert!(looks_like_text::<3>(bgra.as_chunks::<4>().0, 640));
+        let mut busy = vec![[200, 200, 224, 0]; 640 * 360];
+        for (i, p) in busy.iter_mut().enumerate() {
+            p[1] += 4 * ((i + i / 640) % 2) as u8;
+        }
+        assert!(!looks_like_text::<3>(&busy, 640));
+        for (i, p) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [160, 160, (i / 640 / 2) as u8, 255];
+        }
+        assert_eq!(
+            codec.encode(&bgra, (640, 360), &mut out),
+            Err(Skip::Texture)
+        );
+    }
+
+    #[test]
+    fn rare_outliers_count_toward_error_without_vetoing_an_entire_page() {
+        let bin = |count, error| Colour {
+            slot: 0,
+            rgb: [0; 3],
+            count,
+            error,
+        };
+        let check = |n, error| validate_error(&[bin(n, error), bin(409_600 - n, 0)], 409_600);
+        assert_eq!(check(99, 37 * 37), Ok(()));
+        assert_eq!(check(100, 37 * 37), Err(Skip::CommonError));
+        assert_eq!(check(100, 36 * 36), Ok(()));
+        assert_eq!(check(99, 200 * 200), Err(Skip::MeanError));
+        assert_eq!(check(409_600, 10), Err(Skip::MeanError));
+    }
+
+    fn swatch(i: usize) -> [u8; 4] {
+        [
+            ((i & 31) * 8) as u8,
+            (((i >> 5) & 31) * 8) as u8,
+            (((i >> 10) & 31) * 8) as u8,
+            255,
+        ]
+    }
+
+    #[test]
+    fn repeated_edge_shades_get_slots_before_isolated_icon_colours() {
+        // Each shade occurs in fewer than 1/1000 of the frame's pixels.
+        // Saturating the priority at 256 copies made these shades lose
+        // too many slots to the 5000 single-pixel colours (mean error > 11).
+        let mut cells = vec![[255; 4]; 1920 * 1080];
+        let (ink, background) = cells.split_at_mut(192 * 1250);
+        for (i, shade) in ink.as_chunks_mut::<1250>().0.iter_mut().enumerate() {
+            let v = (i % 32 * 8) as u8;
+            let delta = (i / 32 * 8) as u8;
+            shade.fill([v, v.saturating_add(delta), v.saturating_sub(delta), 255]);
+        }
+        for (i, p) in background.iter_mut().take(5000).enumerate() {
+            *p = swatch((i * 7919) % SLOTS);
+        }
+        let mut map = vec![0; SLOTS];
+        let colours = palette(&cells, &mut map).unwrap();
+        assert!(colours.len() <= 256 * 3);
+        for shade in cells.iter().take(192 * 1250).step_by(1250) {
+            let start = usize::from(map[key(shade)]) * 3;
+            for ch in 0..3 {
+                assert!(shade[ch].abs_diff(colours[start + 2 - ch]) <= 10);
+            }
+        }
+    }
+
+    #[test]
+    fn colour_coverage_and_backoff_distinguish_toolbar_icons_from_a_busy_image() {
+        let mut pixels = vec![255; 1920 * 1080 * 4];
+        let mut out = Vec::new();
+        let mut codec = MotionPng::default();
+        // Distribute a small set of multicoloured icons across an otherwise
+        // flat desktop. A pure bin count formerly rejected this image.
+        for (i, p) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .take(7_000)
+            .enumerate()
+        {
+            *p = swatch((i * 7919) % SLOTS);
+        }
+        codec.encode(&pixels, (1920, 1080), &mut out).unwrap();
+        assert_eq!(out[25], png::ColorType::Indexed as u8);
+        // The same colours covering the desktop must still fall back early.
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = swatch(i / 200);
+        }
+        assert_eq!(
+            codec.encode(&pixels, (1920, 1080), &mut out),
+            Err(Skip::Colours)
+        );
+        assert_eq!(
+            codec.encode(&pixels, (1920, 1080), &mut out),
+            Err(Skip::Backoff)
+        );
+        let clean = vec![255; 640 * 360 * 4];
+        codec.encode(&clean, (640, 360), &mut out).unwrap();
+        pixels.fill(255);
+        codec.encode(&pixels, (1920, 1080), &mut out).unwrap();
+    }
+
+    #[test]
+    fn local_stats_count_each_decision_once_and_exclude_fallback_bytes() {
+        let mut stats = MotionStats::default();
+        stats.record(Ok(()), 1777);
+        stats.record(Err(Skip::Texture), 999);
+        stats.record(Err(Skip::MeanError), 777);
+        stats.record(Err(Skip::Backoff), 555);
+        stats.record(Err(Skip::Oversize), 3_000_000);
+        assert_eq!((stats.indexed, stats.indexed_bytes), (1, 1777));
+        assert_eq!(
+            (
+                stats.texture,
+                stats.mean_error,
+                stats.backoff,
+                stats.oversize
+            ),
+            (1, 1, 1, 1)
+        );
+    }
+
+    #[test]
     fn gradients_photographic_regions_and_bad_dimensions_fall_back() {
         let mut codec = MotionPng::default();
         let mut out = Vec::new();
         let mut src = vec![255; 640 * 360 * 4];
-        assert!(codec.encode(&src[..40], (640, 360), &mut out).is_none());
-        assert!(codec.encode(&[], (0, 0), &mut out).is_none());
+        assert!(codec.encode(&src[..40], (640, 360), &mut out).is_err());
+        assert!(codec.encode(&[], (0, 0), &mut out).is_err());
         for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i % 640 / 3) as u8;
         }
-        assert!(codec.encode(&src, (640, 360), &mut out).is_none());
+        assert!(codec.encode(&src, (640, 360), &mut out).is_err());
         src.fill(255);
         for (i, px) in src
             .as_chunks_mut::<4>()
@@ -272,6 +527,6 @@ mod tests {
         {
             px[0] = i.wrapping_mul(79) as u8;
         }
-        assert!(codec.encode(&src, (640, 360), &mut out).is_none());
+        assert!(codec.encode(&src, (640, 360), &mut out).is_err());
     }
 }

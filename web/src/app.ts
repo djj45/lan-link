@@ -447,7 +447,7 @@ class LanControlApp {
       if (kind === WS_KIND_BINARY) {
         if (this.activePanelId === "screen" && !document.hidden && session.access === "control") {
           this.diagnostics.receive(payload.byteLength, decryptMs);
-          this.screenDecoder.push(payload);
+          this.screenDecoder.push(payload, decryptMs);
         }
       } else if (kind === WS_KIND_TEXT) {
         this.onDecryptedTextFrame(utf8Decode(payload), session);

@@ -6,7 +6,7 @@
 //! travel to WebSocket tasks.
 pub(super) mod detail;
 mod dxgi;
-mod motion_png;
+pub(super) mod motion_png;
 mod region;
 
 use std::{
@@ -180,7 +180,7 @@ fn encode_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>, text_crop: boo
     encoder.set_depth(png::BitDepth::Eight);
     if text_crop
         || (pixels.len() > 2_000_000 * 4
-            && motion_png::looks_like_text(pixels.as_chunks::<4>().0, w.into()))
+            && motion_png::looks_like_text::<0>(pixels.as_chunks::<4>().0, w.into()))
     {
         // Repeated glyphs and solid fills compress well across rows. Sub
         // filtering breaks those matches and makes text scrolls much larger.
@@ -725,7 +725,12 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
         let encoded = if layout.is_some() {
             Some(())
         } else if job.encoding == Encoding::TextMotion {
-            motion.encode(&job.pixels, job.size, &mut encoded_buf)
+            let result = motion.encode(&job.pixels, job.size, &mut encoded_buf);
+            ctx.motion_stats
+                .lock()
+                .expect("motion stats lock")
+                .record(result, encoded_buf.len());
+            result.ok()
         } else if job.encoding.lossless() {
             encode_still_png(&job.pixels, job.size, &mut encoded_buf)
         } else {

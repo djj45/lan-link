@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::motion_png::MotionStats;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -420,6 +422,8 @@ mod macos_ffi {
 
 #[cfg(any(target_os = "macos", windows))]
 struct SharedCaptureContext {
+    #[cfg(windows)]
+    motion_stats: Arc<Mutex<MotionStats>>,
     watch_tx: watch::Sender<Option<Arc<ScreenFrame>>>,
     active_rect: Arc<Mutex<Option<LogicalDisplayRect>>>,
     seq: AtomicU32,
@@ -547,6 +551,8 @@ struct ManagerState {
 }
 
 pub struct ScreenStreamManager {
+    #[cfg(windows)]
+    motion_stats: Arc<Mutex<MotionStats>>,
     watch_tx: watch::Sender<Option<Arc<ScreenFrame>>>,
     watch_rx: watch::Receiver<Option<Arc<ScreenFrame>>>,
     active_rect: Arc<Mutex<Option<LogicalDisplayRect>>>,
@@ -559,6 +565,8 @@ impl ScreenStreamManager {
     pub fn new(active_rect: Arc<Mutex<Option<LogicalDisplayRect>>>) -> Self {
         let (watch_tx, watch_rx) = watch::channel(None);
         Self {
+            #[cfg(windows)]
+            motion_stats: Arc::default(),
             watch_tx,
             watch_rx,
             active_rect,
@@ -727,6 +735,11 @@ impl ScreenStreamManager {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn motion_stats(&self) -> MotionStats {
+        *self.motion_stats.lock().expect("motion stats lock")
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.state
             .lock()
@@ -847,6 +860,7 @@ impl ScreenStreamManager {
         #[cfg(windows)]
         {
             let context = SharedCaptureContext {
+                motion_stats: self.motion_stats.clone(),
                 watch_tx: self.watch_tx.clone(),
                 active_rect: self.active_rect.clone(),
                 seq: AtomicU32::new(0),

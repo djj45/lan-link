@@ -76,6 +76,7 @@ async function run() {
       assert.ok(samples.every(s => s.quality === "native" && s.sizeChanges === 0 &&
         s.wasm === (fallback ? "baseline" : "simd") && s.frameThread === (fallback ? "page" : "worker") &&
         s.frameQueue === (fallback ? "latest" : "pipeline") && s.indexedFrames === 0 &&
+        s.indexedBytes === 0 && s.indexedDecryptMs === 0 && s.indexedDecodeMs === 0 &&
         s.decodeThread === (fallback ? "page" : "worker")));
       assert.equal(log.samples.reduce((sum,s) => sum+s.errors,0), 1);
       await page.locator("#diag-send").click();

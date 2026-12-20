@@ -779,7 +779,7 @@ export function renderScreenHelp(platform: string): void {
 export class ScreenDecoder {
   private version = 0;
   private busy = false;
-  private queued: Uint8Array | null = null;
+  private queued: { bytes: Uint8Array; decryptMs: number } | null = null;
   private readonly draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void;
   private readonly decode: (frame: DecodedScreenFrame) => Promise<ImageBitmap>;
   private readonly onAck?: (seq: number, decoded: boolean) => void;
@@ -803,9 +803,9 @@ export class ScreenDecoder {
     this.queued = null;
   }
 
-  push(bytes: Uint8Array): void {
+  push(bytes: Uint8Array, decryptMs = 0): void {
     if (this.queued) this.stats?.count("skipped");
-    this.queued = bytes;
+    this.queued = { bytes, decryptMs };
     if (!this.busy) void this.process();
   }
 
@@ -813,7 +813,7 @@ export class ScreenDecoder {
     this.busy = true;
     while (this.queued) {
       const version = this.version;
-      const bytes = this.queued;
+      const { bytes, decryptMs } = this.queued;
       this.queued = null;
       const frame = decodeScreenFrame(bytes);
       if (!frame) {
@@ -834,7 +834,7 @@ export class ScreenDecoder {
           // palettes separately from the later full-colour idle refresh.
           const indexed = !!frame.png && !frame.detail && !frame.region && frame.jpegBytes[25] === 3;
           this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start,
-            !!frame.region, !!frame.detail, indexed);
+            !!frame.region, !!frame.detail, indexed ? { bytes: bytes.byteLength, decryptMs } : undefined);
         } else bitmap.close();
       } catch {
         if (version === this.version) this.stats?.count("errors");

@@ -233,6 +233,13 @@ async fn console_get_without_origin_and_same_origin_refresh_work_and_token_expir
         assert_eq!(r.status(), 200);
         let val: serde_json::Value =
             serde_json::from_slice(&to_bytes(r.into_body(), 1_000_000).await.unwrap()).unwrap();
+        #[cfg(windows)]
+        if path.ends_with("status") {
+            let counters = val["screenMotion"].as_object().unwrap();
+            assert!(counters.contains_key("indexed"));
+            assert!(counters.contains_key("meanError"));
+            assert!(counters.values().all(|v| v.as_u64() == Some(0)));
+        }
         codes.push(val["ticketCode"].as_str().unwrap().to_owned());
     }
     assert_ne!(codes[0], codes[1]);

@@ -48,7 +48,8 @@ interface ViewState {
 
 function counters() {
   return {
-    frames: 0, bytes: 0, png: 0, indexedFrames: 0, regions: 0, detailFrames: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
+    indexedFrames: 0, indexedBytes: 0, indexedDecryptMs: 0, indexedDecodeMs: 0,
+    frames: 0, bytes: 0, png: 0, regions: 0, detailFrames: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
     decryptMs: 0, maxDecryptMs: 0, decodeMs: 0, maxDecodeMs: 0, paintMs: 0, maxPaintMs: 0, maxGapMs: 0,
     pinch: 0, hover: 0, absolute: 0, bottomEdge: 0, touch: 0, cancel: 0, drag: 0, scroll: 0,
   };
@@ -117,9 +118,17 @@ export class Diagnostics {
     this.lastFrame = now;
   }
 
-  decoded(width: number, height: number, png: boolean, ms: number, region = false, detail = false, indexed = false): void {
+  decoded(width: number, height: number, png: boolean, ms: number, region = false, detail = false,
+    indexed?: { bytes: number; decryptMs: number }): void {
     if (this.paused) return;
-    if (indexed) this.stats.indexedFrames++;
+    // Attribute all indexed costs to the same decoded frame, even if a
+    // sample boundary or a newer arrival fell between receive and decode.
+    if (indexed) {
+      this.stats.indexedFrames++;
+      this.stats.indexedBytes += indexed.bytes;
+      this.stats.indexedDecryptMs += indexed.decryptMs;
+      this.stats.indexedDecodeMs += ms;
+    }
     if (region) this.stats.regions++;
     if (detail) this.stats.detailFrames++;
     if (this.frameSize[0] && (width !== this.frameSize[0] || height !== this.frameSize[1])) this.stats.sizeChanges++;
