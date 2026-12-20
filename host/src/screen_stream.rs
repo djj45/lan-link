@@ -120,6 +120,39 @@ impl ScreenQualityPreset {
     }
 }
 
+/// Bounds of the visible image, in ten-thousandths of the full desktop.
+/// A detail request is optional, bounded, and never changes input coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailWindow([u16; 4]);
+
+impl DetailWindow {
+    fn parse(value: &str) -> Option<Self> {
+        if value.len() > 23 {
+            return None;
+        }
+        let mut parts = value.split(',');
+        let mut bounds = [0; 4];
+        for edge in &mut bounds {
+            let part = parts.next()?;
+            if !part.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            *edge = part.parse().ok()?;
+        }
+        let [x0, y0, x1, y1] = bounds;
+        if parts.next().is_some()
+            || x1 > 10000
+            || y1 > 10000
+            || x1 <= x0
+            || y1 <= y0
+            || u32::from(x1 - x0) * u32::from(y1 - y0) > 42_000_000
+        {
+            return None;
+        }
+        Some(Self(bounds))
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopStream {
     #[default]
@@ -127,6 +160,7 @@ pub enum DesktopStream {
     LocalCursor,
     Text,
     Regions,
+    Detail(DetailWindow),
     Adaptive,
 }
 
@@ -160,6 +194,10 @@ impl ScreenStreamConfig {
             .map(|s| ScreenQualityPreset::from_name(s))
             .unwrap_or(ScreenQualityPreset::Native);
         let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
+        let detail = args
+            .get("detail")
+            .and_then(|v| DetailWindow::parse(v))
+            .filter(|_| flow_ack);
         let desktop = if !args.get("cursor").is_some_and(|v| v == "local") {
             DesktopStream::Shared
         } else if preset != ScreenQualityPreset::Native
@@ -168,6 +206,8 @@ impl ScreenStreamConfig {
             DesktopStream::LocalCursor
         } else if args.get("motion").is_some_and(|v| v == "1080") {
             DesktopStream::Adaptive
+        } else if let Some(window) = detail {
+            DesktopStream::Detail(window)
         } else if flow_ack && args.get("regions").is_some_and(|v| v == "png") {
             DesktopStream::Regions
         } else {
@@ -183,11 +223,13 @@ impl ScreenStreamConfig {
             .filter(|&v| (240..=4096).contains(&v));
         let stretch = args.get("fit").is_some_and(|v| v == "stretch");
         let viewport = match (vw, vh) {
-            (Some(width), Some(height)) => Some(TargetViewport {
-                width,
-                height,
-                stretch,
-            }),
+            (Some(width), Some(height)) if !matches!(desktop, DesktopStream::Detail(_)) => {
+                Some(TargetViewport {
+                    width,
+                    height,
+                    stretch,
+                })
+            }
             _ => None,
         };
         (
@@ -239,15 +281,42 @@ impl ScreenFrame {
         logical_rect: LogicalDisplayRect,
         jpeg_bytes: &[u8],
     ) -> Self {
-        let mut wire_bytes = Vec::with_capacity(SCREEN_FRAME_HEADER_LEN + jpeg_bytes.len());
+        Self::encode_image(
+            seq,
+            (display_index, display_count),
+            (pixel_width, pixel_height),
+            logical_rect,
+            jpeg_bytes,
+            None,
+        )
+    }
+
+    fn encode_image(
+        seq: u32,
+        (display_index, display_count): (u8, u8),
+        (pixel_width, pixel_height): (u16, u16),
+        logical_rect: LogicalDisplayRect,
+        image: &[u8],
+        detail: Option<[u16; 6]>,
+    ) -> Self {
+        let extra = if detail.is_some() { 12 } else { 0 };
+        let mut wire_bytes = Vec::with_capacity(SCREEN_FRAME_HEADER_LEN + extra + image.len());
         wire_bytes.push(SCREEN_FRAME_OPCODE);
         wire_bytes.push(display_index);
         wire_bytes.push(display_count.max(1));
-        wire_bytes.push(u8::from(jpeg_bytes.starts_with(b"\x89PNG\r\n\x1a\n")));
+        let format = u8::from(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+        wire_bytes.push(format | if detail.is_some() { 4 } else { 0 });
         wire_bytes.extend_from_slice(&pixel_width.to_be_bytes());
         wire_bytes.extend_from_slice(&pixel_height.to_be_bytes());
         wire_bytes.extend_from_slice(&seq.to_be_bytes());
-        wire_bytes.extend_from_slice(jpeg_bytes);
+        // Cropped frames keep the original dimensions for input coordinates.
+        // The independently decodable image holds both the crop and the overview.
+        if let Some(layout) = detail {
+            for value in layout {
+                wire_bytes.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        wire_bytes.extend_from_slice(image);
 
         Self {
             seq,
@@ -259,6 +328,10 @@ impl ScreenFrame {
             wire_bytes,
             region: None,
         }
+    }
+
+    pub(crate) fn is_detail(&self) -> bool {
+        self.wire_bytes[3] & 4 != 0
     }
 
     pub(crate) fn with_region(&mut self, base: u32, rect: [u16; 4], png: &[u8]) {
@@ -666,6 +739,33 @@ impl ScreenStreamManager {
         self.inject_test_update(jpeg_bytes, width, height, None);
     }
 
+    #[cfg(windows)]
+    #[doc(hidden)]
+    pub fn inject_test_desktop(&self, full: &[u8], bgra: &[u8], width: u16, height: u16) {
+        assert!(self.test_mode);
+        let desktop = self
+            .state
+            .lock()
+            .expect("screen manager lock")
+            .config
+            .desktop;
+        if let DesktopStream::Detail(window) = desktop {
+            let mut encoded = Vec::new();
+            let layout = windows::detail::encode(
+                bgra,
+                (width, height),
+                window,
+                false,
+                &mut Vec::new(),
+                &mut encoded,
+            )
+            .expect("valid synthetic desktop");
+            self.inject_test_image(&encoded, width, height, None, Some(layout));
+        } else {
+            self.inject_test_frame(full, width, height);
+        }
+    }
+
     #[doc(hidden)]
     pub fn inject_test_update(
         &self,
@@ -673,6 +773,17 @@ impl ScreenStreamManager {
         width: u16,
         height: u16,
         region: Option<([u16; 4], &[u8])>,
+    ) {
+        self.inject_test_image(image, width, height, region, None);
+    }
+
+    fn inject_test_image(
+        &self,
+        image: &[u8],
+        width: u16,
+        height: u16,
+        region: Option<([u16; 4], &[u8])>,
+        detail: Option<[u16; 6]>,
     ) {
         assert!(self.test_mode);
         let seq = self
@@ -688,7 +799,8 @@ impl ScreenStreamManager {
         if let Ok(mut guard) = self.active_rect.lock() {
             *guard = Some(rect);
         }
-        let mut frame = ScreenFrame::encode_new(seq, 0, 1, width, height, rect, image);
+        let mut frame =
+            ScreenFrame::encode_image(seq, (0, 1), (width, height), rect, image, detail);
         if let Some((rect, png)) = region {
             frame.with_region(seq.wrapping_sub(1), rect, png);
         }
@@ -759,6 +871,96 @@ impl ScreenStreamManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detail_args() -> BTreeMap<String, String> {
+        [
+            ("preset", "native"),
+            ("cursor", "local"),
+            ("flow", "ack"),
+            ("still", "png"),
+            ("regions", "png"),
+            ("detail", "3750,3606,6250,6394"),
+            ("vw", "2880"),
+            ("vh", "1806"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn detail_requires_a_valid_small_native_desktop_view_and_acknowledgements() {
+        let (config, viewport, ack) = ScreenStreamConfig::from_subscribe_args(&detail_args());
+        assert_eq!(
+            config.desktop,
+            DesktopStream::Detail(DetailWindow([3750, 3606, 6250, 6394]))
+        );
+        assert!(ack && viewport.is_none());
+        for bad in [
+            "",
+            "0,0,10000,10000",
+            "1,1,1,1",
+            "5,1,3,2",
+            "0,20,40,2",
+            "0,0,10001,1",
+            "-1,0,10,20",
+            "0,0,1,1,2",
+            "0,0,1",
+            "0,1,,3",
+            "0,0,100,99999999999999999999",
+        ] {
+            let mut args = detail_args();
+            args.insert("detail".to_owned(), bad.to_owned());
+            let (cfg, vp, _) = ScreenStreamConfig::from_subscribe_args(&args);
+            assert_eq!(cfg.desktop, DesktopStream::Regions, "{bad}");
+            assert_eq!(vp.unwrap().width, 2880);
+        }
+        for (name, value) in [
+            ("flow", ""),
+            ("cursor", ""),
+            ("still", ""),
+            ("preset", "hd"),
+            ("motion", "1080"),
+        ] {
+            let mut args = detail_args();
+            args.insert(name.to_owned(), value.to_owned());
+            let (cfg, _, _) = ScreenStreamConfig::from_subscribe_args(&args);
+            assert!(!matches!(cfg.desktop, DesktopStream::Detail(_)));
+        }
+    }
+
+    #[test]
+    fn sharing_never_crops_another_viewer_and_restores_the_latest_window() {
+        let (zoom, _, _) = ScreenStreamConfig::from_subscribe_args(&detail_args());
+        for desktop in [
+            DesktopStream::Shared,
+            DesktopStream::Text,
+            DesktopStream::Regions,
+            zoom.desktop,
+        ] {
+            let mgr = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
+            let (first, _) = mgr.subscribe_viewer(zoom, None);
+            let (other, _) = mgr.subscribe_viewer(
+                ScreenStreamConfig {
+                    desktop,
+                    ..Default::default()
+                },
+                None,
+            );
+            let moved = ScreenStreamConfig {
+                desktop: DesktopStream::Detail(DetailWindow([0, 0, 2000, 3000])),
+                ..zoom
+            };
+            mgr.update_viewer(Some(first), moved, None);
+            assert!(!matches!(
+                mgr.state.lock().unwrap().config.desktop,
+                DesktopStream::Detail(_)
+            ));
+            mgr.remove_viewer(Some(other));
+            assert_eq!(mgr.state.lock().unwrap().config, moved);
+            mgr.remove_viewer(Some(first));
+        }
+    }
 
     #[test]
     fn compatible_desktops_share_retina_bounds_and_keep_local_cursors() {

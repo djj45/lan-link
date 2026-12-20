@@ -4,6 +4,7 @@
 //! when DXGI is unavailable (e.g. RDP or rotated/unsupported mode).
 //! All D3D11/DXGI/GDI handles stay on the capture thread; only owned JPEG bytes
 //! travel to WebSocket tasks.
+pub(super) mod detail;
 mod dxgi;
 mod region;
 
@@ -23,7 +24,7 @@ use windows_sys::Win32::{
 
 use self::dxgi::{DxgiCapture, DxgiError, DxgiStep};
 use super::{
-    CapturePlan, DesktopStream, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
+    CapturePlan, DesktopStream, DetailWindow, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
     SharedCaptureContext,
 };
 use crate::windows_desktop::interactive;
@@ -141,11 +142,15 @@ fn encode_bgra_jpeg(
     encoder.encode(pixels, w, h, ColorType::Bgra).ok()
 }
 
-// Lossless text frames are opt-in and sent only when movement has stopped.
+// Full-screen lossless refreshes are opt-in and wait for movement to stop.
 // Keep photos or noisy desktops from blocking the next motion frame on Wi-Fi.
 const MAX_STILL_BYTES: usize = 3 * 1024 * 1024;
 
 fn encode_still_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>) -> Option<()> {
+    encode_png(pixels, size, out, false)
+}
+
+fn encode_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>, text_crop: bool) -> Option<()> {
     let (w, h) = size;
     if !(1..=4096).contains(&w)
         || !(1..=4096).contains(&h)
@@ -161,8 +166,15 @@ fn encode_still_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>) -> Optio
     let mut encoder = png::Encoder::new(&mut *out, w.into(), h.into());
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    encoder.set_filter(png::Filter::Sub);
+    if text_crop {
+        // Repeated glyphs and solid fills compress well across rows. Sub
+        // filtering breaks those matches and makes text scrolls much larger.
+        encoder.set_deflate_compression(png::DeflateCompression::Level(1));
+        encoder.set_filter(png::Filter::NoFilter);
+    } else {
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Sub);
+    }
     let mut writer = encoder.write_header().ok()?;
     writer.write_image_data(&rgb).ok()?;
     writer.finish().ok()?;
@@ -466,19 +478,29 @@ enum Encoding {
     Still,
     Reference,
     Local,
+    Detail(DetailWindow, bool),
 }
 
 impl Encoding {
     fn still(desktop: DesktopStream) -> Self {
         match desktop {
             DesktopStream::Regions => Self::Reference,
+            DesktopStream::Detail(window) => Self::Detail(window, true),
             DesktopStream::Text | DesktopStream::Adaptive => Self::Still,
             _ => Self::Jpeg,
         }
     }
 
+    fn motion(desktop: DesktopStream, local: bool) -> Self {
+        match desktop {
+            DesktopStream::Detail(window) => Self::Detail(window, false),
+            DesktopStream::Regions if local => Self::Local,
+            _ => Self::Jpeg,
+        }
+    }
+
     fn lossless(self) -> bool {
-        matches!(self, Self::Still | Self::Reference)
+        matches!(self, Self::Still | Self::Reference | Self::Detail(_, true))
     }
 }
 
@@ -499,6 +521,7 @@ struct PoolState {
     generation: u64,
     next_order: u64,
     last_published_order: u64,
+    detail_png: bool,
     pending: Option<EncodeJob>,
     reference: Option<(u32, Arc<Vec<u8>>)>,
     free_buffers: Vec<Vec<u8>>,
@@ -527,6 +550,7 @@ impl EncodePool {
                 generation: 1,
                 next_order: 0,
                 last_published_order: 0,
+                detail_png: false,
                 pending: None,
                 reference: None,
                 free_buffers: Vec::new(),
@@ -547,16 +571,30 @@ impl EncodePool {
         Self { shared, workers }
     }
 
+    // The idle timer may fire after a lossless text crop was already
+    // published. A pending newer job still needs its own idle refresh.
+    fn detail_is_current(&self) -> bool {
+        let state = self.shared.0.lock().expect("encode pool lock");
+        state.detail_png && state.last_published_order == state.next_order
+    }
+
     fn invalidate(&self) {
+        self.retarget(false);
+    }
+
+    fn retarget(&self, reuse_buffers: bool) {
         let (lock, _) = &*self.shared;
         let mut state = lock.lock().expect("encode pool lock");
         state.generation = state.generation.wrapping_add(1);
         state.last_published_order = 0;
+        state.detail_png = false;
         state.reference = None;
         if let Some(old) = state.pending.take() {
             state.recycle(old.pixels);
         }
-        state.free_buffers.clear();
+        if !reuse_buffers {
+            state.free_buffers.clear();
+        }
     }
 
     fn submit(
@@ -629,6 +667,7 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
     let (lock, cv) = &*shared;
     let mut encoded_buf = Vec::<u8>::with_capacity(512 * 1024);
     let mut region_buf = Vec::new();
+    let mut detail_buf = Vec::new();
     loop {
         let (job, reference) = {
             let mut state = lock.lock().expect("encode pool lock");
@@ -651,7 +690,21 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
         let update = reference.and_then(|(seq, before)| {
             region::encode(&before, &job.pixels, job.size, &mut region_buf).map(|rect| (seq, rect))
         });
-        let encoded = if job.encoding.lossless() {
+        let layout = if let Encoding::Detail(window, still) = job.encoding {
+            detail::encode(
+                &job.pixels,
+                job.size,
+                window,
+                still,
+                &mut detail_buf,
+                &mut encoded_buf,
+            )
+        } else {
+            None
+        };
+        let encoded = if layout.is_some() {
+            Some(())
+        } else if job.encoding.lossless() {
             encode_still_png(&job.pixels, job.size, &mut encoded_buf)
         } else {
             None
@@ -676,15 +729,15 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
             && interactive();
         if valid {
             state.last_published_order = job.order;
+            state.detail_png = layout.is_some() && encoded_buf.starts_with(b"\x89PNG\r\n\x1a\n");
             let seq = ctx.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-            let mut frame = ScreenFrame::encode_new(
+            let mut frame = ScreenFrame::encode_image(
                 seq,
-                job.display.0,
-                job.display.1,
-                job.size.0,
-                job.size.1,
+                job.display,
+                job.size,
                 job.logical_rect,
                 &encoded_buf,
+                layout,
             );
             if let Some((base, rect)) = update {
                 if state
@@ -831,10 +884,20 @@ impl Worker {
                     } else {
                         config.preset
                     };
+                    let mode_changed = active_desktop != config.desktop;
+                    // These modes use the same cursor-free desktop texture.
+                    // Moving the crop only changes encoding, not duplication.
+                    let native = |mode| {
+                        matches!(
+                            mode,
+                            DesktopStream::Detail(_) | DesktopStream::Text | DesktopStream::Regions
+                        )
+                    };
+                    let reuse = native(active_desktop) && native(config.desktop);
                     let rect_changed = active_rect.is_none_or(|prev| !rect_eq(prev, r))
-                        || active_desktop != config.desktop;
+                        || (mode_changed && !reuse);
                     let size_changed = active_size != Some(still_size);
-                    let preset_changed = active_preset != Some(config.preset);
+                    let preset_changed = active_preset != Some(config.preset) || mode_changed;
                     active_desktop = config.desktop;
                     if rect_changed || size_changed || preset_changed {
                         settled = false;
@@ -853,7 +916,7 @@ impl Worker {
                         active_size = Some(still_size);
                         active_preset = Some(config.preset);
                     } else if size_changed || preset_changed {
-                        pool.invalidate();
+                        pool.retarget(reuse && !size_changed);
                         gdi = None;
                         last_gdi_hash = None;
                         next_capture_at = None;
@@ -879,7 +942,7 @@ impl Worker {
                                         logical_rect,
                                         size,
                                         params,
-                                        Encoding::Jpeg,
+                                        Encoding::motion(config.desktop, false),
                                         cap.pixels(),
                                     );
                                     pending_settle_at =
@@ -968,11 +1031,7 @@ impl Worker {
                                     logical_rect,
                                     frame_size,
                                     params,
-                                    if detailed && regions {
-                                        Encoding::Local
-                                    } else {
-                                        Encoding::Jpeg
-                                    },
+                                    Encoding::motion(config.desktop, detailed),
                                     pixels,
                                 );
                                 // Hover/caret updates must stay at the settled resolution.
@@ -1016,6 +1075,10 @@ impl Worker {
                                     && cap.has_desktop()
                                 {
                                     pending_settle_at = None;
+                                    if pool.detail_is_current() {
+                                        settled = true;
+                                        continue;
+                                    }
                                     if let Ok(pixels) = cap.still_pixels(still_size) {
                                         let params = windows_jpeg_params(
                                             config.preset,
@@ -1065,6 +1128,10 @@ impl Worker {
                         if last_gdi_hash == Some(digest) {
                             if pending_settle_at.is_some_and(|at| Instant::now() >= at) {
                                 pending_settle_at = None;
+                                if pool.detail_is_current() {
+                                    settled = true;
+                                    return Some(false);
+                                }
                                 let mut full = (still_size != size)
                                     .then(|| Surface::new(still_size))
                                     .flatten();
@@ -1099,11 +1166,7 @@ impl Worker {
                             logical_rect,
                             size,
                             params,
-                            if settled && regions {
-                                Encoding::Local
-                            } else {
-                                Encoding::Jpeg
-                            },
+                            Encoding::motion(config.desktop, settled),
                             pixels,
                         );
                         pending_settle_at = lossless.then(|| Instant::now() + SETTLE_DELAY);

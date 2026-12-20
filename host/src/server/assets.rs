@@ -122,6 +122,10 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/deck.js" => Some(ASSET_DECK_JS),
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
+        "capabilities/screen_detail.js" => Some(web_asset!("assets/capabilities/screen_detail.js")),
+        "capabilities/screen_magnifier.js" => {
+            Some(web_asset!("assets/capabilities/screen_magnifier.js"))
+        }
         "capabilities/bitmap_worker.js" => Some(web_asset!("assets/capabilities/bitmap_worker.js")),
         "capabilities/screen_surface.js" => {
             Some(web_asset!("assets/capabilities/screen_surface.js"))

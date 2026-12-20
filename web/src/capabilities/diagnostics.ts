@@ -40,11 +40,12 @@ interface ViewState {
   wasm: "simd" | "baseline";
   frameThread: "worker" | "page";
   decodeThread: "worker" | "page";
+  scaling: "normal" | "sharp" | "crisp" | "smooth";
 }
 
 function counters() {
   return {
-    frames: 0, bytes: 0, png: 0, regions: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
+    frames: 0, bytes: 0, png: 0, regions: 0, detailFrames: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
     decryptMs: 0, maxDecryptMs: 0, decodeMs: 0, maxDecodeMs: 0, paintMs: 0, maxPaintMs: 0, maxGapMs: 0,
     pinch: 0, hover: 0, absolute: 0, bottomEdge: 0, touch: 0, cancel: 0, drag: 0, scroll: 0,
   };
@@ -113,9 +114,10 @@ export class Diagnostics {
     this.lastFrame = now;
   }
 
-  decoded(width: number, height: number, png: boolean, ms: number, region = false): void {
+  decoded(width: number, height: number, png: boolean, ms: number, region = false, detail = false): void {
     if (this.paused) return;
     if (region) this.stats.regions++;
+    if (detail) this.stats.detailFrames++;
     if (this.frameSize[0] && (width !== this.frameSize[0] || height !== this.frameSize[1])) this.stats.sizeChanges++;
     this.frameSize = [width, height];
     const s = this.stats;
@@ -156,6 +158,7 @@ export class Diagnostics {
     this.samples.push({
       t: this.time(), duration, state: this.connection, rttMs: this.rtt, ...layout,
       nativeKeyboard: view.nativeKeyboard, wasm: view.wasm, frameThread: view.frameThread, decodeThread: view.decodeThread,
+      scaling: view.scaling,
       screen: view.screen, quality: view.quality, mode: view.mode, zoom: Math.round(view.zoom * 100) / 100,
       stretch: view.stretch, queuedBytes: view.queuedBytes, frame: this.frameSize, ...stats,
     });

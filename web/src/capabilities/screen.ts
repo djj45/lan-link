@@ -1,3 +1,5 @@
+import { readDetail, visibleDetail, type DetailLayout } from "./screen_detail.ts";
+import { Magnifier } from "./screen_magnifier.ts";
 import { readRegion, type Region } from "./screen_surface.ts";
 import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
 import { type Diagnostics, nativeFullscreen } from "./diagnostics.ts";
@@ -44,6 +46,7 @@ export const SCREEN_QUALITY_OPTIONS: readonly ScreenQualityOption[] = [
 ] as const;
 
 export interface ScreenTargetViewport {
+  detail?: string;
   width: number;
   height: number;
   stretch: boolean;
@@ -81,6 +84,7 @@ export interface DecodedScreenFrame {
   seq: number;
   png?: boolean;
   region?: Region;
+  detail?: DetailLayout;
   jpegBytes: Uint8Array;
 }
 
@@ -97,17 +101,19 @@ export function decodeScreenFrame(bytes: Uint8Array): DecodedScreenFrame | null 
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const flags = view.getUint8(3);
-  if (flags !== 0 && flags !== 1 && flags !== 3) return null;
+  if (flags !== 0 && flags !== 1 && flags !== 3 && flags !== 4 && flags !== 5) return null;
   const width = view.getUint16(4), height = view.getUint16(6);
   const region = flags === 3 ? readRegion(view, width, height) : undefined;
-  if (region === null) return null;
+  const detail = flags & 4 ? readDetail(view, width, height) : undefined;
+  if (region === null || detail === null) return null;
   return {
     ...(flags & 1 ? { png: true } : {}),
     ...(region ? { region } : {}),
+    ...(detail ? { detail } : {}),
     displayIndex: view.getUint8(1),
     displayCount: Math.max(1, view.getUint8(2)),
     width, height, seq: view.getUint32(8),
-    jpegBytes: bytes.subarray(region ? 24 : SCREEN_FRAME_HEADER_BYTES),
+    jpegBytes: bytes.subarray(region || detail ? 24 : SCREEN_FRAME_HEADER_BYTES),
   };
 }
 
@@ -133,7 +139,9 @@ export function buildScreenSubscribeCommand(
     if (viewer.macSafari && (preset === "native" || preset === "pixel")) args.regions = "png";
     if (preset === "auto") args.motion = "1080";
   }
-  if (
+  if (viewer?.desktop && preset === "native" && targetViewport?.detail) {
+    args.detail = targetViewport.detail;
+  } else if (
     preset !== "pixel" && targetViewport &&
     targetViewport.width >= 320 &&
     targetViewport.height >= 240
@@ -786,7 +794,7 @@ export class ScreenDecoder {
         if (version === this.version) {
           this.draw(frame, bitmap);
           decoded = true;
-          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start, !!frame.region);
+          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start, !!frame.region, !!frame.detail);
         } else bitmap.close();
       } catch {
         if (version === this.version) this.stats?.count("errors");
@@ -799,6 +807,8 @@ export class ScreenDecoder {
 }
 
 export class ScreenCanvasView {
+  private readonly magnifier: Magnifier;
+  get scaling() { return this.magnifier.mode; }
   private ctx: CanvasRenderingContext2D | null = null;
   private rafId: number | null = null;
   private readonly preview = document.getElementById("screen-drag-preview") as HTMLCanvasElement;
@@ -822,6 +832,7 @@ export class ScreenCanvasView {
   private readonly coverBtn = document.getElementById("btn-float-cover")!;
 
   constructor(onResize: () => void) {
+    this.magnifier = new Magnifier(onResize);
     this.stage = document.getElementById("screen-stage")!;
     this.canvas = document.getElementById("screen-canvas") as HTMLCanvasElement;
     this.rotateBtn = document.getElementById("btn-float-rotate");
@@ -887,6 +898,7 @@ export class ScreenCanvasView {
     preset: ScreenQualityName,
     transform: ScreenViewportTransform,
     resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
+    desktopFrame?: { width: number; height: number },
   ): ScreenTargetViewport | undefined {
     if (preset !== "native" && preset !== "auto") {
       return undefined;
@@ -900,6 +912,12 @@ export class ScreenCanvasView {
       transform.keyboardOpen && this.unobstructedDevH > 0 ? this.unobstructedDevH : this.devH;
     const rot = resolveRot(this.cssW, this.cssH);
     const logicalDev = toLogicalViewportSize(baseDevW, baseDevH, rot);
+    if (desktopFrame && preset === "native" && transform.zoom >= 2 && !transform.stretchFill &&
+        !transform.keyboardOpen && rot === 0 && desktopFrame.width > 0 && desktopFrame.height > 0) {
+      const rect = transform.computeImageRect(this.cssW, this.cssH, desktopFrame.width, desktopFrame.height);
+      const detail = visibleDetail(rect, this.cssW, this.cssH);
+      if (detail) return {width: logicalDev.width, height: logicalDev.height, stretch: false, detail};
+    }
     return nativeScreenViewport(logicalDev.width, logicalDev.height, transform.zoom, transform.stretchFill);
   }
 
@@ -981,7 +999,7 @@ export class ScreenCanvasView {
     ctx.setTransform(sx, 0, 0, sy, 0, 0);
     ctx.fillStyle = "#06080c";
     ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(this.canvas, (x - w / 4) * sx, (y - h / 4) * sy, width / 2, height / 2, 0, 0, w, h);
+    ctx.drawImage(this.magnifier.layer ?? this.canvas, (x - w / 4) * sx, (y - h / 4) * sy, width / 2, height / 2, 0, 0, w, h);
     ctx.beginPath();
     ctx.arc(w / 2, h / 2, 7, 0, Math.PI * 2);
     ctx.lineWidth = 3;
@@ -995,6 +1013,7 @@ export class ScreenCanvasView {
   }
 
   clear(): void {
+    this.magnifier.clear();
     this.previewDrag(null, false);
     this.coverBtn.classList.add("hidden");
     this.stage.classList.remove("controls-over-image");
@@ -1040,6 +1059,7 @@ export class ScreenCanvasView {
     resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
     limitBackingStore = false,
     pixels = false,
+    detail?: DetailLayout,
   ): void {
     if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
     const cssW = this.cssW;
@@ -1138,7 +1158,7 @@ export class ScreenCanvasView {
       }
     }
 
-    ctx.drawImage(bitmap, devRect.left, devRect.top, devRect.width, devRect.height);
+    this.magnifier.draw(ctx, bitmap, devRect, devLogical.width, devLogical.height, frameW, frameH, detail, rot === 0);
     ctx.restore();
     if (this.previewRaf === null) this.drawPreview();
   }

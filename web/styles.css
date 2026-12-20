@@ -887,7 +887,11 @@ body.kb-open .tabbar {
   overflow: hidden;
 }
 
-#screen-canvas {
+/* The magnified view is visual only. All events keep using the same canvas. */
+.screen-detail { pointer-events: none; }
+
+#screen-canvas,
+.screen-detail {
   position: absolute;
   inset: 0;
   width: 100%;

@@ -111,6 +111,38 @@ async fn safari_worker_regions_fallback_and_encrypted_diagnostics() {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
+async fn zoom_keeps_native_strokes_and_pointer_coordinates_while_panning() {
+    let events = exercise_screen("zoom", "--zoom").await;
+    for event in ["absolute:0.250,0.500", "tap:0.250,0.500:Right:1"] {
+        assert!(events.iter().any(|s| s == event), "{event} in {events:?}");
+    }
+    assert!(
+        !events.iter().any(|s| s.starts_with("scroll:")),
+        "{events:?}"
+    );
+}
+
+#[cfg(windows)]
+fn synthetic_desktop(png: &[u8]) -> Vec<u8> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+        .read_info()
+        .unwrap();
+    let mut data = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut data).unwrap();
+    assert_eq!((info.width, info.height), (2800, 1575));
+    assert!(matches!(
+        info.color_type,
+        png::ColorType::Rgba | png::ColorType::Rgb
+    ));
+    data[..info.buffer_size()]
+        .chunks_exact(info.color_type.samples())
+        .flat_map(|p| [p[2], p[1], p[0], 255])
+        .collect()
+}
+
 async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
     let image = Command::new("node")
         .args(["../web/tests/support/tablet.cjs", format])
@@ -132,11 +164,13 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         assert_eq!(samples.len(), 4);
         assert!(samples.iter().all(|p| p.starts_with(b"\x89PNG\r\n\x1a\n")));
     } else {
-        assert!(image.stdout.starts_with(if format == "--png" {
-            &[0x89, 0x50]
-        } else {
-            &[0xff, 0xd8]
-        }));
+        assert!(image
+            .stdout
+            .starts_with(if matches!(format, "--png" | "--zoom") {
+                &[0x89, 0x50]
+            } else {
+                &[0xff, 0xd8]
+            }));
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -158,6 +192,8 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         addr.port(),
     );
     let server = tokio::spawn(serve(listener, state));
+    #[cfg(windows)]
+    let desktop = (format == "--zoom").then(|| synthetic_desktop(&image.stdout));
     let period = match format {
         "--bench" => 16,
         "--regions" => 220,
@@ -170,6 +206,11 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         loop {
             tick.tick().await;
             if screen.subscriber_count() > 0 {
+                #[cfg(windows)]
+                if let Some(bgra) = &desktop {
+                    screen.inject_test_desktop(&image.stdout, bgra, 2800, 1575);
+                    continue;
+                }
                 if samples.is_empty() {
                     screen.inject_test_frame(&image.stdout, 2800, 1575);
                 } else {

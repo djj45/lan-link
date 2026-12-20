@@ -1214,7 +1214,7 @@ async fn handle_control_session(
                                                 break;
                                             }
                                         }
-                                        if let Some(frame) = initial_frame {
+                                        if let Some(frame) = initial_frame.filter(|f| screen_flow.accepts(f)) {
                                             let bytes = screen_flow.next_bytes(&frame);
                                             if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, bytes).await {
                                                 break;
@@ -1281,6 +1281,7 @@ async fn handle_control_session(
             }
             frame = wait_for_next_screen_frame(&mut screen_rx, &screen_flow) => {
                 let (kind, bytes) = match &frame {
+                    Some(frame) if !screen_flow.accepts(frame) => continue,
                     Some(frame) => (WS_KIND_BINARY, screen_flow.next_bytes(frame)),
                     None if cfg!(windows) => {
                         screen_flow.clear();

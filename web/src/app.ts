@@ -209,6 +209,7 @@ class LanControlApp {
       queuedBytes: this.ws?.bufferedAmount ?? 0,
       wasm: this.currentSession instanceof BackgroundSession ? this.currentSession.variant : wasmVariant,
       frameThread: this.currentSession instanceof BackgroundSession ? "worker" : "page",
+      scaling: this.screenView.scaling,
       decodeThread: this.imageDecoder.thread,
       nativeKeyboard: this.nativeKeyboard?.status() ?? "off",
     }), async file => {
@@ -615,17 +616,23 @@ class LanControlApp {
       this.screenQuality,
       this.screenTransform,
       (w, h) => this.currentScreenRotation(w, h),
+      this.viewer.desktop && this.currentSession?.hostPlatform === "windows"
+        ? {width: this.latestFrameW, height: this.latestFrameH} : undefined,
     );
   }
 
   private formatSubSignature(vp?: ScreenTargetViewport): string {
     return `${this.screenDisplayIdx}:${this.screenQuality}:${
-      vp ? `${vp.width}x${vp.height}:${vp.stretch ? 1 : 0}` : "full"
+      vp?.detail ?? (vp ? `${vp.width}x${vp.height}:${vp.stretch ? 1 : 0}` : "full")
     }`;
   }
 
   private syncLiveScreenViewport(immediate = false): void {
+    const zoomed = this.viewer.desktop && this.screenQuality === "native" && this.screenTransform.zoom >= 2;
     if (this.viewportSubTimer !== null) {
+      // Keep refreshing the crop during a long pan. The callback samples the
+      // newest position, so it cannot send a superseded gesture coordinate.
+      if (!immediate && zoomed) return;
       window.clearTimeout(this.viewportSubTimer);
       this.viewportSubTimer = null;
     }
@@ -651,7 +658,7 @@ class LanControlApp {
       );
     };
     if (immediate) run();
-    else this.viewportSubTimer = window.setTimeout(run, 140);
+    else this.viewportSubTimer = window.setTimeout(run, zoomed ? 80 : 140);
   }
 
   private syncScreenSubscription(subscribe: boolean): void {
@@ -740,10 +747,12 @@ class LanControlApp {
     const firstFrame = !this.surface.image;
     this.surface.apply(parsed, bitmap);
     if (firstFrame) this.nativeKeyboard?.setReady(true);
+    const changedSize = this.latestFrameW !== parsed.width || this.latestFrameH !== parsed.height;
     this.latestFrameW = parsed.width;
     this.latestFrameH = parsed.height;
     this.screenDisplayIdx = parsed.displayIndex;
     this.screenDisplayCount = parsed.displayCount;
+    if (changedSize && this.viewer.desktop && this.screenTransform.zoom >= 2) this.syncLiveScreenViewport();
 
     if (!this.screenPermCard.classList.contains("hidden")) {
       this.screenPermCard.classList.add("hidden");
@@ -875,6 +884,7 @@ class LanControlApp {
       (w, h) => this.currentScreenRotation(w, h),
       this.viewer.macSafari && !["native", "pixel", "auto"].includes(this.screenQuality),
       this.screenQuality === "pixel",
+      this.surface.detail,
     );
     if (this.screenQuality === "pixel") this.updateScreenHudText();
     if (this.surface.image) this.diagnostics.painted(performance.now() - started);

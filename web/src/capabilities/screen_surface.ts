@@ -1,4 +1,5 @@
 import type { DecodedScreenFrame } from "./screen.ts";
+import type { DetailLayout } from "./screen_detail.ts";
 
 export type Region = { base: number; x: number; y: number; width: number; height: number };
 
@@ -72,6 +73,7 @@ export class BitmapDecoder {
 // frames stay as ImageBitmaps. Allocate a backing canvas only for a patch.
 export class ScreenSurface {
   image: ImageBitmap | HTMLCanvasElement | null = null;
+  detail?: DetailLayout;
   private display = -1;
   private seq = -1;
 
@@ -81,18 +83,25 @@ export class ScreenSurface {
       else this.image.width = this.image.height = 0;
     }
     this.image = null;
+    this.detail = undefined;
     this.seq = this.display = -1;
   }
 
   apply(frame: DecodedScreenFrame, bitmap: ImageBitmap): void {
-    const { region } = frame;
+    const { region, detail } = frame;
     if (!region) {
+      if (detail && (bitmap.width !== Math.max(detail.width, detail.previewWidth) ||
+          bitmap.height !== detail.height + detail.previewHeight)) {
+        bitmap.close();
+        throw new Error("invalid_detail_dimensions");
+      }
       this.clear();
+      this.detail = detail;
       this.image = bitmap;
     } else {
       try {
         const before = this.image;
-        if (!before || this.seq !== region.base || this.display !== frame.displayIndex ||
+        if (!before || this.detail || this.seq !== region.base || this.display !== frame.displayIndex ||
             before.width !== frame.width || before.height !== frame.height ||
             bitmap.width !== region.width || bitmap.height !== region.height) {
           throw new Error("missing_screen_reference");

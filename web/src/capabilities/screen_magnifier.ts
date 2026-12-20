@@ -1,0 +1,227 @@
+import type { ContainedRect } from "./screen.ts";
+import { detailRect, type DetailLayout } from "./screen_detail.ts";
+
+// A larger drawImage can still be bilinear at "high" quality. Interpolate
+// from source pixels only, and restrict contrast correction to the four
+// surrounding colours so small dark type gets no overshoot or bright halo.
+const vertex = `#version 300 es
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0., 1.);
+}`;
+const fragment = `#version 300 es
+precision highp float;
+uniform highp sampler2D source;
+uniform vec2 crop;
+uniform vec2 preview;
+uniform vec4 desktop;
+uniform vec2 origin;
+uniform vec2 stepSize;
+uniform float height;
+out vec4 pixel;
+
+vec3 sampleAt(vec2 p) {
+  vec2 uv = (clamp(p, vec2(0.), crop - 1.) + 0.5) / vec2(textureSize(source,0));
+  return texture(source, uv).rgb;
+}
+void main() {
+  vec2 pos = origin + vec2(gl_FragCoord.x, height - gl_FragCoord.y) * stepSize - 0.5;
+  // Panning can reveal pixels outside this crop before a new one arrives.
+  // Keep the same filter on the overlap and fill only the newly exposed strip.
+  vec2 local = pos + 0.5;
+  if (any(lessThan(local,vec2(0.))) || any(greaterThanEqual(local,crop))) {
+    vec2 point = (desktop.xy + local) * preview / desktop.zw;
+    vec2 uv = clamp(point,vec2(0.5),preview - 0.5) + vec2(0.,crop.y);
+    pixel = textureLod(source,uv / vec2(textureSize(source,0)),0.);
+    return;
+  }
+  vec2 base = floor(pos);
+  vec2 f = fract(pos);
+  vec2 dx = vec2(1., 0.), dy = vec2(0., 1.);
+  vec3 a = sampleAt(base), b = sampleAt(base+dx);
+  vec3 c = sampleAt(base+dy), d = sampleAt(base+dx+dy);
+  vec3 low = min(min(a,b),min(c,d));
+  vec3 high = max(max(a,b),max(c,d));
+  vec3 luma = vec3(0.299,0.587,0.114);
+  float contrast = smoothstep(0.04,0.40,dot(high-low,luma));
+  // Favour the diagonal with similar end points to preserve slanted strokes.
+  float e1 = abs(dot(a-d,luma)), e2 = abs(dot(b-c,luma));
+  float slope = (e2-e1)/(0.16+e1+e2);
+  vec2 t = mix(f,smoothstep(vec2(0.),vec2(1.),f),0.74*contrast*(1.0-abs(slope)));
+  vec3 value = mix(mix(a,b,t.x),mix(c,d,t.x),t.y);
+  float y = slope > 0.0 ? t.y : 1.0-t.y;
+  value += (a+d-b-c) * (min(t.x,y)-t.x*y) * slope * 0.72;
+  vec2 p = base+t;
+  vec3 around = (sampleAt(p-dx)+sampleAt(p+dx)+sampleAt(p-dy)+sampleAt(p+dy))*0.25;
+  float sharp = clamp(dot(value-around,luma)*0.77,-0.12,0.12);
+  pixel = vec4(clamp(value+contrast*sharp,low,high),1.);
+}`;
+
+type Image = ImageBitmap | HTMLCanvasElement;
+
+function createFilter(onLost: () => void) {
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl2", {
+    alpha: false, depth: false, stencil: false, antialias: false,
+    // Keep the latest frame available to the small, local drag preview.
+    preserveDrawingBuffer: true, failIfMajorPerformanceCaveat: true, powerPreference: "low-power",
+  });
+  if (!gl) return;
+  canvas.className = "screen-detail";
+  canvas.setAttribute("aria-hidden", "true");
+  const program = gl.createProgram();
+  const texture = gl.createTexture();
+  if (!program || !texture) return;
+  for (const [type, code] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]] as const) {
+    const shader = gl.createShader(type);
+    if (!shader) return;
+    gl.shaderSource(shader,code);
+    gl.compileShader(shader);
+    gl.attachShader(program,shader);
+    gl.deleteShader(shader);
+  }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program,gl.LINK_STATUS)) return;
+  gl.useProgram(program);
+  gl.bindTexture(gl.TEXTURE_2D,texture);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.disable(gl.DITHER);
+  const uniform = (name: string) => gl.getUniformLocation(program, name);
+  const crop = uniform("crop"), origin = uniform("origin"), step = uniform("stepSize"), height = uniform("height");
+  const desktop = uniform("desktop"), preview = uniform("preview");
+  const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+  let last: Image | undefined;
+  canvas.addEventListener("webglcontextlost", onLost);
+  return {
+    canvas,
+    draw(image: Image, area: ContainedRect, vw: number, vh: number, fw: number, fh: number, detail: DetailLayout) {
+      if (gl.isContextLost() || Math.max(image.width,image.height,vw,vh) > max) return false;
+      if (canvas.width !== vw || canvas.height !== vh) {
+        canvas.width = vw;
+        canvas.height = vh;
+        gl.viewport(0,0,vw,vh);
+      }
+      if (image !== last) {
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
+        last = image;
+      }
+      const sx = detail.width / area.width, sy = detail.height / area.height;
+      gl.uniform2f(crop,detail.width,detail.height);
+      gl.uniform2f(preview,detail.previewWidth,detail.previewHeight);
+      gl.uniform4f(desktop,detail.x,detail.y,fw,fh);
+      gl.uniform2f(origin,-area.left*sx,-area.top*sy);
+      gl.uniform2f(step,sx,sy);
+      gl.uniform1f(height,vh);
+      gl.drawArrays(gl.TRIANGLES,0,3);
+      if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) return false;
+      return gl.drawingBufferWidth === vw && gl.drawingBufferHeight === vh;
+    },
+    dispose() {
+      canvas.removeEventListener("webglcontextlost", onLost);
+      canvas.remove();
+      last = undefined;
+      gl.deleteTexture(texture);
+      gl.deleteProgram(program);
+      canvas.width = canvas.height = 1;
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+    },
+  };
+}
+
+export class Magnifier {
+  mode: "normal" | "sharp" | "crisp" | "smooth" = "normal";
+  private stage?: CanvasRenderingContext2D;
+  private staged?: Image;
+  private filter?: ReturnType<typeof createFilter>;
+  private unavailable = false;
+  private slow = 0;
+
+  private readonly onLost = () => {
+    this.unavailable = true;
+    this.invalidate();
+  };
+  private readonly invalidate: () => void;
+
+  constructor(invalidate: () => void) {
+    this.invalidate = invalidate;
+  }
+
+  get layer() { return this.mode === "sharp" ? this.filter?.canvas : undefined; }
+
+  clear(): void {
+    if (this.stage) this.stage.canvas.width = this.stage.canvas.height = 1;
+    this.stage = this.staged = undefined;
+    this.filter?.dispose();
+    this.filter = undefined;
+    this.slow = 0;
+    this.mode = "normal";
+  }
+
+  draw(ctx: CanvasRenderingContext2D, image: Image, rect: ContainedRect,
+    vw: number, vh: number, fw: number, fh: number, detail?: DetailLayout, upright = true): void {
+    if (!detail) {
+      if (this.filter || this.stage) this.clear();
+      this.mode = "normal";
+      ctx.drawImage(image,rect.left,rect.top,rect.width,rect.height);
+      return;
+    }
+    const area = detailRect(detail,rect,fw,fh);
+    const covers = (r: ContainedRect) =>
+      r.left <= 0 && r.top <= 0 && r.left + r.width >= vw && r.top + r.height >= vh;
+    // Keep the 1:1 path untouched. Limit GPU memory for unusual window sizes.
+    if (covers(rect) && upright && !this.unavailable && rect.width / fw >= 1.3 && vw*vh <= 10_000_000) {
+      const started = performance.now();
+      try {
+        this.filter ??= createFilter(this.onLost);
+        if (this.filter?.draw(image, area, vw, vh, fw, fh, detail)) {
+          // Present directly. Copying WebGL back into the 2D canvas makes
+          // WebKit wait for every Retina-sized frame to finish on the GPU.
+          const layer = this.filter.canvas;
+          if (!layer.isConnected) {
+            ctx.canvas.after(layer);
+            ctx.clearRect(0, 0, vw, vh);
+          }
+          this.mode = "sharp";
+          this.slow = performance.now()-started > 24 ? this.slow+1 : 0;
+          if (this.slow < 3) return;
+        }
+      } catch { /* GPU disabled or lost. The original crop is still available. */ }
+      this.clear();
+      this.unavailable = true;
+    }
+    this.filter?.canvas.remove();
+    this.mode = "smooth";
+    if (!covers(area)) {
+      // During a pinch or a pan the old crop can leave the viewport.
+      // Fill exposed edges with the overview from the same capture.
+      ctx.imageSmoothingQuality = "low";
+      ctx.drawImage(image,0,detail.height,detail.previewWidth,detail.previewHeight,
+        rect.left,rect.top,rect.width,rect.height);
+    }
+    // Low quality is bilinear on enlargement. At high zoom a 2x nearest
+    // pass first narrows the blur without requiring WebGL or pixel readback.
+    const {width, height} = detail;
+    if (area.width >= width * 2.4 && width * height <= 2_000_000) {
+      const stage = this.stage ??= document.createElement("canvas").getContext("2d", {alpha: false}) ?? undefined;
+      if (stage) {
+        if (this.staged !== image) {
+          if (stage.canvas.width !== 2*width || stage.canvas.height !== 2*height) {
+            stage.canvas.width = 2*width;
+            stage.canvas.height = 2*height;
+          }
+          stage.imageSmoothingEnabled = false;
+          stage.drawImage(image, 0, 0, width, height, 0, 0, 2*width, 2*height);
+          this.staged = image;
+        }
+        this.mode = "crisp";
+        ctx.imageSmoothingQuality = "low";
+        ctx.drawImage(stage.canvas, area.left, area.top, area.width, area.height);
+        return;
+      }
+    }
+    ctx.drawImage(image, 0, 0, width, height, area.left, area.top, area.width, area.height);
+  }
+}

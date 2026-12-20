@@ -7,6 +7,7 @@ const SCREEN_ACK_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 pub(super) struct ScreenFlowControl {
     regions: bool,
+    detail: bool,
     applied: Option<u32>,
     region_sent: Option<u32>,
     enabled: bool,
@@ -19,6 +20,7 @@ impl Default for ScreenFlowControl {
         Self {
             enabled: false,
             regions: false,
+            detail: false,
             applied: None,
             region_sent: None,
             max_in_flight: SCREEN_MAX_IN_FLIGHT_NATIVE,
@@ -29,8 +31,10 @@ impl Default for ScreenFlowControl {
 
 impl ScreenFlowControl {
     pub(super) fn configure(&mut self, enabled: bool, config: ScreenStreamConfig, latest: bool) {
+        let was_detail = self.detail;
         self.enabled = enabled;
         self.regions = enabled && config.desktop == DesktopStream::Regions;
+        self.detail = enabled && matches!(config.desktop, DesktopStream::Detail(_));
         self.max_in_flight = if latest {
             1
         } else {
@@ -41,13 +45,23 @@ impl ScreenFlowControl {
                 | ScreenQualityPreset::Eco => SCREEN_MAX_IN_FLIGHT_SCALED,
             }
         };
-        self.clear();
+        // A pan can change bounds faster than a slow viewer can decode.
+        // Keep outstanding ACKs across these updates to bound the backlog.
+        if !was_detail || !self.detail {
+            self.clear();
+        }
     }
 
     pub(super) fn clear(&mut self) {
         self.pending.clear();
         self.applied = None;
         self.region_sent = None;
+    }
+
+    // A second viewer can join before the capture thread has switched back
+    // to the shared full image. Never send the cached crop to a legacy viewer.
+    pub(super) fn accepts(&self, frame: &ScreenFrame) -> bool {
+        self.detail || !frame.is_detail()
     }
 
     pub(super) fn next_bytes<'a>(&mut self, frame: &'a ScreenFrame) -> &'a [u8] {
@@ -140,6 +154,33 @@ mod tests {
             false,
         );
         flow
+    }
+
+    #[test]
+    fn cached_detail_is_only_delivered_to_a_viewer_that_requested_it() {
+        let args = [
+            ("cursor", "local"),
+            ("still", "png"),
+            ("flow", "ack"),
+            ("detail", "0,0,2500,2500"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let (cfg, _, _) = ScreenStreamConfig::from_subscribe_args(&args);
+        let mut zoom = flow(cfg.desktop);
+        let mut detail = sample(2);
+        detail.wire_bytes[3] = 5;
+        assert!(zoom.accepts(&detail));
+        assert!(zoom.accepts(&sample(1)));
+        zoom.next_bytes(&detail);
+        zoom.configure(true, cfg, true);
+        assert!(!zoom.can_send(std::time::Instant::now()));
+        zoom.on_ack(detail.seq, Some(true));
+        assert!(zoom.can_send(std::time::Instant::now()));
+        assert!(!flow(DesktopStream::Regions).accepts(&detail));
+        zoom.configure(true, ScreenStreamConfig::default(), false);
+        assert!(!zoom.accepts(&detail));
     }
 
     #[test]

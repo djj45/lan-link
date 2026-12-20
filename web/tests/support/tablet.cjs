@@ -27,6 +27,14 @@ async function makeFrame(page) {
     ctx.fillStyle = "#fff";
     ctx.font = "36px sans-serif";
     ctx.fillText("→", 682, 800);
+    if (format === "--zoom") {
+      // A fine texture at the right edge exercises the cropped JPEG encoder.
+      for (let x = 1840; x < 2800; x++) {
+        ctx.fillStyle = x%2 ? "#2d91ba" : "#187fa8";
+        ctx.fillRect(x,0,1,1575);
+      }
+      return [canvas.toDataURL()];
+    }
     if (format === "--bench") {
       // Recreate a busy high-DPI desktop deterministically without reading
       // the test machine's screen. Keep the JPEG close to 430 KiB.
@@ -192,7 +200,7 @@ async function main() {
   const browser = process.env.LAN_CONTROL_TEST_WEBKIT
     ? await require("playwright").webkit.launch({ headless: true }) : await headlessChromium();
   try {
-    if (["--frame", "--png", "--regions", "--bench"].includes(process.argv[2])) await makeFrame(await browser.newPage());
+    if (["--frame", "--png", "--zoom", "--regions", "--bench"].includes(process.argv[2])) await makeFrame(await browser.newPage());
     else await tablet(browser, process.argv[2]);
   } finally {
     await browser.close();
