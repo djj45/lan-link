@@ -9,6 +9,14 @@ export interface DetailLayout {
   previewHeight: number;
 }
 
+// At about 145% a Retina viewport may already exceed the stream's
+// 4096-pixel limit. Avoid requesting a complete 4K frame for such a view.
+export const MIN_DETAIL_ZOOM = 1.44;
+
+export function useDetail(zoom: number, fitsScaledViewport: boolean): boolean {
+  return zoom >= 2 || (zoom >= MIN_DETAIL_ZOOM && !fitsScaledViewport);
+}
+
 // Describe only the visible desktop area. Round the edges out so no part
 // of a letter is lost at fractional zoom or at the monitor boundary.
 export function visibleDetail(rect: ContainedRect, viewW: number, viewH: number): string | undefined {
@@ -17,7 +25,7 @@ export function visibleDetail(rect: ContainedRect, viewW: number, viewH: number)
   const top = Math.max(0, Math.floor(-rect.top / rect.height * 10000));
   const right = Math.min(10000, Math.ceil((viewW - rect.left) / rect.width * 10000));
   const bottom = Math.min(10000, Math.ceil((viewH - rect.top) / rect.height * 10000));
-  if (!(right > left && bottom > top) || (right - left) * (bottom - top) > 42_000_000) return;
+  if (!(right > left && bottom > top) || (right - left) * (bottom - top) > 54_000_000) return;
   return [left,top,right,bottom].join(",");
 }
 

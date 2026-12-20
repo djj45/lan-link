@@ -1,4 +1,4 @@
-import { readDetail, visibleDetail, type DetailLayout } from "./screen_detail.ts";
+import { readDetail, useDetail, visibleDetail, type DetailLayout } from "./screen_detail.ts";
 import { Magnifier } from "./screen_magnifier.ts";
 import { readRegion, type Region } from "./screen_surface.ts";
 import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
@@ -809,6 +809,8 @@ export class ScreenDecoder {
 export class ScreenCanvasView {
   private readonly magnifier: Magnifier;
   get scaling() { return this.magnifier.mode; }
+  get gpuSetupMs() { return this.magnifier.setupMs; }
+  prepareZoom() { this.magnifier.prepare(); }
   private ctx: CanvasRenderingContext2D | null = null;
   private rafId: number | null = null;
   private readonly preview = document.getElementById("screen-drag-preview") as HTMLCanvasElement;
@@ -912,13 +914,14 @@ export class ScreenCanvasView {
       transform.keyboardOpen && this.unobstructedDevH > 0 ? this.unobstructedDevH : this.devH;
     const rot = resolveRot(this.cssW, this.cssH);
     const logicalDev = toLogicalViewportSize(baseDevW, baseDevH, rot);
-    if (desktopFrame && preset === "native" && transform.zoom >= 2 && !transform.stretchFill &&
+    const scaled = nativeScreenViewport(logicalDev.width, logicalDev.height, transform.zoom, transform.stretchFill);
+    if (desktopFrame && preset === "native" && useDetail(transform.zoom, !!scaled) && !transform.stretchFill &&
         !transform.keyboardOpen && rot === 0 && desktopFrame.width > 0 && desktopFrame.height > 0) {
       const rect = transform.computeImageRect(this.cssW, this.cssH, desktopFrame.width, desktopFrame.height);
       const detail = visibleDetail(rect, this.cssW, this.cssH);
       if (detail) return {width: logicalDev.width, height: logicalDev.height, stretch: false, detail};
     }
-    return nativeScreenViewport(logicalDev.width, logicalDev.height, transform.zoom, transform.stretchFill);
+    return scaled;
   }
 
   schedule(drawNow: () => void): void {

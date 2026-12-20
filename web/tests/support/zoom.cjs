@@ -23,11 +23,19 @@ async function run() {
     await page.addInitScript(() => {
       Object.defineProperty(navigator, "maxTouchPoints", {value: 0});
       globalThis.crops = 0;
+      globalThis.midCrops = 0;
       globalThis.full = 0;
+      globalThis.gpuStarts = 0;
+      const context = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type,...args) {
+        if (type === "webgl2" && args.length) globalThis.gpuStarts++;
+        return context.call(this,type,...args);
+      };
       const inspect = image => {
         if (!(image instanceof ImageBitmap)) return;
         if (image.width === 2800) globalThis.full++;
         if (image.width < 1300) globalThis.crops++;
+        if (image.width >= 1600 && image.width <= 2400) globalThis.midCrops++;
       };
       const draw = CanvasRenderingContext2D.prototype.drawImage;
       CanvasRenderingContext2D.prototype.drawImage = function (image, ...args) {
@@ -72,7 +80,11 @@ async function run() {
       }
       return true;
     }, scale);
-    assert.equal(await pinch(3), true);
+    // The very first pinch reuses a context prepared while idle.
+    await page.waitForFunction(() => globalThis.gpuStarts === 1);
+    assert.equal(await pinch(1.49), true);
+    await page.waitForFunction(() => globalThis.midCrops > 0);
+    assert.equal(await pinch(3 / 1.49), true);
     await page.waitForFunction(() => globalThis.crops > 0);
     const check = async start => {
       const [first,last,target] = await read();
@@ -82,6 +94,15 @@ async function run() {
       assert.equal(target, "screen-canvas");
     };
     await check(550);
+    await page.evaluate(() => { globalThis.full = 0; });
+    assert.equal(await pinch(1 / 3), true);
+    await page.waitForFunction(() => globalThis.full > 0 && !document.querySelector(".screen-detail"));
+    // An earlier crop may have been in flight before the full-frame ACK.
+    await page.evaluate(() => { globalThis.crops = 0; });
+    assert.equal(await pinch(3), true);
+    await page.waitForFunction(() => globalThis.crops > 0);
+    await check(550);
+    assert.equal(await page.evaluate(() => globalThis.gpuStarts),1);
     await page.locator("#native-keyboard-input:focus").waitFor();
     await page.mouse.move(350,440);
     await page.waitForTimeout(90);
@@ -138,7 +159,7 @@ async function run() {
     assert.ok(samples.some(s => s.detailFrames > 0 && s.quality === "native" &&
       s.frame[0] === 2800 && s.frame[1] === 1575));
     assert.ok(samples.some(s => s.detailFrames > 0 && s.decoded > s.png));
-    assert.ok(samples.every(s => s.errors === 0 && s.sizeChanges === 0));
+    assert.ok(samples.every(s => s.errors === 0 && s.sizeChanges === 0 && Number.isFinite(s.gpuSetupMs)));
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

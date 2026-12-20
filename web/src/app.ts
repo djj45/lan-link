@@ -52,6 +52,7 @@ import {
   type OnlinePeer,
 } from "./capabilities/peers.ts";
 import { TransferPanelController } from "./capabilities/transfer_ui.ts";
+import { MIN_DETAIL_ZOOM } from "./capabilities/screen_detail.ts";
 import {
   renderScreenHelp,
   bindScreenInputViewport,
@@ -210,6 +211,7 @@ class LanControlApp {
       wasm: this.currentSession instanceof BackgroundSession ? this.currentSession.variant : wasmVariant,
       frameThread: this.currentSession instanceof BackgroundSession ? "worker" : "page",
       scaling: this.screenView.scaling,
+      gpuSetupMs: this.screenView.gpuSetupMs,
       decodeThread: this.imageDecoder.thread,
       nativeKeyboard: this.nativeKeyboard?.status() ?? "off",
     }), async file => {
@@ -628,7 +630,7 @@ class LanControlApp {
   }
 
   private syncLiveScreenViewport(immediate = false): void {
-    const zoomed = this.viewer.desktop && this.screenQuality === "native" && this.screenTransform.zoom >= 2;
+    const zoomed = this.viewer.desktop && this.screenQuality === "native" && this.screenTransform.zoom >= MIN_DETAIL_ZOOM;
     if (this.viewportSubTimer !== null) {
       // Keep refreshing the crop during a long pan. The callback samples the
       // newest position, so it cannot send a superseded gesture coordinate.
@@ -746,13 +748,18 @@ class LanControlApp {
   private showScreenFrame(parsed: DecodedScreenFrame, bitmap: ImageBitmap): void {
     const firstFrame = !this.surface.image;
     this.surface.apply(parsed, bitmap);
-    if (firstFrame) this.nativeKeyboard?.setReady(true);
+    if (firstFrame) {
+      this.nativeKeyboard?.setReady(true);
+      if (this.viewer.desktop && this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native") {
+        this.screenView.prepareZoom();
+      }
+    }
     const changedSize = this.latestFrameW !== parsed.width || this.latestFrameH !== parsed.height;
     this.latestFrameW = parsed.width;
     this.latestFrameH = parsed.height;
     this.screenDisplayIdx = parsed.displayIndex;
     this.screenDisplayCount = parsed.displayCount;
-    if (changedSize && this.viewer.desktop && this.screenTransform.zoom >= 2) this.syncLiveScreenViewport();
+    if (changedSize && this.viewer.desktop && this.screenTransform.zoom >= MIN_DETAIL_ZOOM) this.syncLiveScreenViewport();
 
     if (!this.screenPermCard.classList.contains("hidden")) {
       this.screenPermCard.classList.add("hidden");

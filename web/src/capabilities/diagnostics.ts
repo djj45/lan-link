@@ -41,6 +41,7 @@ interface ViewState {
   frameThread: "worker" | "page";
   decodeThread: "worker" | "page";
   scaling: "normal" | "sharp" | "crisp" | "smooth";
+  gpuSetupMs: number;
 }
 
 function counters() {
@@ -158,7 +159,7 @@ export class Diagnostics {
     this.samples.push({
       t: this.time(), duration, state: this.connection, rttMs: this.rtt, ...layout,
       nativeKeyboard: view.nativeKeyboard, wasm: view.wasm, frameThread: view.frameThread, decodeThread: view.decodeThread,
-      scaling: view.scaling,
+      scaling: view.scaling, gpuSetupMs: view.gpuSetupMs,
       screen: view.screen, quality: view.quality, mode: view.mode, zoom: Math.round(view.zoom * 100) / 100,
       stretch: view.stretch, queuedBytes: view.queuedBytes, frame: this.frameSize, ...stats,
     });

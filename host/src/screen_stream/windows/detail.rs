@@ -7,11 +7,11 @@ use crate::screen_stream::DetailWindow;
 const PREVIEW_STEP: usize = 8;
 const MAX_PIXELS: usize = 5 * 1024 * 1024;
 
-fn axis(first: u16, last: u16, side: usize) -> (usize, usize) {
+fn axis(first: u16, last: u16, side: usize, divisor: usize) -> (usize, usize) {
     let low = usize::from(first) * side / 10000;
     let high = (usize::from(last) * side).div_ceil(10000);
     // Leave a guard band for small pans and keep JPEG blocks aligned.
-    let extra = ((high - low) / 12).max(8);
+    let extra = (high - low).checked_div(divisor).map_or(0, |v| v.max(8));
     let start = low.saturating_sub(extra) & !7;
     let end = (high + extra).next_multiple_of(8).min(side);
     (start, end - start)
@@ -28,15 +28,19 @@ fn pack(
         return None;
     }
     let [x0, y0, x1, y1] = window.0;
-    let (x, width) = axis(x0, x1, w);
-    let (y, height) = axis(y0, y1, h);
     let pw = w.div_ceil(PREVIEW_STEP);
     let ph = h.div_ceil(PREVIEW_STEP);
+    // At intermediate zoom a fixed guard band can tip a valid viewport
+    // over the decode budget. Shrink the margin before falling back to 4K.
+    let (x, y, width, height) = [12, 24, 48, 96, 0].into_iter().find_map(|divisor| {
+        let (x, width) = axis(x0, x1, w, divisor);
+        let (y, height) = axis(y0, y1, h, divisor);
+        let count = width.max(pw) * (height + ph);
+        (height + ph <= 4096 && count <= MAX_PIXELS && count < w * h)
+            .then_some((x, y, width, height))
+    })?;
     let stride = width.max(pw);
     let rows = height + ph;
-    if rows > 4096 || rows * stride > MAX_PIXELS || rows * stride >= w * h {
-        return None;
-    }
     image.resize(rows * stride * 4, 0);
     let (detail, overview) = image.split_at_mut(height * stride * 4);
     for (i, row) in detail.chunks_exact_mut(stride * 4).enumerate() {
@@ -160,6 +164,25 @@ mod tests {
                 };
                 assert!(row[n * 4..].iter().all(|p| *p == 0));
             }
+        }
+    }
+
+    #[test]
+    fn intermediate_retina_zoom_preserves_the_visible_area_under_the_decode_limit() {
+        let src = vec![0; 3840 * 2160 * 4];
+        let mut image = Vec::new();
+        for bounds in [
+            [1644, 1259, 8356, 8741],
+            [0, 0, 6667, 7433],
+            [3670, 2943, 10000, 10000],
+        ] {
+            let [x, y, cw, ch, _, _] = pack(&src, (3840, 2160), DetailWindow(bounds), &mut image)
+                .unwrap()
+                .map(usize::from);
+            assert!(image.len() <= MAX_PIXELS * 4);
+            let [x0, y0, x1, y1] = bounds.map(usize::from);
+            assert!(x <= x0 * 3840 / 10000 && y <= y0 * 2160 / 10000);
+            assert!(x + cw >= (x1 * 3840).div_ceil(10000) && y + ch >= (y1 * 2160).div_ceil(10000));
         }
     }
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildScreenSubscribeCommand, decodeScreenFrame, ScreenViewportTransform, snapRectToDevicePixels,
 } from "../src/capabilities/screen.ts";
-import { detailRect, visibleDetail } from "../src/capabilities/screen_detail.ts";
+import { detailRect, useDetail, visibleDetail } from "../src/capabilities/screen_detail.ts";
 import { ScreenSurface } from "../src/capabilities/screen_surface.ts";
 import { Magnifier } from "../src/capabilities/screen_magnifier.ts";
 
@@ -45,6 +45,17 @@ test("Retina pinch requests outward-rounded bounds without changing the inverse 
   assert.equal(visibleDetail({...rect,left:Number.NaN},1440,903),undefined);
   assert.equal(visibleDetail({...rect,width:0},1440,903),undefined);
   assert.equal(visibleDetail({...rect,left:1441},1440,903),undefined);
+});
+
+test("intermediate Retina zoom can use a bounded crop while smaller windows keep exact device pixels", () => {
+  const view = new ScreenViewportTransform();
+  view.zoom = 1.49;
+  assert.equal(useDetail(view.zoom,false),true);
+  assert.equal(useDetail(view.zoom,true),false);
+  assert.equal(useDetail(1.01,false),false);
+  assert.equal(useDetail(2,true),true);
+  const bounds = view.computeImageRect(1440,903,3840,2160);
+  assert.equal(visibleDetail(bounds,1440,903), "1644,1259,8356,8741");
 });
 
 test("only the native desktop opts in, without asking the host to shrink the desktop first", () => {

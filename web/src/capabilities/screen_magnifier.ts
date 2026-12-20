@@ -61,6 +61,7 @@ type Image = ImageBitmap | HTMLCanvasElement;
 
 function createFilter(onLost: () => void) {
   const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 1;
   const gl = canvas.getContext("webgl2", {
     alpha: false, depth: false, stencil: false, antialias: false,
     // Keep the latest frame available to the small, local drag preview.
@@ -94,9 +95,22 @@ function createFilter(onLost: () => void) {
   const desktop = uniform("desktop"), preview = uniform("preview");
   const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
   let last: Image | undefined;
+  const releaseImage = () => {
+    last = undefined;
+    canvas.remove();
+    canvas.width = canvas.height = 1;
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  };
+  // Exercise the pipeline on one blank pixel while idle. The first real
+  // pinch then needs only the normal texture upload and viewport change.
+  releaseImage();
+  gl.viewport(0, 0, 1, 1);
+  gl.uniform2f(crop, 1, 1);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.flush();
   canvas.addEventListener("webglcontextlost", onLost);
   return {
-    canvas,
+    canvas, releaseImage,
     draw(image: Image, area: ContainedRect, vw: number, vh: number, fw: number, fh: number, detail: DetailLayout) {
       if (gl.isContextLost() || Math.max(image.width,image.height,vw,vh) > max) return false;
       if (canvas.width !== vw || canvas.height !== vh) {
@@ -138,6 +152,9 @@ export class Magnifier {
   private filter?: ReturnType<typeof createFilter>;
   private unavailable = false;
   private slow = 0;
+  private timer?: number;
+  private lastDraw = 0;
+  setupMs = 0;
 
   private readonly onLost = () => {
     this.unavailable = true;
@@ -151,9 +168,37 @@ export class Magnifier {
 
   get layer() { return this.mode === "sharp" ? this.filter?.canvas : undefined; }
 
-  clear(): void {
+  // Creating a WebGL context can stall Safari for hundreds of milliseconds.
+  // Do that once, after a quiet period, never in a gesture or frame callback.
+  prepare(): void {
+    if (this.timer !== undefined || this.filter || this.unavailable) return;
+    const initialize = () => {
+      this.timer = undefined;
+      if (document.hidden || this.unavailable) return;
+      if (performance.now() - this.lastDraw < 180) {
+        this.timer = window.setTimeout(initialize, 200);
+        return;
+      }
+      const start = performance.now();
+      try {
+        this.filter = createFilter(this.onLost);
+      } catch { /* WebGL is optional. */ }
+      this.setupMs = Math.round(performance.now() - start);
+      this.unavailable = !this.filter;
+      if (this.filter && this.mode !== "normal") this.invalidate();
+    };
+    this.timer = window.setTimeout(initialize, 350);
+  }
+
+  private releaseStage(): void {
     if (this.stage) this.stage.canvas.width = this.stage.canvas.height = 1;
     this.stage = this.staged = undefined;
+  }
+
+  clear(): void {
+    if (this.timer !== undefined) window.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.releaseStage();
     this.filter?.dispose();
     this.filter = undefined;
     this.slow = 0;
@@ -162,8 +207,15 @@ export class Magnifier {
 
   draw(ctx: CanvasRenderingContext2D, image: Image, rect: ContainedRect,
     vw: number, vh: number, fw: number, fh: number, detail?: DetailLayout, upright = true): void {
+    if (this.timer !== undefined) this.lastDraw = performance.now();
     if (!detail) {
-      if (this.filter || this.stage) this.clear();
+      // Erase desktop pixels but keep the compiled program until the screen
+      // session ends. Pinching back and forth should not recreate WebGL.
+      if (this.mode !== "normal") {
+        this.releaseStage();
+        this.filter?.releaseImage();
+        this.slow = 0;
+      }
       this.mode = "normal";
       ctx.drawImage(image,rect.left,rect.top,rect.width,rect.height);
       return;
@@ -172,11 +224,13 @@ export class Magnifier {
     const covers = (r: ContainedRect) =>
       r.left <= 0 && r.top <= 0 && r.left + r.width >= vw && r.top + r.height >= vh;
     // Keep the 1:1 path untouched. Limit GPU memory for unusual window sizes.
-    if (covers(rect) && upright && !this.unavailable && rect.width / fw >= 1.3 && vw*vh <= 10_000_000) {
+    const canEnhance = covers(rect) && upright && rect.width / fw >= 1.3 && vw * vh <= 10_000_000;
+    if (canEnhance && !this.filter) this.prepare();
+    if (canEnhance && this.filter && !this.unavailable) {
       const started = performance.now();
       try {
-        this.filter ??= createFilter(this.onLost);
-        if (this.filter?.draw(image, area, vw, vh, fw, fh, detail)) {
+        if (this.filter.draw(image, area, vw, vh, fw, fh, detail)) {
+          this.releaseStage();
           // Present directly. Copying WebGL back into the 2D canvas makes
           // WebKit wait for every Retina-sized frame to finish on the GPU.
           const layer = this.filter.canvas;
@@ -192,6 +246,7 @@ export class Magnifier {
       this.clear();
       this.unavailable = true;
     }
+    if (this.filter && this.unavailable) this.clear();
     this.filter?.canvas.remove();
     this.mode = "smooth";
     if (!covers(area)) {
