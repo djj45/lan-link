@@ -130,6 +130,16 @@ async function run() {
     const hash = new URL(await page.locator("#pairing-url").textContent()).hash;
     await page.addInitScript(() => {
       Object.defineProperty(navigator, "maxTouchPoints", {value:sessionStorage.tablet ? 5 : 0});
+      if (sessionStorage.tablet) {
+        // The built-in pen reports any-pointer:fine even with no mouse.
+        // Use real media query change events to simulate attaching a mouse
+        // (1260px) or using a fine primary pointer (1280px) independently.
+        const media = window.matchMedia.bind(window);
+        window.matchMedia = query => media(query
+          .replaceAll("(any-pointer: fine)", "(min-width: 0px)")
+          .replaceAll("(any-hover: hover)", "(width: 1260px)")
+          .replaceAll("(pointer: fine)", "(width: 1280px)"));
+      }
       const vv = window.visualViewport;
       window.resizeVisual = (height, offsetTop) => {
         Object.defineProperties(vv, {
@@ -204,6 +214,13 @@ async function run() {
     await page.locator("#btn-screen-kb-toggle").waitFor();
     await page.waitForFunction(() => !document.body.classList.contains("screen-immersive") && innerHeight === 690);
     await keyboard(page, false);
+    for (const width of [1260, 1244, 1280, 1244]) {
+      await page.setViewportSize({width, height:690});
+      await page.waitForFunction(hidden => {
+        const buttons = [...document.querySelectorAll("[data-native-keyboard]")];
+        return buttons.length === 2 && buttons.every(b => b.hidden === hidden && b.getAttribute("aria-pressed") === "false");
+      }, width === 1244);
+    }
     await page.keyboard.press("Shift");
     await page.locator("[data-native-keyboard]:visible").waitFor();
     assert.equal(await page.locator("#native-keyboard-input:focus").count(), 0);

@@ -98,7 +98,9 @@ export function bindNativeKeyboard(hooks: KeyboardHooks): NativeKeyboardControll
   const canvas = document.getElementById("screen-canvas")!;
   const buttons = document.querySelectorAll<HTMLButtonElement>("[data-native-keyboard]");
   const apple = /Macintosh|Mac OS X|iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const finePointer = matchMedia("(any-pointer: fine)");
+  // A tablet's built-in stylus can report any-pointer: fine without a
+  // mouse. Prefer the primary pointer or a device that supports hover.
+  const desktopInput = matchMedia("(pointer: fine), (any-hover: hover)");
   const touch = navigator.maxTouchPoints > 0 || matchMedia("(pointer: coarse)").matches;
   let hardwareKeySeen = false;
   let enabled = false;
@@ -124,7 +126,7 @@ export function bindNativeKeyboard(hooks: KeyboardHooks): NativeKeyboardControll
   }
 
   function render(): void {
-    const hidden = touch && !finePointer.matches && !hardwareKeySeen && !enabled;
+    const hidden = touch && !desktopInput.matches && !hardwareKeySeen && !enabled;
     if (hidden && ready) document.addEventListener("keyup", revealKeyboard);
     else document.removeEventListener("keyup", revealKeyboard);
     field.disabled = !ready || !enabled;
@@ -278,7 +280,7 @@ export function bindNativeKeyboard(hooks: KeyboardHooks): NativeKeyboardControll
     field.addEventListener(type, event => event.preventDefault());
   }
 
-  finePointer.addEventListener?.("change", render);
+  desktopInput.addEventListener?.("change", render);
   render();
   return {
     setReady(value) {

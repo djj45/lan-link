@@ -41,7 +41,7 @@ async function testKeyboard(browser, tablet) {
   const click = async selector => tablet ? page.locator(selector).tap() : page.locator(selector).click();
   await click('[data-panel="screen"]');
   await page.locator("[data-native-keyboard]:enabled").first().waitFor({ state: "attached" });
-  if (tablet && !await page.evaluate(() => matchMedia("(any-pointer: fine)").matches)) {
+  if (tablet && !await page.evaluate(() => matchMedia("(pointer: fine), (any-hover: hover)").matches)) {
     assert.equal(await page.locator(toggle).count(), 0);
     await page.keyboard.press("Shift");
   }
