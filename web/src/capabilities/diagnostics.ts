@@ -42,12 +42,14 @@ interface ViewState {
   frameThread: "worker" | "page";
   frameQueue: "pipeline" | "latest";
   decodeThread: "worker" | "page";
+  decodeWorkers: number;
   scaling: "normal" | "sharp" | "crisp" | "smooth";
   gpuSetupMs: number;
 }
 
 function counters() {
   return {
+    parallelDecodes: 0, regionBytes: 0,
     indexedFrames: 0, indexedBytes: 0, indexedDecryptMs: 0, indexedDecodeMs: 0,
     frames: 0, bytes: 0, png: 0, regions: 0, detailFrames: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
     decryptMs: 0, maxDecryptMs: 0, decodeMs: 0, maxDecodeMs: 0, paintMs: 0, maxPaintMs: 0, maxGapMs: 0,
@@ -102,7 +104,7 @@ export class Diagnostics {
     if (!this.paused) this.rtt = Math.round(Math.min(60000, Math.max(0, ms)));
   }
 
-  count(key: "pinch" | "hover" | "absolute" | "bottomEdge" | "touch" | "scroll" | "drag" | "cancel" | "skipped" | "errors"): void {
+  count(key: "pinch" | "hover" | "absolute" | "bottomEdge" | "touch" | "scroll" | "drag" | "cancel" | "skipped" | "errors" | "parallelDecodes"): void {
     if (!this.paused) this.stats[key]++;
   }
 
@@ -119,7 +121,7 @@ export class Diagnostics {
   }
 
   decoded(width: number, height: number, png: boolean, ms: number, region = false, detail = false,
-    indexed?: { bytes: number; decryptMs: number }): void {
+    indexed?: { bytes: number; decryptMs: number }, regionBytes = 0): void {
     if (this.paused) return;
     // Attribute all indexed costs to the same decoded frame, even if a
     // sample boundary or a newer arrival fell between receive and decode.
@@ -129,7 +131,10 @@ export class Diagnostics {
       this.stats.indexedDecryptMs += indexed.decryptMs;
       this.stats.indexedDecodeMs += ms;
     }
-    if (region) this.stats.regions++;
+    if (region) {
+      this.stats.regions++;
+      this.stats.regionBytes += regionBytes;
+    }
     if (detail) this.stats.detailFrames++;
     if (this.frameSize[0] && (width !== this.frameSize[0] || height !== this.frameSize[1])) this.stats.sizeChanges++;
     this.frameSize = [width, height];
@@ -171,7 +176,7 @@ export class Diagnostics {
     this.samples.push({
       t: this.time(), duration, state: this.connection, rttMs: this.rtt, ...layout,
       nativeKeyboard: view.nativeKeyboard, wasm: view.wasm, frameThread: view.frameThread, decodeThread: view.decodeThread,
-      frameQueue: view.frameQueue, scaling: view.scaling, gpuSetupMs: view.gpuSetupMs,
+      decodeWorkers: view.decodeWorkers, frameQueue: view.frameQueue, scaling: view.scaling, gpuSetupMs: view.gpuSetupMs,
       screen: view.screen, quality: view.quality, mode: view.mode, zoom: Math.round(view.zoom * 100) / 100,
       stretch: view.stretch, queuedBytes: view.queuedBytes, frame: this.frameSize, ...stats,
     });

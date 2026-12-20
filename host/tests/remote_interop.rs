@@ -114,6 +114,13 @@ async fn safari_worker_regions_fallback_and_encrypted_diagnostics() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "needs Playwright on the test machine only"]
+async fn safari_worker_overlaps_large_indexed_frames() {
+    exercise_screen("frame_bench", "--indexed").await;
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
 async fn zoom_keeps_native_strokes_and_pointer_coordinates_while_panning() {
     let events = exercise_screen("zoom", "--zoom").await;
     for event in ["absolute:0.250,0.500", "tap:0.250,0.500:Right:1"] {
@@ -143,7 +150,19 @@ fn synthetic_desktop(png: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
+fn screen_fixture(format: &str) -> Vec<u8> {
+    #[cfg(windows)]
+    if format == "--indexed" {
+        let mut bytes = Vec::new();
+        let mut png = png::Encoder::new(&mut bytes, 2800, 1575);
+        png.set_color(png::ColorType::Indexed);
+        png.set_palette([246, 247, 250, 32, 52, 86].as_slice());
+        let mut writer = png.write_header().unwrap();
+        let pixels: Vec<u8> = (0..2800 * 1575).map(|i| u8::from(i % 32 == 0)).collect();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        return bytes;
+    }
     let image = Command::new("node")
         .args(["../web/tests/support/tablet.cjs", format])
         .output()
@@ -153,9 +172,14 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         "{}",
         String::from_utf8_lossy(&image.stderr)
     );
+    image.stdout
+}
+
+async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
+    let image = screen_fixture(format);
     let mut samples = Vec::new();
     if format == "--regions" {
-        let mut bytes = image.stdout.as_slice();
+        let mut bytes = image.as_slice();
         while !bytes.is_empty() {
             let len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
             samples.push(bytes[4..4 + len].to_vec());
@@ -164,13 +188,13 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
         assert_eq!(samples.len(), 4);
         assert!(samples.iter().all(|p| p.starts_with(b"\x89PNG\r\n\x1a\n")));
     } else {
-        assert!(image
-            .stdout
-            .starts_with(if matches!(format, "--png" | "--zoom") {
+        assert!(
+            image.starts_with(if matches!(format, "--png" | "--zoom" | "--indexed") {
                 &[0x89, 0x50]
             } else {
                 &[0xff, 0xd8]
-            }));
+            })
+        );
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -193,9 +217,9 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
     );
     let server = tokio::spawn(serve(listener, state));
     #[cfg(windows)]
-    let desktop = (format == "--zoom").then(|| synthetic_desktop(&image.stdout));
+    let desktop = (format == "--zoom").then(|| synthetic_desktop(&image));
     let period = match format {
-        "--bench" => 16,
+        "--bench" | "--indexed" => 16,
         "--regions" => 220,
         _ => 300,
     };
@@ -208,11 +232,11 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
             if screen.subscriber_count() > 0 {
                 #[cfg(windows)]
                 if let Some(bgra) = &desktop {
-                    screen.inject_test_desktop(&image.stdout, bgra, 2800, 1575);
+                    screen.inject_test_desktop(&image, bgra, 2800, 1575);
                     continue;
                 }
                 if samples.is_empty() {
-                    screen.inject_test_frame(&image.stdout, 2800, 1575);
+                    screen.inject_test_frame(&image, 2800, 1575);
                 } else {
                     screen.inject_test_update(
                         &samples[idx],
@@ -228,6 +252,7 @@ async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
     let result = Command::new("node")
         .arg(format!("../web/tests/support/{script}.cjs"))
         .arg(format!("http://{addr}"))
+        .arg(format)
         .output()
         .unwrap();
     frames.abort();

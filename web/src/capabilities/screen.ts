@@ -774,16 +774,21 @@ export function renderScreenHelp(platform: string): void {
   document.getElementById("btn-request-screen-perm")!.textContent = help.button;
 }
 
-// Retain only the newest queued packet. clear() also invalidates any decode
-// already underway when the desktop locks, the monitor changes or the WS closes.
+// The socket has already authenticated these frames in order. Only overlap
+// independent large palette images. Patches, idle refreshes and detail views
+// wait for both slots and never race a change of reference.
 export class ScreenDecoder {
   private version = 0;
-  private busy = false;
-  private queued: { bytes: Uint8Array; decryptMs: number } | null = null;
+  private active = 0;
+  private parallel = false;
+  private issued = 0;
+  private completed = 0;
+  private queued?: { bytes: Uint8Array; decryptMs: number };
   private readonly draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void;
   private readonly decode: (frame: DecodedScreenFrame) => Promise<ImageBitmap>;
   private readonly onAck?: (seq: number, decoded: boolean) => void;
   private readonly stats?: Diagnostics;
+  private readonly canOverlap?: () => boolean;
 
   constructor(
     draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void,
@@ -791,58 +796,74 @@ export class ScreenDecoder {
       createImageBitmap(new Blob([frame.jpegBytes as BlobPart], { type: frame.png ? "image/png" : "image/jpeg" })),
     onAck?: (seq: number, decoded: boolean) => void,
     stats?: Diagnostics,
+    canOverlap?: () => boolean,
   ) {
     this.draw = draw;
     this.decode = decode;
     this.onAck = onAck;
     this.stats = stats;
+    this.canOverlap = canOverlap;
   }
 
   clear(): void {
     this.version++;
-    this.queued = null;
+    this.active = 0;
+    this.queued = undefined;
   }
 
   push(bytes: Uint8Array, decryptMs = 0): void {
     if (this.queued) this.stats?.count("skipped");
     this.queued = { bytes, decryptMs };
-    if (!this.busy) void this.process();
+    void this.process();
   }
 
   private async process(): Promise<void> {
-    this.busy = true;
-    while (this.queued) {
-      const version = this.version;
-      const { bytes, decryptMs } = this.queued;
-      this.queued = null;
-      const frame = decodeScreenFrame(bytes);
-      if (!frame) {
-        this.stats?.count("errors");
-        if (bytes.length >= SCREEN_FRAME_HEADER_BYTES && bytes[0] === SCREEN_FRAME_OPCODE) {
-          this.onAck?.(new DataView(bytes.buffer, bytes.byteOffset).getUint32(8), false);
-        }
-        continue;
+    if (!this.queued || this.active >= 2 || (this.active && (!this.parallel || !this.canOverlap?.()))) return;
+    const { bytes, decryptMs } = this.queued;
+    const frame = decodeScreenFrame(bytes);
+    // The PNG IHDR colour type is at byte 25, relative to the image payload.
+    const indexed = !!frame?.png && !frame.detail && !frame.region && frame.jpegBytes[25] === 3;
+    const large = indexed && frame.width * frame.height >= 2560 * 1440;
+    if (this.active && !large) return;
+    this.queued = undefined;
+    if (!frame) {
+      this.stats?.count("errors");
+      if (bytes.length >= SCREEN_FRAME_HEADER_BYTES && bytes[0] === SCREEN_FRAME_OPCODE) {
+        this.onAck?.(new DataView(bytes.buffer, bytes.byteOffset).getUint32(8), false);
       }
-      let decoded = false;
-      try {
-        const start = performance.now();
-        const bitmap = await this.decode(frame);
-        if (version === this.version) {
-          this.draw(frame, bitmap);
-          decoded = true;
-          // PNG IHDR stores the colour type at byte 25. Count motion
-          // palettes separately from the later full-colour idle refresh.
-          const indexed = !!frame.png && !frame.detail && !frame.region && frame.jpegBytes[25] === 3;
-          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start,
-            !!frame.region, !!frame.detail, indexed ? { bytes: bytes.byteLength, decryptMs } : undefined);
-        } else bitmap.close();
-      } catch {
-        if (version === this.version) this.stats?.count("errors");
-      } finally {
-        if (version === this.version) this.onAck?.(frame.seq, decoded);
+      return;
+    }
+    const version = this.version;
+    // Arrival order also handles a wrapping u32 sequence and a same-seq retry.
+    const order = ++this.issued;
+    this.parallel = large;
+    if (++this.active === 2) this.stats?.count("parallelDecodes");
+    let decoded = false;
+    try {
+      const start = performance.now();
+      const bitmap = await this.decode(frame);
+      if (version !== this.version || order < this.completed) {
+        bitmap.close();
+        if (version === this.version) this.stats?.count("skipped");
+        return;
+      }
+      this.draw(frame, bitmap);
+      decoded = true;
+      this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start,
+        !!frame.region, !!frame.detail, indexed ? { bytes: bytes.byteLength, decryptMs } : undefined, bytes.byteLength);
+    } catch {
+      if (version === this.version) this.stats?.count("errors");
+    } finally {
+      if (version === this.version) {
+        this.active--;
+        // ACKs are cumulative. Never acknowledge a late result over a newer one.
+        if (order > this.completed) {
+          this.completed = order;
+          this.onAck?.(frame.seq, decoded);
+        }
+        if (this.queued) void this.process();
       }
     }
-    this.busy = false;
   }
 }
 

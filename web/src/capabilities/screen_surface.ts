@@ -16,10 +16,9 @@ export function readRegion(view: DataView, fullWidth: number, fullHeight: number
   return { base, x, y, width, height };
 }
 
-// ScreenDecoder serializes requests and keeps only its latest queued frame.
 // A structured-cloned Blob can be retried locally on engines that cannot
 // transfer ImageBitmap from a dedicated worker.
-export class BitmapDecoder {
+class BitmapSlot {
   private worker?: Worker;
   private enabled: boolean;
   private cancel?: () => void;
@@ -29,7 +28,9 @@ export class BitmapDecoder {
     this.enabled = background && typeof Worker === "function";
   }
 
-  get thread(): "worker" | "page" { return this.worker ? "worker" : "page"; }
+  get running(): boolean { return !!this.worker; }
+  get available(): boolean { return this.enabled; }
+  get busy(): boolean { return !!this.cancel; }
 
   clear(): void {
     this.generation++;
@@ -66,6 +67,33 @@ export class BitmapDecoder {
       }
     }
     return createImageBitmap(blob);
+  }
+}
+
+// Give each outstanding image its own worker and cancellation handler. The
+// second worker starts only when a large indexed frame overlaps another one.
+export class BitmapDecoder {
+  private readonly first: BitmapSlot;
+  private readonly second: BitmapSlot;
+
+  constructor(background: boolean) {
+    this.first = new BitmapSlot(background);
+    this.second = new BitmapSlot(background);
+  }
+
+  get workers(): number { return Number(this.first.running) + Number(this.second.running); }
+  get thread(): "worker" | "page" { return this.first.running ? "worker" : "page"; }
+  get canOverlap(): boolean { return this.first.running && this.second.available; }
+
+  clear(): void {
+    this.first.clear();
+    this.second.clear();
+  }
+
+  decode(frame: DecodedScreenFrame): Promise<ImageBitmap> {
+    const slot = this.first.busy ? this.second : this.first;
+    if (slot.busy) return Promise.reject(new Error("bitmap_decoder_busy"));
+    return slot.decode(frame);
   }
 }
 

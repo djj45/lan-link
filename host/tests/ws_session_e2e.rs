@@ -87,7 +87,8 @@ async fn pairs_via_e2ee_and_encrypts_ws_control_and_file_streams_with_anti_repla
     )
     .await;
     assert_eq!(host_status, 200);
-    assert!(host_html.contains("手机与电脑之间加密"));
+    assert!(host_html.contains("设备与主机之间加密"));
+    assert!(!host_html.contains("台手机"));
     assert!(host_html.contains("可信局域网"));
     let (status, remote) = raw_http_request(
         addr,

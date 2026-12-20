@@ -173,6 +173,7 @@ class LanControlApp {
     frame => this.imageDecoder.decode(frame),
     (seq, decoded) => this.sendScreenAck(seq, decoded),
     this.diagnostics,
+    () => this.currentSession instanceof BackgroundSession && this.imageDecoder.canOverlap,
   );
   private readonly fsCtrl = new FullscreenStateController();
   private screenInputCtrl: ScreenInputController | null = null;
@@ -216,6 +217,7 @@ class LanControlApp {
       scaling: this.screenView.scaling,
       gpuSetupMs: this.screenView.gpuSetupMs,
       decodeThread: this.imageDecoder.thread,
+      decodeWorkers: this.imageDecoder.workers,
       nativeKeyboard: this.nativeKeyboard?.status() ?? "off",
     }), async file => {
       const session = this.currentSession;

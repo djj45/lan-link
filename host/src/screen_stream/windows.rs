@@ -6,6 +6,7 @@
 //! travel to WebSocket tasks.
 pub(super) mod detail;
 mod dxgi;
+mod jpeg;
 pub(super) mod motion_png;
 mod region;
 
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
+use jpeg_encoder::SamplingFactor;
 use windows_sys::Win32::{
     Foundation::{LPARAM, RECT as SysRect},
     Graphics::Gdi::*,
@@ -142,16 +143,7 @@ fn encode_bgra_jpeg(
     sampling: SamplingFactor,
     jpeg: &mut Vec<u8>,
 ) -> Option<()> {
-    if !(1..=4096).contains(&w)
-        || !(1..=4096).contains(&h)
-        || pixels.len() != usize::from(w) * usize::from(h) * 4
-    {
-        return None;
-    }
-    jpeg.clear();
-    let mut encoder = Encoder::new(&mut *jpeg, quality);
-    encoder.set_sampling_factor(sampling);
-    encoder.encode(pixels, w, h, ColorType::Bgra).ok()
+    jpeg::encode(pixels, (w, h), (quality, sampling), Encoding::Jpeg, jpeg)
 }
 
 // Full-screen lossless refreshes are opt-in and wait for movement to stop.
@@ -542,7 +534,7 @@ struct PoolState {
     last_published_order: u64,
     detail_png: bool,
     pending: Option<EncodeJob>,
-    reference: Option<(u32, Arc<Vec<u8>>)>,
+    reference: Option<region::Reference>,
     free_buffers: Vec<Vec<u8>>,
 }
 
@@ -696,20 +688,26 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
                     return;
                 }
                 if let Some(job) = state.pending.take() {
-                    let reference = if job.encoding == Encoding::Local {
-                        state.reference.clone()
-                    } else {
-                        None
-                    };
+                    let reference =
+                        if matches!(job.encoding, Encoding::TextMotion | Encoding::Local) {
+                            state.reference.clone()
+                        } else {
+                            None
+                        };
                     break (job, reference);
                 }
                 state = cv.wait(state).expect("encode pool condvar");
             }
         };
 
-        let update = reference.and_then(|(seq, before)| {
-            region::encode(&before, &job.pixels, job.size, &mut region_buf).map(|rect| (seq, rect))
-        });
+        let plan = region::Plan::choose(
+            job.encoding,
+            reference.as_ref(),
+            &job.pixels,
+            job.size,
+            Instant::now(),
+        );
+        drop(reference);
         let layout = if let Encoding::Detail(window, still) = job.encoding {
             detail::encode(
                 &job.pixels,
@@ -722,10 +720,14 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
         } else {
             None
         };
-        let mut jpeg = (job.quality, job.sampling);
+        let mut jpeg = if matches!(plan.encoding, Encoding::Reference | Encoding::Local) {
+            windows_jpeg_params(ScreenQualityPreset::Native, job.size, FrameMotion::Settled)
+        } else {
+            (job.quality, job.sampling)
+        };
         let encoded = if layout.is_some() {
             Some(())
-        } else if job.encoding == Encoding::TextMotion {
+        } else if plan.encoding == Encoding::TextMotion {
             let result = motion.encode(&job.pixels, job.size, &mut encoded_buf);
             // Even a small change during a scroll can force a whole-frame
             // retry. Keep the motion settings until the oversized palette
@@ -742,23 +744,22 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
                 .expect("motion stats lock")
                 .record(result, encoded_buf.len());
             result.ok()
-        } else if job.encoding.lossless() {
+        } else if plan.encoding.lossless() {
             encode_still_png(&job.pixels, job.size, &mut encoded_buf)
         } else {
             None
         }
-        .or_else(|| {
-            encode_bgra_jpeg(
-                &job.pixels,
-                job.size.0,
-                job.size.1,
-                jpeg.0,
-                jpeg.1,
-                &mut encoded_buf,
-            )
-        });
+        .or_else(|| jpeg::encode(&job.pixels, job.size, jpeg, plan.encoding, &mut encoded_buf));
 
+        let update = if plan.encoding == Encoding::Local {
+            let latest = lock.lock().expect("encode pool lock").reference.clone();
+            plan.update(latest, &job.pixels, job.size, &mut region_buf)
+        } else {
+            None
+        };
         let mut state = lock.lock().expect("encode pool lock");
+        // An idle refresh can be superseded by new motion. A reference
+        // promoted during continuous tiny changes must still be published.
         let valid = !state.stopped
             && state.generation == job.generation
             && (!job.encoding.lossless() || job.order == state.next_order)
@@ -778,22 +779,22 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
                 layout,
             );
             if let Some((base, rect)) = update {
-                if state
-                    .reference
-                    .as_ref()
-                    .is_some_and(|(seq, _)| *seq == base)
-                {
-                    frame.with_region(base, rect, &region_buf);
+                if state.reference.as_ref().is_some_and(|r| r.seq == base) {
+                    frame.with_region(base, rect, &region_buf, ctx.watch_tx.borrow().as_deref());
                 }
             }
-            if let Some((_, previous)) = state.reference.take() {
-                if let Ok(buf) = Arc::try_unwrap(previous) {
+            if let Some(previous) = state.reference.take() {
+                if let Ok(buf) = Arc::try_unwrap(previous.pixels) {
                     state.recycle(buf);
                 }
             }
+            let last_patch = frame.region.as_ref().map(|r| r.rect);
             publish_frame(&ctx, frame);
-            if matches!(job.encoding, Encoding::Reference | Encoding::Local) {
-                state.reference = Some((seq, Arc::new(job.pixels)));
+            if matches!(
+                plan.encoding,
+                Encoding::Reference | Encoding::Local | Encoding::TextMotion
+            ) {
+                state.reference = Some(plan.reference(seq, job.pixels, last_patch));
                 continue;
             }
         }

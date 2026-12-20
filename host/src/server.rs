@@ -1032,6 +1032,7 @@ impl ScreenSubGuard {
 
     fn subscribe_or_update(
         &mut self,
+        device_id: &str,
         cfg: ScreenStreamConfig,
         viewport: Option<TargetViewport>,
         rx_slot: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
@@ -1039,7 +1040,7 @@ impl ScreenSubGuard {
         if let Some(id) = self.viewer {
             self.screen.update_viewer(Some(id), cfg, viewport);
         } else {
-            let (id, rx) = self.screen.subscribe_viewer(cfg, viewport);
+            let (id, rx) = self.screen.subscribe_viewer(cfg, viewport, Some(device_id));
             *rx_slot = Some(rx);
             self.viewer = Some(id);
         }
@@ -1187,7 +1188,7 @@ async fn handle_control_session(
                                             let (cfg, vp, flow_ack) = ScreenStreamConfig::from_subscribe_args(&cmd.args);
                                             let latest = cmd.args.get("queue").is_some_and(|v| v == "latest");
                                             screen_flow.configure(flow_ack, cfg, latest);
-                                            screen_guard.subscribe_or_update(cfg, vp, &mut screen_rx);
+                                            screen_guard.subscribe_or_update(&device_id, cfg, vp, &mut screen_rx);
                                             if !was_subscribed {
                                                 if let Some(rx) = &mut screen_rx {
                                                     initial_frame = rx.borrow_and_update().clone();
@@ -1216,7 +1217,7 @@ async fn handle_control_session(
                                         }
                                         if let Some(frame) = initial_frame.filter(|f| screen_flow.accepts(f)) {
                                             let bytes = screen_flow.next_bytes(&frame);
-                                            if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, bytes).await {
+                                            if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, WS_KIND_BINARY, &bytes).await {
                                                 break;
                                             }
                                         }
@@ -1285,11 +1286,11 @@ async fn handle_control_session(
                     Some(frame) => (WS_KIND_BINARY, screen_flow.next_bytes(frame)),
                     None if cfg!(windows) => {
                         screen_flow.clear();
-                        (WS_KIND_TEXT, br#"{"type":"screen_unavailable"}"#.as_slice())
+                        (WS_KIND_TEXT, std::borrow::Cow::Borrowed(br#"{"type":"screen_unavailable"}"#.as_slice()))
                     }
                     None => continue,
                 };
-                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, kind, bytes).await {
+                if !send_encrypted_ws(&mut revoked, &mut socket, &mut cipher, kind, &bytes).await {
                     break;
                 }
             }

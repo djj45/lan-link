@@ -1,5 +1,6 @@
 use super::{watch, Arc, ScreenFrame, ScreenQualityPreset, VecDeque};
 use crate::screen_stream::{DesktopStream, ScreenStreamConfig};
+use std::borrow::Cow;
 
 const SCREEN_MAX_IN_FLIGHT_NATIVE: usize = 2;
 const SCREEN_MAX_IN_FLIGHT_SCALED: usize = 3;
@@ -64,15 +65,35 @@ impl ScreenFlowControl {
         self.detail || !frame.is_detail()
     }
 
-    pub(super) fn next_bytes<'a>(&mut self, frame: &'a ScreenFrame) -> &'a [u8] {
-        // A region can only modify the latest image this viewer confirmed.
-        // A skipped, outstanding or stale frame must never become a reference.
-        let region = frame.region.as_ref().filter(|patch| {
-            self.regions && self.pending.is_empty() && self.applied == Some(patch.base)
-        });
+    pub(super) fn next_bytes<'a>(&mut self, frame: &'a ScreenFrame) -> Cow<'a, [u8]> {
+        // Only use an acknowledged base. A single replacement can cover
+        // several skipped updates to the same spinner or caret.
+        let region = frame
+            .region
+            .as_ref()
+            .zip(self.applied)
+            .filter(|(patch, seq)| self.regions && self.pending.is_empty() && patch.covers(*seq));
         self.region_sent = region.map(|_| frame.seq);
         self.on_sent(frame.seq, std::time::Instant::now());
-        region.map_or(&frame.wire_bytes, |patch| patch.bytes.as_slice())
+        match region {
+            Some((patch, seq)) if seq != patch.base => {
+                let mut bytes = patch.bytes.clone();
+                bytes[12..16].copy_from_slice(&seq.to_be_bytes());
+                Cow::Owned(bytes)
+            }
+            Some((patch, _)) => Cow::Borrowed(&patch.bytes),
+            None => Cow::Borrowed(&frame.wire_bytes),
+        }
+    }
+
+    fn pending_base_deadline(&self, frame: &ScreenFrame) -> Option<tokio::time::Instant> {
+        let (seq, sent_at) = self.pending.back()?;
+        if !self.regions || !frame.region.as_ref()?.covers(*seq) {
+            return None;
+        }
+        Some(tokio::time::Instant::from_std(
+            *sent_at + SCREEN_ACK_STALL_TIMEOUT,
+        ))
     }
 
     fn can_send(&self, now: std::time::Instant) -> bool {
@@ -126,10 +147,26 @@ pub(super) async fn wait_for_next_screen_frame(
             tokio::time::sleep_until(deadline).await;
         }
     }
-    if rx.changed().await.is_ok() {
-        rx.borrow_and_update().clone()
-    } else {
-        std::future::pending().await
+    if rx.changed().await.is_err() {
+        return std::future::pending().await;
+    }
+    loop {
+        let frame = rx.borrow_and_update().clone();
+        let Some(deadline) = frame.as_deref().and_then(|f| flow.pending_base_deadline(f)) else {
+            return frame;
+        };
+        // Sending another full image while its base is decoding can prevent
+        // a fast animation from ever using patches. Leave this frame ready
+        // if the socket's ACK branch cancels us. A new full image (including
+        // a locked desktop) must still wake us without waiting for the ACK.
+        let mut updates = rx.clone();
+        rx.mark_changed();
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return rx.borrow_and_update().clone(),
+            changed = updates.changed() => {
+                if changed.is_err() { return rx.borrow_and_update().clone(); }
+            }
+        }
     }
 }
 
@@ -139,7 +176,7 @@ mod tests {
 
     fn sample(seq: u32) -> ScreenFrame {
         let mut f = ScreenFrame::encode_new(seq, 0, 1, 2800, 1575, Default::default(), &[42; 800]);
-        f.with_region(seq - 1, [100, 66, 20, 30], &[88; 128]);
+        f.with_region(seq - 1, [100, 66, 20, 30], &[88; 128], None);
         f
     }
 
@@ -237,6 +274,107 @@ mod tests {
         edge.next_bytes(&sample(1));
         edge.on_ack(1, Some(true));
         assert_eq!(edge.next_bytes(&sample(2))[3], 0);
+    }
+
+    fn changed(before: &ScreenFrame, rect: [u16; 4]) -> ScreenFrame {
+        let mut f = ScreenFrame::encode_new(
+            before.seq.wrapping_add(1),
+            0,
+            1,
+            2800,
+            1575,
+            Default::default(),
+            &[42; 800],
+        );
+        f.with_region(before.seq, rect, &[88; 128], Some(before));
+        f
+    }
+
+    #[test]
+    fn only_fully_covered_replacements_can_skip_a_confirmed_intermediate_image() {
+        let mut f = flow(DesktopStream::Regions);
+        let initial = sample(u32::MAX - 1);
+        let first = changed(&initial, [100, 60, 20, 30]);
+        let second = changed(&first, [98, 55, 32, 40]);
+        let third = changed(&second, [98, 55, 32, 40]);
+        f.next_bytes(&initial);
+        f.on_ack(initial.seq, Some(true));
+        let patch = f.next_bytes(&third);
+        assert_eq!(patch[3], 3);
+        assert_eq!(&patch[12..16], &initial.seq.to_be_bytes());
+        // Rebasing is per viewer. Another socket still has the original header.
+        assert_eq!(
+            &third.region.as_ref().unwrap().bytes[12..16],
+            &second.seq.to_be_bytes()
+        );
+        assert!(f.on_ack(third.seq, Some(false)));
+        assert_eq!(f.next_bytes(&third)[3], 0);
+        f.on_ack(third.seq, Some(true));
+        let fourth = changed(&third, [98, 55, 32, 40]);
+        for rect in [[99, 55, 32, 40], [98, 55, 32, 39], [250, 55, 32, 40]] {
+            let partial = changed(&fourth, rect);
+            assert!(!partial.region.as_ref().unwrap().covers(third.seq));
+        }
+        let separate = changed(&fourth, [195, 76, 18, 24]);
+        assert_eq!(f.next_bytes(&separate)[3], 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_reference_waits_for_its_ack_and_coalesces_spinner_updates() {
+        let mut f = flow(DesktopStream::Regions);
+        let first = sample(1);
+        let second = changed(&first, [60, 20, 18, 18]);
+        let third = changed(&second, [60, 20, 18, 18]);
+        let (tx, receiver) = watch::channel(None);
+        let mut rx = Some(receiver);
+        f.next_bytes(&first);
+        tx.send_replace(Some(Arc::new(second)));
+        use tokio::time::{timeout, Duration};
+        // Emulate cancellation by the websocket when the ACK arrives.
+        assert!(timeout(
+            Duration::from_millis(10),
+            wait_for_next_screen_frame(&mut rx, &f)
+        )
+        .await
+        .is_err());
+        tx.send_replace(Some(Arc::new(third)));
+        assert!(timeout(
+            Duration::from_millis(10),
+            wait_for_next_screen_frame(&mut rx, &f)
+        )
+        .await
+        .is_err());
+        f.on_ack(1, Some(true));
+        let frame = wait_for_next_screen_frame(&mut rx, &f).await.unwrap();
+        assert_eq!(frame.seq, 3);
+        let bytes = f.next_bytes(&frame);
+        assert_eq!(bytes[3], 3);
+        assert_eq!(&bytes[12..16], &1u32.to_be_bytes());
+        assert!(timeout(
+            Duration::from_millis(10),
+            wait_for_next_screen_frame(&mut rx, &f)
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_a_patch_cannot_block_a_new_desktop_or_get_stuck() {
+        let mut f = flow(DesktopStream::Regions);
+        let (tx, receiver) = watch::channel(None);
+        let mut rx = Some(receiver);
+        f.next_bytes(&sample(1));
+        tx.send_replace(Some(Arc::new(sample(2))));
+        let block = wait_for_next_screen_frame(&mut rx, &f);
+        let lock = async {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            tx.send_replace(None);
+        };
+        let (frame, _) = tokio::join!(block, lock);
+        assert!(frame.is_none());
+        tx.send_replace(Some(Arc::new(sample(2))));
+        let timed_out = wait_for_next_screen_frame(&mut rx, &f).await.unwrap();
+        assert_eq!(f.next_bytes(&timed_out)[3], 0);
     }
 
     #[test]

@@ -104,11 +104,34 @@ async function run() {
         s.wasm === (fallback ? "baseline" : "simd") && s.frameThread === (fallback ? "page" : "worker") &&
         s.frameQueue === (fallback ? "latest" : "pipeline") && Number.isFinite(s.gpuSetupMs) && s.indexedFrames === 0 &&
         s.indexedBytes === 0 && s.indexedDecryptMs === 0 && s.indexedDecodeMs === 0 &&
+        s.decodeWorkers === (fallback ? 0 : 1) && s.parallelDecodes === 0 && s.regionBytes > 24 * s.regions &&
         s.decodeThread === (fallback ? "page" : "worker")));
       assert.equal(log.samples.reduce((sum,s) => sum+s.errors,0), 1);
       await page.locator("#diag-send").click();
       await page.locator("#diag-status").filter({hasText: "已发到主机互传目录"}).waitFor();
+      if (!fallback) {
+        // The Host must attribute the stream to the paired Mac, not the
+        // host OS, a generic phone, or another tab that is merely online.
+        const host = siblings[0];
+        const status = host.waitForResponse(origin + "/api/host/status");
+        await host.goto(origin + "/host");
+        const state = await (await status).json();
+        const viewers = state.devices.filter(d => d.screenConnections > 0);
+        assert.equal(state.screenSubscribers, 1);
+        assert.equal(viewers.length, 1);
+        assert.match(viewers[0].deviceLabel, /^Mac · /);
+        const row = host.locator("#device-list .device-row").filter({hasText: viewers[0].deviceLabel});
+        await row.getByText(/正在观看画面/).waitFor({timeout: 5000});
+        if (state.permissions.screenCaptureGranted) {
+          assert.equal(await host.locator("#screen-perm-badge").textContent(),
+            "录屏画面串流中（1 台设备） · " + viewers[0].deviceLabel);
+        }
+      }
       await page.goto("about:blank");
+      if (!fallback) {
+        await siblings[0].locator("#device-list .device-sub").filter({hasText: "离线"}).waitFor({timeout: 7000});
+        assert.doesNotMatch(await siblings[0].locator("#screen-perm-badge").textContent(), /串流中/);
+      }
     }
     assert.deepEqual(errors, []);
   } finally {

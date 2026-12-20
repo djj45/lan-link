@@ -271,6 +271,20 @@ pub struct ScreenFrame {
 pub(crate) struct ScreenRegion {
     pub base: u32,
     pub bytes: Vec<u8>,
+    rect: [u16; 4],
+    prior_bases: u8,
+}
+
+impl ScreenRegion {
+    pub(crate) fn covers(&self, seq: u32) -> bool {
+        self.base.wrapping_sub(seq) <= u32::from(self.prior_bases)
+    }
+
+    fn inside(&self, rect: [u16; 4]) -> bool {
+        let [x, y, w, h] = self.rect.map(u32::from);
+        let [left, top, width, height] = rect.map(u32::from);
+        left <= x && top <= y && x + w <= left + width && y + h <= top + height
+    }
 }
 
 impl ScreenFrame {
@@ -336,7 +350,13 @@ impl ScreenFrame {
         self.wire_bytes[3] & 4 != 0
     }
 
-    pub(crate) fn with_region(&mut self, base: u32, rect: [u16; 4], png: &[u8]) {
+    pub(crate) fn with_region(
+        &mut self,
+        base: u32,
+        rect: [u16; 4],
+        png: &[u8],
+        previous: Option<&Self>,
+    ) {
         let mut bytes = Vec::with_capacity(SCREEN_FRAME_HEADER_LEN + 12 + png.len());
         bytes.extend_from_slice(&self.wire_bytes[..SCREEN_FRAME_HEADER_LEN]);
         bytes[3] = 3; // PNG with a base sequence and x, y, width, height in source pixels.
@@ -346,7 +366,25 @@ impl ScreenFrame {
         }
         bytes.extend_from_slice(png);
         if bytes.len() < self.wire_bytes.len() {
-            self.region = Some(ScreenRegion { base, bytes });
+            // A replacement PNG contains every pixel of its rectangle. It
+            // can also replace a run of missed updates only when it completely
+            // covers each one. A full frame or disjoint change breaks the run.
+            let prior_bases = previous
+                .filter(|p| {
+                    p.seq == base
+                        && p.display_index == self.display_index
+                        && p.pixel_width == self.pixel_width
+                        && p.pixel_height == self.pixel_height
+                })
+                .and_then(|p| p.region.as_ref())
+                .filter(|p| p.base.wrapping_add(1) == base && p.inside(rect))
+                .map_or(0, |p| p.prior_bases.saturating_add(1));
+            self.region = Some(ScreenRegion {
+                base,
+                bytes,
+                rect,
+                prior_bases,
+            });
         }
     }
 }
@@ -494,9 +532,10 @@ extern "C" fn on_macos_frame(
     }
 }
 
-#[derive(Clone, Copy)]
 struct Viewer {
     id: u64,
+    // From the authenticated socket, never from the subscription payload.
+    device_id: Option<String>,
     config: ScreenStreamConfig,
     viewport: Option<TargetViewport>,
 }
@@ -504,7 +543,7 @@ struct Viewer {
 impl Viewer {
     // Select the largest requested pixel bounds. A 1:1 viewer, incompatible
     // stretch or a legacy client still gets the original aspect and resolution.
-    fn shared_plan(self, viewers: &[Viewer]) -> (ScreenStreamConfig, Option<TargetViewport>) {
+    fn shared_plan(&self, viewers: &[Viewer]) -> (ScreenStreamConfig, Option<TargetViewport>) {
         let mut config = self.config;
         if viewers.len() == 1 {
             return (config, self.viewport);
@@ -600,19 +639,21 @@ impl ScreenStreamManager {
         config: ScreenStreamConfig,
         viewport: Option<TargetViewport>,
     ) -> watch::Receiver<Option<Arc<ScreenFrame>>> {
-        self.subscribe_viewer(config, viewport).1
+        self.subscribe_viewer(config, viewport, None).1
     }
 
     pub(crate) fn subscribe_viewer(
         &self,
         config: ScreenStreamConfig,
         viewport: Option<TargetViewport>,
+        device_id: Option<&str>,
     ) -> (u64, watch::Receiver<Option<Arc<ScreenFrame>>>) {
         let mut state = self.state.lock().expect("screen manager lock");
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
         state.viewers.push(Viewer {
             id,
+            device_id: device_id.map(str::to_owned),
             config,
             viewport,
         });
@@ -646,19 +687,17 @@ impl ScreenStreamManager {
         else {
             return;
         };
-        let id = state.viewers.remove(idx).id;
-        state.viewers.push(Viewer {
-            id,
-            config,
-            viewport,
-        });
+        let mut viewer = state.viewers.remove(idx);
+        viewer.config = config;
+        viewer.viewport = viewport;
+        state.viewers.push(viewer);
         self.refresh_plan(&mut state);
     }
 
     // The latest request selects the shared screen. Remember the other
     // viewers' sizes and preferences to restore on close or disconnect.
     fn refresh_plan(&self, state: &mut ManagerState) {
-        let Some(viewer) = state.viewers.last().copied() else {
+        let Some(viewer) = state.viewers.last() else {
             state.viewport = None;
             state.session = None;
             self.clear_frame();
@@ -740,6 +779,17 @@ impl ScreenStreamManager {
         *self.motion_stats.lock().expect("motion stats lock")
     }
 
+    // A device can have multiple tabs or be online without viewing.
+    // Keep the total and the per-pairing counts in one consistent snapshot.
+    pub(crate) fn viewer_counts(&self) -> (usize, BTreeMap<String, usize>) {
+        let state = self.state.lock().expect("screen manager lock");
+        let mut counts = BTreeMap::new();
+        for device in state.viewers.iter().filter_map(|v| v.device_id.as_ref()) {
+            *counts.entry(device.clone()).or_default() += 1;
+        }
+        (state.viewers.len(), counts)
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.state
             .lock()
@@ -815,7 +865,12 @@ impl ScreenStreamManager {
         let mut frame =
             ScreenFrame::encode_image(seq, (0, 1), (width, height), rect, image, detail);
         if let Some((rect, png)) = region {
-            frame.with_region(seq.wrapping_sub(1), rect, png);
+            frame.with_region(
+                seq.wrapping_sub(1),
+                rect,
+                png,
+                self.watch_tx.borrow().as_deref(),
+            );
         }
         let _ = self.watch_tx.send_replace(Some(Arc::new(frame)));
     }
@@ -886,6 +941,29 @@ impl ScreenStreamManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn console_counts_only_screen_subscriptions_and_groups_tabs_by_pairing() {
+        let manager = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
+        let cfg = ScreenStreamConfig::default();
+        let (first, _) = manager.subscribe_viewer(cfg, None, Some("mac"));
+        let (second, _) = manager.subscribe_viewer(cfg, None, Some("mac"));
+        let (tablet, _) = manager.subscribe_viewer(cfg, None, Some("tablet"));
+        manager.update_viewer(Some(first), cfg, None);
+        let (total, counts) = manager.viewer_counts();
+        assert_eq!(total, 3);
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts["mac"], 2);
+        assert_eq!(counts["tablet"], 1);
+        manager.remove_viewer(Some(second));
+        manager.remove_viewer(Some(tablet));
+        assert_eq!(
+            manager.viewer_counts(),
+            (1, BTreeMap::from([("mac".into(), 1)]))
+        );
+        manager.remove_viewer(Some(first));
+        assert_eq!(manager.viewer_counts(), (0, BTreeMap::new()));
+    }
+
     fn detail_args() -> BTreeMap<String, String> {
         [
             ("preset", "native"),
@@ -953,12 +1031,13 @@ mod tests {
             zoom.desktop,
         ] {
             let mgr = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
-            let (first, _) = mgr.subscribe_viewer(zoom, None);
+            let (first, _) = mgr.subscribe_viewer(zoom, None, None);
             let (other, _) = mgr.subscribe_viewer(
                 ScreenStreamConfig {
                     desktop,
                     ..Default::default()
                 },
+                None,
                 None,
             );
             let moved = ScreenStreamConfig {
@@ -997,8 +1076,8 @@ mod tests {
             height: 1086,
             stretch: false,
         });
-        let (mac, _) = manager.subscribe_viewer(safari, window);
-        let (other, _) = manager.subscribe_viewer(edge, full);
+        let (mac, _) = manager.subscribe_viewer(safari, window, Some("mac"));
+        let (other, _) = manager.subscribe_viewer(edge, full, Some("desktop"));
         let check = |expected, pixels| {
             let state = manager.state.lock().unwrap();
             assert_eq!(state.config.desktop, expected);
@@ -1041,8 +1120,8 @@ mod tests {
                 height: 1840,
                 stretch: false,
             });
-            let (mac, _) = manager.subscribe_viewer(desktop, retina);
-            let (pad, _) = manager.subscribe_viewer(tablet, mobile);
+            let (mac, _) = manager.subscribe_viewer(desktop, retina, Some("mac"));
+            let (pad, _) = manager.subscribe_viewer(tablet, mobile, Some("tablet"));
             manager.update_viewer(Some(mac), desktop, retina);
             assert_eq!(
                 manager.state.lock().unwrap().config.desktop,

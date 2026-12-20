@@ -48,6 +48,7 @@
         font-weight: 600;
         border: 1px solid var(--border);
       }
+      #screen-perm-badge { overflow-wrap: anywhere; }
       .badge.ok { background: #0d2818; color: #86efac; border-color: #166534; }
       .badge.warn { background: #2c1d0c; color: #fde68a; border-color: #854d0e; }
       .grid {
@@ -248,7 +249,7 @@
       <header>
         <h1>LAN Control 电脑端控制台</h1>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <span class="badge ok" id="e2ee-badge">🔒 手机与电脑之间加密</span>
+          <span class="badge ok" id="e2ee-badge">🔒 设备与主机之间加密</span>
           <span class="badge" id="perm-badge">正在检测系统权限…</span>
           <span class="badge" id="screen-perm-badge">正在检测录屏权限…</span>
           <button type="button" class="btn hidden" id="btn-req-screen-perm">请求录屏权限</button>
@@ -437,8 +438,8 @@
           return;
         }
         byId("mode-hint").textContent = local
-          ? "手机首次使用需先信任本机根证书，以后扫码即用。遇到证书警告请勿继续。"
-          : "手机需能通过 " + data.tls.host + " 访问此电脑并信任其证书。遇到证书警告请勿继续。";
+          ? "连接设备首次使用时需先信任本机根证书。遇到证书警告请勿继续。"
+          : "连接设备需能通过 " + data.tls.host + " 访问此电脑并信任其证书。遇到证书警告请勿继续。";
         byId("tls-label").textContent = local ? "本机根证书指纹 · SHA-256" : "服务器证书指纹 · SHA-256";
         byId("tls-fingerprint").textContent = (local ? data.tls.caSha256 : data.tls.certSha256)
           .match(/.{1,8}/g).join(" ");
@@ -451,7 +452,7 @@
       for (const [mode, button] of Object.entries(modeButtons)) {
         button.addEventListener("click", async () => {
           if (switching || issuing || !latestState || latestState.mode === mode) return;
-          if (mode === "http" && !window.confirm("切回 HTTP 后，局域网中的人可能篡改手机页面。请确认当前网络可信。继续切换并断开所有手机？")) return;
+          if (mode === "http" && !window.confirm("切回 HTTP 后，局域网中的人可能篡改遥控页面。请确认当前网络可信。继续切换并断开所有设备？")) return;
           switching = true;
           ticketRevision++;
           renderTransport(latestState);
@@ -500,6 +501,18 @@
         }
       });
 
+      function screenStreamLabel(data) {
+        const viewers = data.devices.filter(d => d.screenConnections > 0);
+        const total = data.screenSubscribers;
+        // Some subscriptions may not have a corresponding pairing record.
+        if (viewers.reduce((n, d) => n + d.screenConnections, 0) !== total) {
+          return `录屏画面串流中（${total} 个连接）`;
+        }
+        const connections = total > viewers.length ? `，${total} 个连接` : "";
+        const name = viewers.length === 1 ? " · " + viewers[0].deviceLabel : "";
+        return `录屏画面串流中（${viewers.length} 台设备${connections}）${name}`;
+      }
+
       function render(data) {
         if (latestState?.ticketCode !== data.ticketCode) byId("copy-feedback").textContent = "";
         latestState = data;
@@ -508,7 +521,7 @@
         renderRecipients(data);
         const e2eeBadge = document.getElementById("e2ee-badge");
         if (e2eeBadge && data.hostFingerprint) {
-          e2eeBadge.textContent = `🔒 手机与电脑之间加密 · 指纹 ${data.hostFingerprint}`;
+          e2eeBadge.textContent = `🔒 设备与主机之间加密 · 指纹 ${data.hostFingerprint}`;
         }
         const windows = data.permissions.platform === "windows";
         const permBadge = document.getElementById("perm-badge");
@@ -530,7 +543,7 @@
         if (data.permissions.screenCaptureGranted) {
           screenBadge.className = "badge ok";
           screenBadge.textContent = data.screenSubscribers > 0
-            ? `录屏画面串流中 (${data.screenSubscribers} 台手机)`
+            ? screenStreamLabel(data)
             : windows ? "可以查看桌面" : "录屏画面权限已就绪";
           reqScreenBtn.classList.add("hidden");
         } else {
@@ -1010,7 +1023,11 @@
             sub.className = "device-sub";
             const status = dev.mode !== data.mode ? "当前模式不可用"
               : dev.online ? "在线 · " + dev.activeConnections + " 个连接" : "离线";
-            sub.textContent = [dev.access === "transfer" ? "仅互传" : "控制与互传", dev.mode.toUpperCase(), status].join(" · ");
+            const details = [dev.access === "transfer" ? "仅互传" : "控制与互传", dev.mode.toUpperCase(), status];
+            if (dev.screenConnections > 0) {
+              details.push(dev.activeConnections > 1 ? `${dev.screenConnections} 个连接正在观看画面` : "正在观看画面");
+            }
+            sub.textContent = details.join(" · ");
 
             meta.appendChild(name);
             meta.appendChild(sub);

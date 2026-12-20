@@ -165,6 +165,7 @@ struct HostDeviceView {
     paired_at_sec: u64,
     online: bool,
     active_connections: usize,
+    screen_connections: usize,
 }
 
 #[derive(Serialize)]
@@ -205,6 +206,7 @@ async fn build_host_status_payload(
     refresh: Option<RefreshTicket>,
 ) -> HostConsoleStatusResponse {
     let now = unix_now_sec();
+    let (screen_subscribers, viewers) = state.screen.viewer_counts();
     let (ticket, devices, host_fp, links, policy) = {
         let mut store = state.pairing.lock().expect("pairing lock");
         let t = if let Some(refresh) = refresh {
@@ -223,6 +225,7 @@ async fn build_host_status_payload(
                 HostDeviceView {
                     access: d.access,
                     mode: d.mode,
+                    screen_connections: viewers.get(&d.device_id).copied().unwrap_or_default(),
                     device_id: d.device_id,
                     device_label: d.device_label,
                     paired_at_sec: d.paired_at_sec,
@@ -269,7 +272,7 @@ async fn build_host_status_payload(
         ticket_access: ticket.access,
         ticket_expires_at_sec: ticket.expires_at_sec,
         permissions: check_input_permissions(),
-        screen_subscribers: state.screen.subscriber_count(),
+        screen_subscribers,
         #[cfg(windows)]
         screen_motion: state.screen.motion_stats(),
         files_dir,
