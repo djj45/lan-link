@@ -15,16 +15,33 @@ export interface ScreenQualityOption {
 }
 
 export const SCREEN_QUALITY_OPTIONS: readonly ScreenQualityOption[] = [
-  { key: "native", label: "原生超清", detail: "点对点 CAS 锐化 · 4:4:4" },
-  { key: "hd", label: "高清 2.5K", detail: "2560P · 60fps" },
-  { key: "balanced", label: "流畅 1080P", detail: "1920P · 60fps" },
-  { key: "eco", label: "极速 720P", detail: "1280P · 60fps" },
+  { key: "native", label: "原生超清", detail: "优先保留文字和细节" },
+  { key: "hd", label: "高清 2.5K", detail: "最宽 2560 像素" },
+  { key: "balanced", label: "流畅 1080P", detail: "最宽 1920 像素" },
+  { key: "eco", label: "极速 720P", detail: "最宽 1280 像素" },
 ] as const;
 
 export interface ScreenTargetViewport {
   width: number;
   height: number;
   stretch: boolean;
+}
+
+// A slight zoom should still use the Host's device-pixel downscaler. For
+// larger zooms the Host caps the frame at its native monitor resolution.
+export function nativeScreenViewport(
+  width: number, height: number, zoom: number, stretch: boolean,
+): ScreenTargetViewport | undefined {
+  const w = Math.round(width * zoom);
+  const h = Math.round(height * zoom);
+  if (w < 320 || h < 240 || w > 4096 || h > 4096) return undefined;
+  return { width: w, height: h, stretch };
+}
+
+export function coverZoom(viewW: number, viewH: number, frameW: number, frameH: number): number {
+  if (Math.min(viewW, viewH, frameW, frameH) <= 0) return 1;
+  const ratio = (frameW * viewH) / (frameH * viewW);
+  return Math.min(4, Math.max(ratio, 1 / ratio));
 }
 
 export interface DecodedScreenFrame {
@@ -322,19 +339,13 @@ export function physicalPointToLogical(
   return { x: px, y: py };
 }
 
-export function physicalDeltaToLogical(
-  pdx: number,
-  pdy: number,
-  rotation: ScreenRotationDeg,
-): { dx: number; dy: number } {
-  if (rotation === 90) {
-    return { dx: pdy || 0, dy: -pdx || 0 };
-  }
-  if (rotation === 270) {
-    return { dx: -pdy || 0, dy: pdx || 0 };
-  }
-  return { dx: pdx || 0, dy: pdy || 0 };
-}
+export {
+  DIRECT_TOUCH_DRAG_HOLD_MS,
+  DirectTouchGestureEngine,
+  physicalDeltaToLogical,
+  type DirectTouchOutput,
+  type NormResolver,
+} from "./screen_gestures.ts";
 
 export class FullscreenStateController {
   immersive = false;
@@ -546,6 +557,7 @@ export class ScreenViewportTransform {
     logicalH: number,
     imageW: number,
     imageH: number,
+    anchor?: { x: number; y: number },
   ): void {
     const nextZoom = Math.max(1, Math.min(4, this.zoom * scaleFactor));
     const ratio = nextZoom / this.zoom;
@@ -553,8 +565,11 @@ export class ScreenViewportTransform {
     if (this.keyboardOpen) {
       this.userPannedDuringKb = true;
     }
-    this.panX = this.panX * ratio + logicalDeltaPanX;
-    this.panY = this.panY * ratio + logicalDeltaPanY;
+    // Scale around the previous midpoint, then translate with the two fingers.
+    const offsetX = anchor ? anchor.x - logicalW / 2 : 0;
+    const offsetY = anchor ? anchor.y - logicalH / 2 : 0;
+    this.panX = this.panX * ratio + logicalDeltaPanX + offsetX * (1 - ratio);
+    this.panY = this.panY * ratio + logicalDeltaPanY + offsetY * (1 - ratio);
     this.computeImageRect(logicalW, logicalH, imageW, imageH);
   }
 
@@ -572,7 +587,7 @@ export class ScreenViewportTransform {
     }
     const relX = (logicalX - rect.left) / rect.width;
     const relY = (logicalY - rect.top) / rect.height;
-    if (relX < -0.02 || relX > 1.02 || relY < -0.02 || relY > 1.02) {
+    if (relX < 0 || relX > 1 || relY < 0 || relY > 1) {
       return null;
     }
     return {
@@ -678,281 +693,12 @@ export class ScreenDecoder {
   }
 }
 
-export type DirectTouchOutput =
-  | { kind: "tap"; normX: number; normY: number; button: "left" | "right"; clicks: 1 | 2 }
-  | { kind: "move_norm"; normX: number; normY: number }
-  | { kind: "scroll"; dx: number; dy: number; dtMs: number }
-  | { kind: "drag"; phase: "start" | "move" | "end"; normX: number; normY: number }
-  | { kind: "pinch_pan"; scaleFactor: number; panDx: number; panDy: number };
-
-export type NormResolver = (clientX: number, clientY: number) => { x: number; y: number } | null;
-
-export const DIRECT_TOUCH_DRAG_HOLD_MS = 260;
-export const DIRECT_TOUCH_RIGHT_CLICK_MS = 560;
-
-/**
- * Direct-touch screen gesture engine:
- * - Quick 1-finger swipe (`zoom <= 1.05`): positions cursor at touch point and scrolls webpage smoothly
- * - Quick 1-finger swipe (`zoom > 1.05`): pans the zoomed viewport
- * - Hold >= 260ms + drag (or double-tap + drag, or physical mouse drag): left-button desktop drag / selection
- * - Stationary hold (>= 420ms lift or >= 560ms timer): right-click
- * - Tap / double-tap: single / double left-click
- * - 2-finger pinch & pan: zoom 1x..4x
- */
-export class DirectTouchGestureEngine {
-  private readonly pointers = new Map<number, { x: number; y: number }>();
-  private downTimeMs = 0;
-  private lastMoveMs = 0;
-  private downPos = { x: 0, y: 0 };
-  private totalTravel = 0;
-  private maxTouches = 0;
-  private mode: "idle" | "scroll" | "pan" | "drag" | "pinch" = "idle";
-  private dragArmed = false;
-  private doubleTapCandidate = false;
-  private rightClickFired = false;
-  private lastLeftTapMs = -1000;
-  private lastLeftTapNorm = { x: -1, y: -1 };
-  private prevPinchDist = 0;
-  private prevPinchMid = { x: 0, y: 0 };
-  private scrollRemX = 0;
-  private scrollRemY = 0;
-
-  onPointerDown(
-    pointerId: number,
-    clientX: number,
-    clientY: number,
-    pointerType: string,
-    nowMs: number,
-    toNorm: NormResolver,
-  ): DirectTouchOutput[] {
-    const out: DirectTouchOutput[] = [];
-    if (this.pointers.size === 0) {
-      this.downTimeMs = nowMs;
-      this.lastMoveMs = nowMs;
-      this.downPos = { x: clientX, y: clientY };
-      this.totalTravel = 0;
-      this.maxTouches = 0;
-      this.mode = "idle";
-      this.dragArmed = pointerType === "mouse";
-      this.rightClickFired = false;
-      this.scrollRemX = 0;
-      this.scrollRemY = 0;
-
-      const norm = pointerType !== "mouse" ? toNorm(clientX, clientY) : null;
-      this.doubleTapCandidate = Boolean(
-        norm &&
-          nowMs - this.lastLeftTapMs <= 320 &&
-          Math.hypot(norm.x - this.lastLeftTapNorm.x, norm.y - this.lastLeftTapNorm.y) <= 0.05,
-      );
-    }
-
-    this.pointers.set(pointerId, { x: clientX, y: clientY });
-    this.maxTouches = Math.max(this.maxTouches, this.pointers.size);
-
-    if (this.pointers.size === 2) {
-      if (this.mode === "drag") {
-        const norm = toNorm(clientX, clientY) ?? toNorm(this.downPos.x, this.downPos.y);
-        if (norm) {
-          out.push({ kind: "drag", phase: "end", normX: norm.x, normY: norm.y });
-        }
-      }
-      this.mode = "pinch";
-      const pts = Array.from(this.pointers.values());
-      this.prevPinchDist = Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y);
-      this.prevPinchMid = {
-        x: (pts[0]!.x + pts[1]!.x) / 2,
-        y: (pts[0]!.y + pts[1]!.y) / 2,
-      };
-    }
-    return out;
-  }
-
-  onDragHoldTimer(): boolean {
-    if (
-      this.pointers.size === 1 &&
-      this.maxTouches === 1 &&
-      this.mode === "idle" &&
-      this.totalTravel < 10 &&
-      !this.rightClickFired
-    ) {
-      this.dragArmed = true;
-      return true;
-    }
-    return false;
-  }
-
-  onRightClickTimer(toNorm: NormResolver): DirectTouchOutput[] {
-    if (
-      this.pointers.size === 1 &&
-      this.maxTouches === 1 &&
-      this.mode === "idle" &&
-      this.totalTravel < 10 &&
-      !this.rightClickFired
-    ) {
-      const norm = toNorm(this.downPos.x, this.downPos.y);
-      if (norm) {
-        this.rightClickFired = true;
-        this.dragArmed = false;
-        this.lastLeftTapMs = -1000;
-        return [{ kind: "tap", normX: norm.x, normY: norm.y, button: "right", clicks: 1 }];
-      }
-    }
-    return [];
-  }
-
-  onPointerMove(
-    pointerId: number,
-    clientX: number,
-    clientY: number,
-    nowMs: number,
-    rot: ScreenRotationDeg,
-    zoom: number,
-    naturalScroll: boolean,
-    toNorm: NormResolver,
-  ): DirectTouchOutput[] {
-    const prev = this.pointers.get(pointerId);
-    if (!prev) return [];
-    const dx = clientX - prev.x;
-    const dy = clientY - prev.y;
-    const stepDist = Math.hypot(dx, dy);
-    const dtMs = Math.max(1, Math.round(nowMs - this.lastMoveMs));
-    this.lastMoveMs = nowMs;
-    this.pointers.set(pointerId, { x: clientX, y: clientY });
-    const prevTravel = this.totalTravel;
-    this.totalTravel += stepDist;
-
-    if (this.pointers.size === 2) {
-      const pts = Array.from(this.pointers.values());
-      const dist = Math.max(12, Math.hypot(pts[1]!.x - pts[0]!.x, pts[1]!.y - pts[0]!.y));
-      const mid = { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
-      const scaleFactor = this.prevPinchDist > 0 ? dist / this.prevPinchDist : 1;
-      const lPan = physicalDeltaToLogical(
-        mid.x - this.prevPinchMid.x,
-        mid.y - this.prevPinchMid.y,
-        rot,
-      );
-      this.prevPinchDist = dist;
-      this.prevPinchMid = mid;
-      this.mode = "pinch";
-      return [{ kind: "pinch_pan", scaleFactor, panDx: lPan.dx, panDy: lPan.dy }];
-    }
-
-    if (this.pointers.size !== 1 || this.maxTouches !== 1 || this.rightClickFired) {
-      return [];
-    }
-
-    if (
-      this.mode === "idle" &&
-      prevTravel < 10 &&
-      nowMs - this.downTimeMs >= DIRECT_TOUCH_DRAG_HOLD_MS
-    ) {
-      this.dragArmed = true;
-    }
-
-    if (this.mode === "idle" && this.totalTravel <= 10) {
-      return [];
-    }
-
-    const out: DirectTouchOutput[] = [];
-    if (this.mode === "idle") {
-      if (this.dragArmed || this.doubleTapCandidate) {
-        const startNorm = toNorm(this.downPos.x, this.downPos.y);
-        if (!startNorm) return [];
-        this.mode = "drag";
-        this.lastLeftTapMs = -1000;
-        out.push({ kind: "drag", phase: "start", normX: startNorm.x, normY: startNorm.y });
-      } else if (zoom > 1.05) {
-        this.mode = "pan";
-      } else {
-        this.mode = "scroll";
-        const startNorm = toNorm(this.downPos.x, this.downPos.y);
-        if (startNorm) {
-          out.push({ kind: "move_norm", normX: startNorm.x, normY: startNorm.y });
-        }
-      }
-    }
-
-    if (this.mode === "drag") {
-      const curNorm = toNorm(clientX, clientY);
-      if (curNorm) {
-        out.push({ kind: "drag", phase: "move", normX: curNorm.x, normY: curNorm.y });
-      }
-    } else if (this.mode === "pan") {
-      const lPan = physicalDeltaToLogical(dx, dy, rot);
-      out.push({ kind: "pinch_pan", scaleFactor: 1, panDx: lPan.dx, panDy: lPan.dy });
-    } else if (this.mode === "scroll") {
-      const lDelta = physicalDeltaToLogical(dx, dy, rot);
-      const sign = naturalScroll ? 1 : -1;
-      const exactSx = lDelta.dx * 1.25 * sign + this.scrollRemX;
-      const exactSy = lDelta.dy * 1.25 * sign + this.scrollRemY;
-      const sx = Math.trunc(exactSx);
-      const sy = Math.trunc(exactSy);
-      this.scrollRemX = exactSx - sx;
-      this.scrollRemY = exactSy - sy;
-      if (sx !== 0 || sy !== 0) {
-        out.push({ kind: "scroll", dx: sx, dy: sy, dtMs });
-      }
-    }
-    return out;
-  }
-
-  onPointerUp(
-    pointerId: number,
-    clientX: number,
-    clientY: number,
-    cancelled: boolean,
-    nowMs: number,
-    toNorm: NormResolver,
-  ): DirectTouchOutput[] {
-    this.pointers.delete(pointerId);
-    if (this.pointers.size > 0) return [];
-
-    const finishedMode = this.mode;
-    this.mode = "idle";
-    this.dragArmed = false;
-
-    if (finishedMode === "drag") {
-      const endNorm = toNorm(clientX, clientY) ?? toNorm(this.downPos.x, this.downPos.y);
-      return endNorm
-        ? [{ kind: "drag", phase: "end", normX: endNorm.x, normY: endNorm.y }]
-        : [];
-    }
-
-    if (
-      cancelled ||
-      this.rightClickFired ||
-      finishedMode !== "idle" ||
-      this.maxTouches !== 1 ||
-      this.totalTravel > 10
-    ) {
-      return [];
-    }
-
-    const norm = toNorm(clientX, clientY);
-    if (!norm) return [];
-    const elapsed = nowMs - this.downTimeMs;
-
-    if (elapsed >= 420) {
-      this.lastLeftTapMs = -1000;
-      return [{ kind: "tap", normX: norm.x, normY: norm.y, button: "right", clicks: 1 }];
-    }
-    if (elapsed <= 350) {
-      const isDouble =
-        this.doubleTapCandidate &&
-        nowMs - this.lastLeftTapMs <= 320 &&
-        Math.hypot(norm.x - this.lastLeftTapNorm.x, norm.y - this.lastLeftTapNorm.y) <= 0.05;
-      const clicks: 1 | 2 = isDouble ? 2 : 1;
-      this.lastLeftTapMs = isDouble ? -1000 : nowMs;
-      this.lastLeftTapNorm = norm;
-      return [{ kind: "tap", normX: norm.x, normY: norm.y, button: "left", clicks }];
-    }
-    return [];
-  }
-}
-
 export class ScreenCanvasView {
   private ctx: CanvasRenderingContext2D | null = null;
   private rafId: number | null = null;
+  private readonly preview = document.getElementById("screen-drag-preview") as HTMLCanvasElement;
+  private previewPoint: { x: number; y: number } | null = null;
+  private previewRaf: number | null = null;
   private cssW = 0;
   private cssH = 0;
   private devW = 0;
@@ -968,6 +714,7 @@ export class ScreenCanvasView {
   private readonly rotateBtn: HTMLElement | null;
   private readonly resetZoomBtn: HTMLElement;
   private readonly floatZoomBtn: HTMLElement | null;
+  private readonly coverBtn = document.getElementById("btn-float-cover")!;
 
   constructor(onResize: () => void) {
     this.stage = document.getElementById("screen-stage")!;
@@ -1036,7 +783,7 @@ export class ScreenCanvasView {
     transform: ScreenViewportTransform,
     resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
   ): ScreenTargetViewport | undefined {
-    if (preset !== "native" || transform.zoom > 1.06) {
+    if (preset !== "native") {
       return undefined;
     }
     if (this.cssW <= 0 || this.cssH <= 0) {
@@ -1046,16 +793,9 @@ export class ScreenCanvasView {
       transform.keyboardOpen && this.unobstructedDevW > 0 ? this.unobstructedDevW : this.devW;
     const baseDevH =
       transform.keyboardOpen && this.unobstructedDevH > 0 ? this.unobstructedDevH : this.devH;
-    if (baseDevW < 320 || baseDevH < 240) {
-      return undefined;
-    }
     const rot = resolveRot(this.cssW, this.cssH);
     const logicalDev = toLogicalViewportSize(baseDevW, baseDevH, rot);
-    return {
-      width: logicalDev.width,
-      height: logicalDev.height,
-      stretch: transform.stretchFill,
-    };
+    return nativeScreenViewport(logicalDev.width, logicalDev.height, transform.zoom, transform.stretchFill);
   }
 
   schedule(drawNow: () => void): void {
@@ -1078,7 +818,81 @@ export class ScreenCanvasView {
     return this.ctx;
   }
 
+  previewDrag(point: { x: number; y: number } | null, dragging: boolean): void {
+    this.previewPoint = point;
+    if (!point) {
+      if (this.previewRaf !== null) window.cancelAnimationFrame(this.previewRaf);
+      this.previewRaf = null;
+      if (!this.preview.classList.contains("hidden")) {
+        this.preview.classList.add("hidden");
+        this.preview.width = 1; // Drop the previous desktop pixels as well.
+      }
+      return;
+    }
+    this.preview.classList.toggle("dragging", dragging);
+    if (this.previewRaf === null) {
+      this.previewRaf = window.requestAnimationFrame(() => {
+        this.previewRaf = null;
+        this.drawPreview();
+      });
+    }
+  }
+
+  // Sample the already rotated and zoomed canvas locally. The lens is a
+  // sibling, so it can neither capture input nor recursively magnify itself.
+  private drawPreview(): void {
+    if (!this.previewPoint) return;
+    const bounds = this.canvas.getBoundingClientRect();
+    const x = this.previewPoint.x - bounds.left;
+    const y = this.previewPoint.y - bounds.top;
+    const rotated = this.lastRotStr === "90" || this.lastRotStr === "270";
+    const w = rotated ? 76 : 132;
+    const h = rotated ? 132 : 76;
+    const gap = 38;
+    if (bounds.width < w + 12 || bounds.height < h + 12) return;
+    let left = x - w / 2;
+    let top = y - h / 2;
+    if (rotated) {
+      const right = x < w + gap || (this.lastRotStr === "90" && x + gap + w <= bounds.width);
+      left = right ? x + gap : x - gap - w;
+    } else {
+      top = y < h + gap + 6 ? y + gap : y - gap - h;
+    }
+    left = Math.max(6, Math.min(bounds.width - w - 6, left));
+    top = Math.max(6, Math.min(bounds.height - h - 6, top));
+    const lens = this.preview;
+    const sx = this.canvas.width / bounds.width;
+    const sy = this.canvas.height / bounds.height;
+    const width = Math.round(w * sx);
+    const height = Math.round(h * sy);
+    if (lens.width !== width || lens.height !== height) {
+      lens.width = width;
+      lens.height = height;
+      lens.style.width = `${w}px`;
+      lens.style.height = `${h}px`;
+    }
+    const ctx = lens.getContext("2d", { alpha: false });
+    if (!ctx) return;
+    ctx.setTransform(sx, 0, 0, sy, 0, 0);
+    ctx.fillStyle = "#06080c";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(this.canvas, (x - w / 4) * sx, (y - h / 4) * sy, width / 2, height / 2, 0, 0, w, h);
+    ctx.beginPath();
+    ctx.arc(w / 2, h / 2, 7, 0, Math.PI * 2);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#0c152b";
+    ctx.stroke();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#fff";
+    ctx.stroke();
+    lens.style.transform = `translate(${left}px, ${top}px)`;
+    lens.classList.remove("hidden");
+  }
+
   clear(): void {
+    this.previewDrag(null, false);
+    this.coverBtn.classList.add("hidden");
+    this.stage.classList.remove("controls-over-image");
     if (this.rafId !== null) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -1108,7 +922,7 @@ export class ScreenCanvasView {
       if (this.floatZoomBtn) {
         this.floatZoomBtn.classList.remove("hidden");
         this.floatZoomBtn.classList.toggle("active", active);
-        this.floatZoomBtn.textContent = btnText;
+        this.floatZoomBtn.textContent = zoomed ? btnText : transform.stretchFill ? "恢复比例" : "拉伸铺满";
       }
     }
   }
@@ -1146,7 +960,11 @@ export class ScreenCanvasView {
 
     const cssLogical = toLogicalViewportSize(cssW, cssH, rot);
     const devLogical = toLogicalViewportSize(devW, devH, rot);
+    const showCover = !transform.keyboardOpen && !transform.stretchFill && transform.zoom <= 1.03 &&
+      coverZoom(cssLogical.width, cssLogical.height, frameW, frameH) > 1.05;
+    this.coverBtn.classList.toggle("hidden", !showCover);
     const cssRect = transform.computeImageRect(cssLogical.width, cssLogical.height, frameW, frameH);
+    this.stage.classList.toggle("controls-over-image", rot !== 0 || cssRect.top < 48);
     const devRect = snapRectToDevicePixels(
       cssRect,
       cssLogical.width,
@@ -1206,6 +1024,7 @@ export class ScreenCanvasView {
 
     ctx.drawImage(bitmap, devRect.left, devRect.top, devRect.width, devRect.height);
     ctx.restore();
+    if (this.previewRaf === null) this.drawPreview();
   }
 }
 

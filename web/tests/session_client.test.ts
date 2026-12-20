@@ -27,6 +27,8 @@ test("extracts single-use Pairing Ticket and Host X25519 Public Key from URL has
   assert.equal(extractTicketFromHash("#ticket="), null);
 
   assert.equal(extractPairingFromHash("#ticket=tkt_only_legacy"), null);
+  assert.equal(extractPairingFromHash("#ticket=a&ticket=b&pk=p"), null);
+  assert.equal(extractPairingFromHash("#ticket=a&pk=p&pk=q"), null);
   assert.deepEqual(
     extractPairingFromHash("#ticket=tkt_e2ee_1&pk=3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"),
     {

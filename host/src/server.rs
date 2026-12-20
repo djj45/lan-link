@@ -68,6 +68,7 @@ const ASSET_KEYBOARD_JS: &str = web_asset!("assets/capabilities/keyboard.js");
 const ASSET_DECK_JS: &str = web_asset!("assets/capabilities/deck.js");
 const ASSET_CLIPBOARD_JS: &str = web_asset!("assets/capabilities/clipboard.js");
 const ASSET_SCREEN_JS: &str = web_asset!("assets/capabilities/screen.js");
+const ASSET_SCREEN_GESTURES_JS: &str = web_asset!("assets/capabilities/screen_gestures.js");
 const ASSET_FILES_JS: &str = web_asset!("assets/capabilities/files.js");
 const ASSET_PEERS_JS: &str = web_asset!("assets/capabilities/peers.js");
 const ASSET_COMPUTERS_JS: &str = web_asset!("assets/capabilities/computers.js");
@@ -316,6 +317,7 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/deck.js" => Some(ASSET_DECK_JS),
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
+        "capabilities/screen_gestures.js" => Some(ASSET_SCREEN_GESTURES_JS),
         "capabilities/files.js" => Some(ASSET_FILES_JS),
         "capabilities/peers.js" => Some(ASSET_PEERS_JS),
         "capabilities/computers.js" => Some(ASSET_COMPUTERS_JS),

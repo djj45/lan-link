@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { base64urlDecode, base64urlEncode } from "../src/protocol/crypto.ts";
+import { base64urlDecode, base64urlEncode, hostPubkeyFingerprint } from "../src/protocol/crypto.ts";
 import { createDeviceId, performEncryptedPairing, matchesHostFingerprint, type StoredSession } from "../src/protocol/session_client.ts";
 import {
-  clearStoredSession, loadStoredSession, pairFromQr, saveStoredSession, updateStoredSession, verifyStoredSession,
+  clearStoredSession, concurrentQrPairing, loadStoredSession, pairFromQr, saveStoredSession, updateStoredSession, verifyStoredSession,
 } from "../src/protocol/session_store.ts";
 
 const fingerprint = "1234·5678·9ABC·DEF0";
@@ -65,6 +65,24 @@ test("a stale tab cannot erase or overwrite a newer pairing", () => {
   assert.deepEqual(loadStoredSession(db).session, newer);
   clearStoredSession(newer, db);
   assert.equal(loadStoredSession(db).session, null);
+});
+
+test("a failed scan only recovers a newly saved credential with the full QR fingerprint", () => {
+  const db = storage();
+  const key = new Uint8Array(32).fill(3);
+  const qr = { ticket: "ticket", hostPubKeyB64: base64urlEncode(key) };
+  const saved = { ...phone(), hostFingerprint: hostPubkeyFingerprint(key) };
+  saveStoredSession(saved, db);
+  assert.equal(concurrentQrPairing(qr, saved, db), null);
+  assert.equal(concurrentQrPairing({ ...qr, hostPubKeyB64: "x".repeat(42) + "?" }, null, db), null);
+  const newer = { ...saved, masterKeyB64: base64urlEncode(new Uint8Array(32).fill(9)) };
+  for (const hostFingerprint of [fingerprint, newer.hostFingerprint.slice(0, 9)]) {
+    saveStoredSession({ ...newer, hostFingerprint }, db);
+    assert.equal(concurrentQrPairing(qr, saved, db), null);
+  }
+  saveStoredSession(newer, db);
+  assert.deepEqual(concurrentQrPairing(qr, saved, db), newer);
+  assert.deepEqual(concurrentQrPairing(qr, null, db), newer);
 });
 
 test("only the full matching fingerprint can upgrade a legacy prefix, with no downgrade", () => {

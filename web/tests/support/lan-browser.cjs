@@ -17,8 +17,17 @@ async function remote(browser, destinations, desktop = false) {
       errors.push("unexpected_resource");
       return route.abort();
     }
-    const response = await route.fetch({ url: origin + url.pathname + url.search, maxRedirects: 0 });
-    await route.fulfill({ response });
+    // Translate both ends of the simulated LAN hop together. The real Host
+    // checks the TCP destination and Origin and emits a matching WS policy.
+    const headers = route.request().headers();
+    if (headers.origin === url.origin) headers.origin = origin;
+    const response = await route.fetch({ url: origin + url.pathname + url.search, headers, maxRedirects: 0 });
+    const reply = response.headers();
+    if (reply["content-security-policy"]) {
+      reply["content-security-policy"] = reply["content-security-policy"]
+        .replace("ws://" + new URL(origin).host + ";", "ws://" + url.host + ";");
+    }
+    await route.fulfill({ response, headers: reply });
   });
   await page.routeWebSocket("**/ws?*", route => {
     const url = new URL(route.url());

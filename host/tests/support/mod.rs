@@ -1,4 +1,4 @@
-use lan_control_host::capabilities::{InputSink, MouseButton, SystemAction};
+use lan_control_host::capabilities::{DragPhase, InputSink, MouseButton, SystemAction};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
@@ -33,6 +33,18 @@ impl InputSink for SharedRecordingSink {
             .lock()
             .unwrap()
             .push(format!("button:{button:?}:{pressed}"));
+    }
+    fn click_pointer_norm(&mut self, x: f64, y: f64, button: MouseButton, count: u8) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("tap:{x:.3},{y:.3}:{button:?}:{count}"));
+    }
+    fn drag_pointer_norm(&mut self, phase: DragPhase, x: f64, y: f64) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("drag:{phase:?}:{x:.3},{y:.3}"));
     }
     fn insert_unicode_text(&mut self, text: &str) {
         self.events.lock().unwrap().push(format!("ime:{text}"));

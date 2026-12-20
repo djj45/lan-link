@@ -31,6 +31,11 @@ export function bindDesktopMouse(
   surface.addEventListener("pointerup", secondary, true);
   surface.addEventListener("contextmenu", event => event.preventDefault());
   surface.addEventListener("auxclick", event => event.preventDefault());
+  // Keep long presses local to the control surface. Leave text inputs and
+  // the clipboard panel free to use the browser's selection and copy UI.
+  surface.addEventListener("selectstart", event => event.preventDefault());
+  surface.addEventListener("dragstart", event => event.preventDefault());
+  surface.addEventListener("touchstart", event => event.preventDefault(), { passive: false });
   surface.addEventListener("wheel", event => {
     if (event.ctrlKey || event.metaKey) return;
     event.preventDefault();
@@ -208,7 +213,7 @@ export class TouchpadGestureEngine {
   }
 
   onPointerUp(pointerId: number, nowMs: number): TouchpadGestureOutput[] {
-    this.pointers.delete(pointerId);
+    if (!this.pointers.delete(pointerId)) return [];
     const out: TouchpadGestureOutput[] = [];
 
     if (this.pointers.size === 0) {
@@ -237,12 +242,14 @@ export class TouchpadGestureEngine {
   }
 
   onPointerCancel(pointerId: number): TouchpadGestureOutput[] {
-    this.pointers.delete(pointerId);
-    const out: TouchpadGestureOutput[] = [];
-    if (this.pointers.size === 0 && this.tapDragActive) {
-      this.tapDragActive = false;
-      out.push({ kind: "drag_state", active: false });
-    }
-    return out;
+    return this.pointers.has(pointerId) ? this.cancel() : [];
+  }
+
+  cancel(): TouchpadGestureOutput[] {
+    this.pointers.clear();
+    this.lastSingleTapEndMs = -1000;
+    if (!this.tapDragActive) return [];
+    this.tapDragActive = false;
+    return [{ kind: "drag_state", active: false }];
   }
 }

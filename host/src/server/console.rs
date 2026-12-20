@@ -73,6 +73,10 @@ async fn guard(
     let headers = request.headers();
     let deny = || (StatusCode::FORBIDDEN, "console_access_denied").into_response();
     if !is_loopback_peer(peer)
+        || headers.get_all(header::HOST).iter().count() != 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+        || headers.get_all("x-console-token").iter().count() > 1
+        || headers.get_all("sec-fetch-site").iter().count() > 1
         || request
             .extensions()
             .get::<super::listener::TlsAuthority>()

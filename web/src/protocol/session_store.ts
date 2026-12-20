@@ -85,6 +85,25 @@ export function clearStoredSession(session: StoredSession, storage?: SessionStor
   }
 }
 
+// Only recover a credential newly saved by a concurrent scan for this Host.
+// It must still pass the normal session handshake before enabling any input.
+export function concurrentQrPairing(
+  frag: QrPairingFragment,
+  before: StoredSession | null,
+  storage?: SessionStorage,
+): StoredSession | null {
+  const current = loadStoredSession(storage).session;
+  if (!current || current.masterKeyB64 === before?.masterKeyB64 || frag.hostPubKeyB64.length !== 43) {
+    return null;
+  }
+  try {
+    const fingerprint = hostPubkeyFingerprint(base64urlDecode(frag.hostPubKeyB64));
+    return current.hostFingerprint === fingerprint ? current : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function pairFromQr(
   frag: QrPairingFragment,
   saved: StoredSession | null,

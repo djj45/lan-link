@@ -110,6 +110,14 @@ async fn console_requires_local_peer_expected_authority_and_same_origin() {
     for req in [
         request("/host", "other.invalid:9845"),
         request("/host", "localhost:1234"),
+        request("/host", local).header("host", "other.invalid:9845"),
+        request("/api/host/status", local)
+            .header("origin", "http://127.0.0.1:9845")
+            .header("origin", "http://other.invalid")
+            .header("x-console-token", &key),
+        request("/api/host/status", local)
+            .header("x-console-token", &key)
+            .header("x-console-token", "duplicate"),
         request("/host", local).extension(ConnectInfo(
             "192.168.1.33:123".parse::<SocketAddr>().unwrap(),
         )),

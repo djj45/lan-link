@@ -16,13 +16,13 @@ import {
   computeReconnectDelayMs,
   detectMobileDeviceLabel,
   extractPairingFromHash,
-  extractTicketFromHash,
   type ActiveSession,
   type QrPairingFragment,
   type StoredSession,
 } from "./protocol/session_client.ts";
 import {
   clearStoredSession,
+  concurrentQrPairing,
   loadStoredSession,
   pairFromQr,
   saveStoredSession,
@@ -60,9 +60,7 @@ import {
   buildNormTapCommand,
   buildScreenSubscribeCommand,
   buildScreenUnsubscribeCommand,
-  DIRECT_TOUCH_DRAG_HOLD_MS,
-  DIRECT_TOUCH_RIGHT_CLICK_MS,
-  DirectTouchGestureEngine,
+  coverZoom,
   ScreenCanvasView,
   ScreenDecoder,
   FullscreenStateController,
@@ -79,6 +77,7 @@ import {
   type ScreenTargetViewport,
   type ScreenTouchMode,
 } from "./capabilities/screen.ts";
+import { bindScreenPointers } from "./capabilities/screen_gestures.ts";
 
 const PREFS_KEY = "lan_control_touchpad_prefs_v1";
 const SCREEN_PREFS_KEY = "lan_control_screen_prefs_v1";
@@ -140,12 +139,14 @@ class LanControlApp {
   private screenTouchMode: ScreenTouchMode = "direct";
   private readonly screenTransform = new ScreenViewportTransform(loadStretchFillPref());
   private readonly overlayTrackpad = new TouchpadGestureEngine(loadTouchpadPrefs());
+  private cancelScreenPointers?: () => void;
   private latestBitmap: ImageBitmap | null = null;
   private latestFrameW = 0;
   private latestFrameH = 0;
   private frameCounter = 0;
   private lastFpsTickMs = performance.now();
   private measuredFps = 0;
+  private fpsIdleTimer?: number;
   private lastHudText = "";
   private lastDispKey = "";
   private readonly screenHud = document.getElementById("screen-hud")!;
@@ -216,11 +217,9 @@ class LanControlApp {
 
     const { session: stored, reason } = loadStoredSession();
     const pairingFrag = extractPairingFromHash(rawHash);
-    const bareTicket = !pairingFrag ? extractTicketFromHash(rawHash) : null;
-
-    if (bareTicket && !pairingFrag) {
+    if (!pairingFrag && new URLSearchParams(rawHash.replace(/^#/, "")).has("ticket")) {
       this.setConnectionState("disconnected", "需刷新二维码");
-      this.showBanner("这是旧版配对码，请刷新电脑端二维码后重新扫码。");
+      this.showBanner("配对码不完整或版本过旧，请刷新电脑端二维码后重新扫码。");
       return;
     }
 
@@ -230,14 +229,8 @@ class LanControlApp {
         await this.resumeSession(paired);
         return;
       }
-      // If another tab in the same browser redeemed this single-use ticket
-      // moments earlier, pick up the freshly saved session instead of failing.
-      const concurrent = loadStoredSession().session ?? stored;
-      if (concurrent && concurrent.hostPublicKey === pairingFrag.hostPubKey) {
-        this.showBanner(null);
-        await this.resumeSession(concurrent);
-        return;
-      }
+      this.setConnectionState("disconnected", "配对未完成");
+      return;
     }
 
     if (stored) {
@@ -246,7 +239,6 @@ class LanControlApp {
     }
 
     this.setConnectionState("disconnected", "未配对");
-    if (pairingFrag) return; // Keep the specific pairing error visible.
     this.showBanner(
       reason === "invalid"
         ? "手机上的配对记录已损坏，请重新扫描电脑端二维码。"
@@ -300,6 +292,10 @@ class LanControlApp {
         formatDistinctDeviceLabel(detectMobileDeviceLabel(navigator.userAgent), id),
       );
       if (!res.ok) {
+        if (res.error === "unauthorized") {
+          const concurrent = concurrentQrPairing(frag, stored);
+          if (concurrent) return concurrent;
+        }
         const messages: Record<string, string> = {
           state_save_failed: "电脑无法保存配对信息，请检查存储权限后重新扫码。",
           pairing_busy: "配对请求较多，请等 10 秒后重新扫码。",
@@ -400,7 +396,9 @@ class LanControlApp {
       try {
         const opened = this.wsCipher.openFrame(new Uint8Array(ev.data));
         if (opened.kind === WS_KIND_BINARY) {
-          if (this.activePanelId === "screen") this.screenDecoder.push(opened.payload);
+          if (this.activePanelId === "screen" && !document.hidden && session.access === "control") {
+            this.screenDecoder.push(opened.payload);
+          }
         } else if (opened.kind === WS_KIND_TEXT) {
           this.onDecryptedTextFrame(utf8Decode(opened.payload), session);
         }
@@ -577,12 +575,12 @@ class LanControlApp {
       window.clearTimeout(this.viewportSubTimer);
       this.viewportSubTimer = null;
     }
-    if (this.activePanelId !== "screen" || this.currentSession?.access !== "control") {
+    if (document.hidden || this.activePanelId !== "screen" || this.currentSession?.access !== "control") {
       return;
     }
     const run = () => {
       this.viewportSubTimer = null;
-      if (this.activePanelId !== "screen" || this.currentSession?.access !== "control") return;
+      if (document.hidden || this.activePanelId !== "screen" || this.currentSession?.access !== "control") return;
       const vp = this.currentTargetViewport();
       const sig = this.formatSubSignature(vp);
       if (sig === this.lastSubSignature) return;
@@ -612,7 +610,7 @@ class LanControlApp {
     this.lastHudText = "";
     const permCard = this.screenPermCard;
     const hud = this.screenHud;
-    if (!subscribe) {
+    if (!subscribe || document.hidden) {
       this.lastSubSignature = "";
       this.sendCommand(buildScreenUnsubscribeCommand(this.nextReqId()));
       return;
@@ -654,6 +652,10 @@ class LanControlApp {
   }
 
   private clearScreenFrame(): void {
+    this.cancelScreenPointers?.();
+    window.clearTimeout(this.fpsIdleTimer);
+    this.lastHudText = "";
+    this.screenHud.textContent = "等待电脑画面…";
     this.screenDecoder.clear();
     this.latestBitmap?.close();
     this.latestBitmap = null;
@@ -663,8 +665,10 @@ class LanControlApp {
 
   private updateScreenHudText(): void {
     if (this.latestFrameW <= 0 || this.latestFrameH <= 0) return;
+    const transport = location.protocol === "https:" ? "HTTPS" : "HTTP · 会话加密";
     const hudText =
-      `🔒 ${this.latestFrameW}×${this.latestFrameH} · ${this.measuredFps || 1} fps` +
+      `${transport} · ${this.latestFrameW}×${this.latestFrameH}` +
+      (this.measuredFps > 0 ? ` · ${this.measuredFps} fps` : "") +
       (this.screenTransform.zoom > 1.02 ? ` · ${Math.round(this.screenTransform.zoom * 100)}%` : "");
     if (hudText !== this.lastHudText) {
       this.lastHudText = hudText;
@@ -695,10 +699,19 @@ class LanControlApp {
     this.frameCounter += 1;
     const now = performance.now();
     if (now - this.lastFpsTickMs >= 500) {
-      this.measuredFps = Math.round((this.frameCounter * 1000) / (now - this.lastFpsTickMs));
+      this.measuredFps = this.frameCounter > 1
+        ? Math.round((this.frameCounter * 1000) / (now - this.lastFpsTickMs)) : 0;
       this.frameCounter = 0;
       this.lastFpsTickMs = now;
     }
+    // The Host skips unchanged frames. Do not leave an old FPS estimate
+    // on the screen while the desktop is idle.
+    window.clearTimeout(this.fpsIdleTimer);
+    this.fpsIdleTimer = window.setTimeout(() => {
+      this.measuredFps = this.frameCounter = 0;
+      this.lastFpsTickMs = performance.now();
+      this.updateScreenHudText();
+    }, 1200);
     this.updateScreenHudText();
     this.scheduleScreenRedraw();
   }
@@ -733,6 +746,8 @@ class LanControlApp {
     floatDock.classList.toggle("hidden", !active);
     if (!active) {
       floatMenu.classList.add("hidden");
+      document.getElementById("screen-stage")!.classList.remove("tools-open");
+      document.getElementById("btn-float-menu-toggle")!.setAttribute("aria-expanded", "false");
     }
   }
 
@@ -840,10 +855,14 @@ class LanControlApp {
     const exitFullscreenBtn = document.getElementById("btn-exit-fullscreen")!;
 
     const syncTouchModeUi = () => {
+      this.cancelScreenPointers?.();
       for (const b of modeGroup.querySelectorAll<HTMLButtonElement>(".seg-btn")) {
         b.classList.toggle("active", b.dataset.touchMode === this.screenTouchMode);
       }
       floatModeBtn.textContent = this.screenTouchMode === "direct" ? "👆 直点" : "🖱️ 指针";
+      document.getElementById("screen-gesture-hint")!.textContent = this.screenTouchMode === "direct"
+        ? "长按拖动 · 双指轻点右键 · 双指缩放"
+        : "双击按住拖动 · 双指轻点右键 · 双指滚动";
     };
 
     const handleViewportChange = () => {
@@ -912,17 +931,21 @@ class LanControlApp {
       this.exitScreenFullscreen();
     });
     floatMenuToggle.addEventListener("click", () => {
-      floatMenu.classList.toggle("hidden");
+      const closed = floatMenu.classList.toggle("hidden");
+      stage.classList.toggle("tools-open", !closed);
+      floatMenuToggle.setAttribute("aria-expanded", String(!closed));
     });
     floatModeBtn.addEventListener("click", () => {
       this.screenTouchMode = this.screenTouchMode === "direct" ? "trackpad" : "direct";
       syncTouchModeUi();
     });
     floatRotateBtn.addEventListener("click", () => {
+      this.cancelScreenPointers?.();
       this.preferredPortraitRot = this.preferredPortraitRot === 90 ? 270 : 90;
       this.redrawScreenCanvas();
     });
     const toggleStretchOrReset = () => {
+      this.cancelScreenPointers?.();
       const stretchFill = this.screenTransform.toggleStretchOrResetZoom();
       saveStretchFillPref(stretchFill);
       this.screenView.syncScaleButton(this.screenTransform);
@@ -933,6 +956,16 @@ class LanControlApp {
 
     this.screenView.syncScaleButton(this.screenTransform);
     floatZoomResetBtn.addEventListener("click", toggleStretchOrReset);
+    document.getElementById("btn-float-cover")!.addEventListener("click", () => {
+      this.cancelScreenPointers?.();
+      const { width, height } = canvas.getBoundingClientRect();
+      const size = toLogicalViewportSize(width, height, this.currentScreenRotation(width, height));
+      this.screenTransform.reset();
+      this.screenTransform.zoom = coverZoom(size.width, size.height, this.latestFrameW, this.latestFrameH);
+      this.updateScreenHudText();
+      this.redrawScreenCanvas();
+      this.syncLiveScreenViewport(true);
+    });
 
     modeGroup.addEventListener("click", (ev) => {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-touch-mode]");
@@ -1066,24 +1099,8 @@ class LanControlApp {
       this.sendCommand(cmd);
     });
 
-    const overlayTrackpad = this.overlayTrackpad;
-    const directTouch = new DirectTouchGestureEngine();
-    let dragHoldTimer: number | null = null;
-    let rightClickTimer: number | null = null;
-
-    const clearDirectTimers = () => {
-      if (dragHoldTimer !== null) {
-        window.clearTimeout(dragHoldTimer);
-        dragHoldTimer = null;
-      }
-      if (rightClickTimer !== null) {
-        window.clearTimeout(rightClickTimer);
-        rightClickTimer = null;
-      }
-    };
-
     const toLogicalPoint = (clientX: number, clientY: number) => {
-      const bounds = stage.getBoundingClientRect();
+      const bounds = canvas.getBoundingClientRect();
       const rot = this.currentScreenRotation(bounds.width, bounds.height);
       return physicalPointToLogical(
         clientX - bounds.left,
@@ -1096,7 +1113,7 @@ class LanControlApp {
 
     const toNorm = (clientX: number, clientY: number) => {
       if (!this.latestFrameW || !this.latestFrameH) return null;
-      const bounds = stage.getBoundingClientRect();
+      const bounds = canvas.getBoundingClientRect();
       const rot = this.currentScreenRotation(bounds.width, bounds.height);
       return this.screenTransform.physicalClientToNormalized(
         clientX - bounds.left,
@@ -1112,9 +1129,10 @@ class LanControlApp {
     const emitDirectOutputs = (outputs: DirectTouchOutput[]) => {
       for (const item of outputs) {
         if (item.kind === "tap") {
-          this.sendCommand(
-            buildNormTapCommand(this.nextReqId(), item.normX, item.normY, item.button, item.clicks),
-          );
+          // Windows counts consecutive clicks itself. The first tap was sent
+          // immediately, so sending two more would select a line of text.
+          const clicks = this.currentSession?.hostPlatform === "windows" ? 1 : item.clicks;
+          this.sendCommand(buildNormTapCommand(this.nextReqId(), item.normX, item.normY, item.button, clicks));
           if (item.button === "left") {
             this.screenInputCtrl?.scheduleCaretProbe({ x: item.normX, y: item.normY });
           }
@@ -1137,6 +1155,7 @@ class LanControlApp {
             logicalSize.height,
             this.latestFrameW,
             this.latestFrameH,
+            item.anchor && toLogicalPoint(item.anchor.x, item.anchor.y),
           );
           this.updateScreenHudText();
           this.redrawScreenCanvas();
@@ -1154,90 +1173,24 @@ class LanControlApp {
       if (point) this.sendCommand(buildNormTapCommand(this.nextReqId(), point.x, point.y, button));
     }, (dx, dy) => this.sendPointerBinary(POINTER_OP.SCROLL, dx, dy, 0));
 
-    canvas.addEventListener("pointerdown", (ev) => {
-      const ts = eventTimeMs(ev);
-      canvas.setPointerCapture(ev.pointerId);
-      if (this.screenTouchMode === "trackpad") {
-        const lpt = toLogicalPoint(ev.clientX, ev.clientY);
-        const outs = overlayTrackpad.onPointerDown(ev.pointerId, lpt.x, lpt.y, ts);
-        this.emitTouchpadOutputs(outs);
-        return;
-      }
-
-      clearDirectTimers();
-      const outs = directTouch.onPointerDown(
-        ev.pointerId,
-        ev.clientX,
-        ev.clientY,
-        ev.pointerType,
-        ts,
-        toNorm,
-      );
-      emitDirectOutputs(outs);
-
-      if (ev.pointerType !== "mouse") {
-        dragHoldTimer = window.setTimeout(() => {
-          if (directTouch.onDragHoldTimer()) {
-            navigator.vibrate?.(10);
-          }
-        }, DIRECT_TOUCH_DRAG_HOLD_MS);
-        rightClickTimer = window.setTimeout(() => {
-          emitDirectOutputs(directTouch.onRightClickTimer(toNorm));
-        }, DIRECT_TOUCH_RIGHT_CLICK_MS);
-      }
+    this.cancelScreenPointers = bindScreenPointers({
+      canvas,
+      trackpad: this.overlayTrackpad,
+      useTrackpad: () => this.screenTouchMode === "trackpad",
+      toLogicalPoint,
+      toNorm,
+      rotation: () => this.currentScreenRotation(stage.clientWidth, stage.clientHeight),
+      zoom: () => this.screenTransform.zoom,
+      emitDirect: emitDirectOutputs,
+      emitTrackpad: outputs => this.emitTouchpadOutputs(outputs),
+      preview: (point, dragging) => this.screenView.previewDrag(point, dragging),
     });
-
-    canvas.addEventListener("pointermove", (ev) => {
-      const ts = eventTimeMs(ev);
-      if (this.screenTouchMode === "trackpad") {
-        const lpt = toLogicalPoint(ev.clientX, ev.clientY);
-        const outs = overlayTrackpad.onPointerMove(ev.pointerId, lpt.x, lpt.y, ts);
-        this.emitTouchpadOutputs(outs);
-        return;
-      }
-
-      const rot = this.currentScreenRotation(stage.clientWidth, stage.clientHeight);
-      const outs = directTouch.onPointerMove(
-        ev.pointerId,
-        ev.clientX,
-        ev.clientY,
-        ts,
-        rot,
-        this.screenTransform.zoom,
-        overlayTrackpad.getPreferences().naturalScroll,
-        toNorm,
-      );
-      if (outs.length > 0) {
-        clearDirectTimers();
-        emitDirectOutputs(outs);
-      }
+    window.addEventListener("blur", this.cancelScreenPointers);
+    window.addEventListener("pagehide", () => this.clearScreenFrame());
+    document.addEventListener("visibilitychange", () => {
+      if (this.activePanelId !== "screen") return;
+      this.syncScreenSubscription(!document.hidden);
     });
-
-    const endScreenPointer = (ev: PointerEvent, cancelled: boolean) => {
-      const ts = eventTimeMs(ev);
-      if (this.screenTouchMode === "trackpad") {
-        const outs = cancelled
-          ? overlayTrackpad.onPointerCancel(ev.pointerId)
-          : overlayTrackpad.onPointerUp(ev.pointerId, ts);
-        this.emitTouchpadOutputs(outs);
-        return;
-      }
-
-      clearDirectTimers();
-      emitDirectOutputs(
-        directTouch.onPointerUp(
-          ev.pointerId,
-          ev.clientX,
-          ev.clientY,
-          cancelled,
-          ts,
-          toNorm,
-        ),
-      );
-    };
-
-    canvas.addEventListener("pointerup", (ev) => endScreenPointer(ev, false));
-    canvas.addEventListener("pointercancel", (ev) => endScreenPointer(ev, true));
   }
 
   private emitTouchpadOutputs(outputs: TouchpadGestureOutput[]): void {
@@ -1312,9 +1265,10 @@ class LanControlApp {
       emitOutputs(engine.onPointerUp(ev.pointerId, eventTimeMs(ev)));
     });
 
-    surface.addEventListener("pointercancel", (ev) => {
-      emitOutputs(engine.onPointerCancel(ev.pointerId));
-    });
+    const cancelPointer = (ev: PointerEvent) => emitOutputs(engine.onPointerCancel(ev.pointerId));
+    surface.addEventListener("pointercancel", cancelPointer);
+    surface.addEventListener("lostpointercapture", cancelPointer);
+    window.addEventListener("blur", () => emitOutputs(engine.cancel()));
 
     document.getElementById("btn-left-click")!.addEventListener("click", () => {
       this.sendCommand(createCommand(this.nextReqId(), "pointer", "click", { button: "left" }));

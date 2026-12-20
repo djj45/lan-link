@@ -34,6 +34,82 @@ async fn chromium_checks_zero_install_pairing_over_plain_http() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "needs Playwright and Chromium on the test machine only"]
+async fn tablet_long_press_and_drag_reach_the_host_once_without_accidental_clicks() {
+    let script = "../web/tests/support/tablet.cjs";
+    let image = Command::new("node")
+        .args([script, "--frame"])
+        .output()
+        .unwrap();
+    assert!(
+        image.status.success(),
+        "{}",
+        String::from_utf8_lossy(&image.stderr)
+    );
+    assert!(image.stdout.starts_with(&[0xff, 0xd8]));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sink = SharedRecordingSink::default();
+    let screen = Arc::new(ScreenStreamManager::new_headless_for_test(Arc::new(
+        Mutex::new(None),
+    )));
+    let dir =
+        std::env::temp_dir().join(format!("lan-tablet-{}-{}", std::process::id(), addr.port()));
+    fs::create_dir(&dir).unwrap();
+    let state = AppState::with_port_screen_and_files(
+        PairingStore::new()
+            .with_lan_discovery(|| vec![NicCandidate::new("tablet", [172, 20, 10, 2].into())]),
+        CapabilityRegistry::with_defaults(),
+        Box::new(sink.clone()),
+        screen.clone(),
+        FileTransferStore::new(dir.clone()),
+        addr.port(),
+    );
+    let server = tokio::spawn(serve(listener, state));
+    let frames = tokio::spawn(async move {
+        loop {
+            if screen.subscriber_count() > 0 {
+                screen.inject_test_frame(&image.stdout, 2800, 1575);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    });
+    let result = Command::new("node")
+        .arg(script)
+        .arg(format!("http://{addr}"))
+        .output()
+        .unwrap();
+    frames.abort();
+    server.abort();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        sink.snapshot(),
+        [
+            "drag:Start:0.250,0.500",
+            "drag:Move:0.300,0.500",
+            "drag:Move:0.500,0.500",
+            "drag:End:0.500,0.500",
+            "tap:0.250,0.500:Right:1",
+            "tap:0.750,0.500:Left:1",
+            if cfg!(windows) {
+                "tap:0.750,0.500:Left:1"
+            } else {
+                "tap:0.750,0.500:Left:2"
+            },
+            "drag:Start:0.250,0.500",
+            "drag:Move:0.500,0.500",
+            "drag:End:0.500,0.500",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright and Chromium on the test machine only"]
 async fn switching_between_two_computers_keeps_credentials_and_input_separate() {
     let mut hosts = Vec::new();
     let mut test = Command::new("node");

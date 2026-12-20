@@ -87,6 +87,15 @@ fn scales_windows_displays_without_upscaling_or_overflow() {
         Native.output_size_for_viewport(3840, 2160, fit_vp, 1),
         Some((2800, 1575))
     );
+    let cover = Some(TargetViewport {
+        width: 3271,
+        height: 2150,
+        stretch: false,
+    });
+    assert_eq!(
+        Native.output_size_for_viewport(3840, 2160, cover, 1),
+        Some((3271, 1840))
+    );
     let stretch_vp = Some(TargetViewport {
         width: 2800,
         height: 1840,

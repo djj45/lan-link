@@ -55,7 +55,8 @@ async function main() {
     }
 
     const alice = await phone(browser);
-    await alice.page.goto(await scanURL());
+    const used = await scanURL();
+    await alice.page.goto(used);
     const id = await alice.connected();
     const windows = process.platform === "win32";
     assert.equal(await host.locator("#windows-help").isVisible(), windows);
@@ -74,6 +75,15 @@ async function main() {
     assert.equal(await alice.connected(), id);
     assert.equal(new Set(alice.sessions).size, 3);
     assert.equal(alice.requests.filter(path => path === "/api/pair").length, 1);
+
+    // A failed scan must not silently reuse the old connection. The original
+    // credential remains usable on a normal reload without a QR fragment.
+    await alice.page.goto(used);
+    await alice.page.getByText("配对未完成", { exact: true }).waitFor();
+    assert.match(await alice.page.locator("#pairing-banner").textContent(), /过期/);
+    assert.equal(alice.sessions.length, 3);
+    await alice.page.reload();
+    assert.equal(await alice.connected(), id);
 
     const bob = await phone(browser);
     await bob.page.goto(await scanURL());

@@ -156,6 +156,57 @@ async fn request(
 }
 
 #[tokio::test]
+async fn http_remote_is_bound_to_the_listener_and_disallows_cross_origin_browser_requests() {
+    let host = Host::start(PairingStore::new()).await;
+    let origin = format!("Origin: http://{}\r\n", host.addr);
+    assert_eq!(host.plain("/api/session/epoch", &origin, "").await.0, 200);
+    for headers in [
+        "Origin: null\r\n".to_string(),
+        "Origin: http://other.invalid\r\n".to_string(),
+        format!("Origin: https://{}\r\n", host.addr),
+        format!("{origin}{origin}"),
+        format!("Host: {}\r\n", host.addr),
+    ] {
+        for path in ["/", "/api/session/epoch", "/ws"] {
+            assert_eq!(host.plain(path, &headers, "").await.0, 403);
+        }
+    }
+    for name in [
+        "unrelated.test".into(),
+        format!("unrelated.test:{}", host.addr.port()),
+        format!("{}:80", host.addr),
+        format!("127.0.0.2:{}", host.addr.port()),
+    ] {
+        let stream = TcpStream::connect(host.addr).await.unwrap();
+        assert_eq!(request(stream, &name, "/", "", "").await.0, 403);
+    }
+    let mut stream = TcpStream::connect(host.addr).await.unwrap();
+    let name = format!("localhost:{}", host.addr.port());
+    let get = format!(
+        "GET / HTTP/1.1\r\nHost: {name}\r\nOrigin: http://{name}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(get.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    let head = reply.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200"));
+    for directive in [
+        "x-frame-options: deny",
+        "referrer-policy: no-referrer",
+        "x-content-type-options: nosniff",
+        "cache-control: no-store",
+        "content-security-policy:",
+        "frame-ancestors 'none'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        &format!("connect-src 'self' ws://{name};"),
+    ] {
+        assert!(head.contains(directive), "Missing {directive}");
+    }
+}
+
+#[tokio::test]
 async fn secure_mode_serves_only_verified_https_and_keeps_the_console_local() {
     let host = Host::start(PairingStore::new()).await;
     assert_eq!(host.plain("/", "", "").await.0, 200);

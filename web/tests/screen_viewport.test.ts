@@ -7,9 +7,11 @@ import {
   buildNormTapCommand,
   buildProbeCaretCommand,
   buildScreenSubscribeCommand,
+  coverZoom,
   decodeScreenFrame,
   DirectTouchGestureEngine,
   FullscreenStateController,
+  nativeScreenViewport,
   parseCaretProbe,
   physicalDeltaToLogical,
   resolveEffectiveRotation,
@@ -262,6 +264,35 @@ test("snaps 4K desktop on 2800x1840 tablet to integer physical pixels and toggle
     devW: 2772,
     devH: 1281,
   });
+});
+
+test("the tablet can fill both bars at natural aspect, pan to either edge and request matching pixels", () => {
+  const transform = new ScreenViewportTransform();
+  const viewport = [1120, 736, 2800, 1575] as const;
+  const factor = coverZoom(...viewport);
+  assert.equal(Math.round(factor * 100), 117);
+  assert.equal(coverZoom(736, 1120, 1575, 2800), factor);
+  transform.zoom = factor;
+  const rect = transform.computeImageRect(...viewport);
+  assert.ok(Math.abs(rect.height - 736) < 1e-9);
+  assert.equal(Math.round(rect.width * 2.5), 3271);
+  assert.equal(transform.stretchFill, false);
+  assert.deepEqual(nativeScreenViewport(2800, 1840, factor, false), {
+    width: 3271, height: 2150, stretch: false,
+  });
+  // The Host fits that window to 16:9. The returned bitmap needs no second resize.
+  const refit = transform.computeImageRect(1120, 736, 3271, 1840);
+  const rendered = snapRectToDevicePixels(refit, 1120, 736, 2800, 1840);
+  assert.equal(rendered.width, 3271);
+  assert.equal(rendered.height, 1840);
+  transform.applyPinchAndPan(1, 1000, 0, ...viewport);
+  assert.equal(transform.clientToNormalized(0, 368, ...viewport)?.x, 0);
+  transform.applyPinchAndPan(1, -1000, 0, ...viewport);
+  assert.equal(transform.clientToNormalized(1120, 368, ...viewport)?.x, 1);
+  assert.equal(transform.toggleStretchOrResetZoom(), false);
+  assert.equal(transform.zoom, 1);
+  assert.equal(transform.clientToNormalized(300, 51, ...viewport), null);
+  assert.equal(nativeScreenViewport(2800, 1840, 2, false), undefined);
 });
 
 test("direct-touch engine scrolls on immediate 1-finger swipe and drags only after long-press or double-tap", () => {

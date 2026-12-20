@@ -26,6 +26,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Clone)]
 pub(super) struct TlsAuthority(String);
 
+#[derive(Clone, Copy)]
+struct LocalEndpoint(SocketAddr);
+
 pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> io::Result<()> {
     let policies = state
         .pairing
@@ -66,6 +69,9 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> io::Result<()
         let mut changes = policies.clone();
         let policy = changes.borrow_and_update().clone();
         let router = router.clone();
+        let Ok(local_addr) = stream.local_addr() else {
+            continue;
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let _ = stream.set_nodelay(true);
@@ -80,25 +86,31 @@ pub async fn serve(listener: TcpListener, state: Arc<AppState>) -> io::Result<()
                 if prefix[0] != 0x16 {
                     // Console mode switches must be able to finish their response.
                     // Every Remote request is separately checked by the guard.
-                    http(stream, peer, router, None).await;
+                    http(stream, peer, local_addr, router, None).await;
                     return;
                 }
             }
             tokio::select! {
                 biased;
                 _ = changes.changed() => (),
-                _ = serve_remote(stream, peer, policy, router) => (),
+                _ = serve_remote(stream, peer, local_addr, policy, router) => (),
             }
         });
     }
 }
 
-async fn serve_remote(stream: TcpStream, peer: SocketAddr, policy: Arc<Policy>, router: Router) {
+async fn serve_remote(
+    stream: TcpStream,
+    peer: SocketAddr,
+    local_addr: SocketAddr,
+    policy: Arc<Policy>,
+    router: Router,
+) {
     if policy.mode() == Mode::Http {
-        http(stream, peer, router, None).await;
+        http(stream, peer, local_addr, router, None).await;
         return;
     }
-    let Ok(SocketAddr::V4(local)) = stream.local_addr() else {
+    let SocketAddr::V4(local) = local_addr else {
         return;
     };
     let Ok(acceptor) = policy.acceptor(*local.ip()) else {
@@ -114,18 +126,20 @@ async fn serve_remote(stream: TcpStream, peer: SocketAddr, policy: Arc<Policy>, 
         format!("{host}:{}", local.port())
     };
     if let Ok(Ok(tls)) = timeout(START_TIMEOUT, acceptor.accept(stream)).await {
-        http(tls, peer, router, Some(TlsAuthority(authority))).await;
+        http(tls, peer, local_addr, router, Some(TlsAuthority(authority))).await;
     }
 }
 
 async fn http(
     socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     peer: SocketAddr,
+    local_addr: SocketAddr,
     router: Router,
     tls: Option<TlsAuthority>,
 ) {
     let service = service_fn(move |mut request: hyper::Request<hyper::body::Incoming>| {
         request.extensions_mut().insert(ConnectInfo(peer));
+        request.extensions_mut().insert(LocalEndpoint(local_addr));
         if let Some(authority) = tls.clone() {
             request.extensions_mut().insert(authority);
         }
@@ -137,6 +151,64 @@ async fn http(
         .serve_connection(TokioIo::new(socket), service)
         .with_upgrades()
         .await;
+}
+
+// HTTP QR links use an IP literal. Build the browser policy only from the
+// accepted TCP address (or the configured TLS identity), never a forwarded host.
+fn remote_authority(request: &Request, tls: Option<&TlsAuthority>) -> Option<String> {
+    let headers = request.headers();
+    if headers.get_all(header::HOST).iter().count() > 1
+        || headers.get_all(header::ORIGIN).iter().count() > 1
+    {
+        return None;
+    }
+    let local = request.extensions().get::<LocalEndpoint>();
+    // Direct Router calls (no network listener) may omit Host. They cannot
+    // supply an Origin or contribute a host name to the response policy.
+    if local.is_none() && tls.is_none() && !headers.contains_key(header::ORIGIN) {
+        return Some(String::new());
+    }
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let (scheme, expected) = if let Some(TlsAuthority(expected)) = tls {
+        let candidate = if !expected.contains(':') {
+            host.strip_suffix(":443").unwrap_or(host)
+        } else {
+            host
+        };
+        if !candidate.eq_ignore_ascii_case(expected) {
+            return None;
+        }
+        ("https", expected.clone())
+    } else {
+        let LocalEndpoint(addr) = local?;
+        let mut name = match addr {
+            SocketAddr::V4(v4) => v4.ip().to_string(),
+            SocketAddr::V6(v6) => format!("[{}]", v6.ip()),
+        };
+        if addr.ip().is_loopback() && host.split(':').next()?.eq_ignore_ascii_case("localhost") {
+            name = "localhost".into();
+        }
+        let authority = if addr.port() == 80 {
+            name
+        } else {
+            format!("{name}:{}", addr.port())
+        };
+        let candidate = if addr.port() == 80 {
+            host.strip_suffix(":80").unwrap_or(host)
+        } else {
+            host
+        };
+        if !candidate.eq_ignore_ascii_case(&authority) {
+            return None;
+        }
+        ("http", authority)
+    };
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if origin != format!("{scheme}://{expected}").as_str() {
+            return None;
+        }
+    }
+    Some(expected)
 }
 
 pub(super) async fn guard(
@@ -156,32 +228,8 @@ pub(super) async fn guard(
     if (mode == Mode::Https) != actual.is_some() {
         return deny();
     }
-    let authority = if let Some(TlsAuthority(expected)) = actual {
-        let headers = request.headers();
-        let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
-            return deny();
-        };
-        // Only the default port can be omitted. Don't normalize a second
-        // port suffix on a non-default authority.
-        let host = if !expected.contains(':') {
-            host.strip_suffix(":443").unwrap_or(host)
-        } else {
-            host
-        };
-        if headers.get_all(header::HOST).iter().count() != 1
-            || headers.get_all(header::ORIGIN).iter().count() > 1
-            || !host.eq_ignore_ascii_case(expected)
-        {
-            return deny();
-        }
-        if let Some(origin) = headers.get(header::ORIGIN) {
-            if origin != format!("https://{expected}").as_str() {
-                return deny();
-            }
-        }
-        Some(expected.clone())
-    } else {
-        None
+    let Some(host) = remote_authority(&request, actual) else {
+        return deny();
     };
 
     let mut response = tokio::select! {
@@ -189,28 +237,33 @@ pub(super) async fn guard(
         _ = changes.changed() => return deny(),
         response = next.run(request) => response,
     };
-    if let Some(host) = authority {
-        let h = response.headers_mut();
-        h.insert(
-            header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
-        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-        h.insert(
-            header::X_CONTENT_TYPE_OPTIONS,
-            HeaderValue::from_static("nosniff"),
-        );
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        let csp = format!(
-            "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
-             connect-src 'self' wss://{host}; style-src 'self' 'unsafe-inline'; \
-             img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; \
-             frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-        );
-        h.insert(
-            header::CONTENT_SECURITY_POLICY,
-            csp.parse().expect("validated HTTPS authority"),
-        );
-    }
+    let h = response.headers_mut();
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let socket = if host.is_empty() {
+        String::new()
+    } else if mode == Mode::Https {
+        format!(" wss://{host}")
+    } else {
+        format!(" ws://{host}")
+    };
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+         connect-src 'self'{socket}; style-src 'self'; \
+         img-src 'self' blob: data:; media-src 'self' blob:; object-src 'none'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        csp.parse().expect("validated Remote authority"),
+    );
     response
 }

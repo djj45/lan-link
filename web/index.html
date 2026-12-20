@@ -122,7 +122,8 @@
           </div>
 
           <div class="screen-stage" id="screen-stage" data-rot="0">
-            <canvas id="screen-canvas"></canvas>
+            <canvas id="screen-canvas" draggable="false" aria-describedby="screen-gesture-hint"></canvas>
+            <canvas id="screen-drag-preview" class="hidden" aria-hidden="true"></canvas>
             <div class="screen-hud" id="screen-hud">等待电脑画面…</div>
 
             <div class="screen-float-dock hidden" id="screen-float-dock">
@@ -133,14 +134,16 @@
                 </button>
                 <button type="button" class="float-chip" id="btn-float-kb">⌨️ 键盘</button>
                 <button type="button" class="float-chip hidden" id="btn-float-rotate">↻ 翻转</button>
+                <button type="button" class="float-chip hidden" id="btn-float-cover" title="保持比例放大，单指平移查看边缘">等比放大</button>
                 <button type="button" class="float-chip" id="btn-float-zoom-reset">铺满</button>
               </div>
-              <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="更多工具">
+              <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="更多工具" aria-controls="screen-float-menu" aria-expanded="false">
                 ☰
               </button>
-              <button type="button" class="float-exit-btn" id="btn-exit-fullscreen">
-                ✕ 退出全屏
+              <button type="button" class="float-exit-btn" id="btn-exit-fullscreen" aria-label="退出全屏">
+                ✕<span> 退出全屏</span>
               </button>
+              <div id="screen-gesture-hint">长按拖动 · 双指轻点右键 · 双指缩放</div>
             </div>
 
             <div class="screen-perm-card hidden" id="screen-perm-card">

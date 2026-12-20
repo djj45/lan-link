@@ -106,7 +106,7 @@ export function extractPairingFromHash(hash: string): QrPairingFragment | null {
   const params = new URLSearchParams(trimmed);
   const ticket = params.get("ticket")?.trim() ?? "";
   const pk = params.get("pk")?.trim() ?? "";
-  if (!ticket || !pk) {
+  if (!ticket || !pk || params.getAll("ticket").length !== 1 || params.getAll("pk").length !== 1) {
     return null;
   }
   return { ticket, hostPubKeyB64: pk };
@@ -205,6 +205,8 @@ export async function performEncryptedPairing(
 
     const resp = await fetch("/api/pair", {
       method: "POST",
+      cache: "no-store",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         deviceId,
