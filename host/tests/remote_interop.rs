@@ -35,9 +35,36 @@ async fn chromium_checks_zero_install_pairing_over_plain_http() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "needs Playwright and Chromium on the test machine only"]
 async fn tablet_long_press_and_drag_reach_the_host_once_without_accidental_clicks() {
-    let script = "../web/tests/support/tablet.cjs";
+    let events = exercise_screen("tablet", "--frame").await;
+    assert_tablet_events(events);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
+async fn desktop_fullscreen_cursor_and_diagnostic_export() {
+    let events = exercise_screen("desktop", "--png").await;
+    for expected in [
+        "absolute:0.250,0.500",
+        "absolute:0.500,1.000",
+        "tap:0.750,0.500:Right:1",
+        "drag:Start:0.250,0.500",
+        "absolute:0.375,0.500",
+        "drag:End:0.500,0.500",
+    ] {
+        // An odd-height viewport has a half-pixel midpoint. WebKit truncates
+        // the input event there. The actual bottom edge must still be 1.000.
+        let truncated = expected.replace(",0.500", ",0.499");
+        assert!(
+            events.iter().any(|e| e == expected || e == &truncated),
+            "{expected} in {events:?}"
+        );
+    }
+    assert!(!events.iter().any(|e| e.starts_with("move:")), "{events:?}");
+}
+
+async fn exercise_screen(script: &str, format: &str) -> Vec<String> {
     let image = Command::new("node")
-        .args([script, "--frame"])
+        .args(["../web/tests/support/tablet.cjs", format])
         .output()
         .unwrap();
     assert!(
@@ -45,7 +72,11 @@ async fn tablet_long_press_and_drag_reach_the_host_once_without_accidental_click
         "{}",
         String::from_utf8_lossy(&image.stderr)
     );
-    assert!(image.stdout.starts_with(&[0xff, 0xd8]));
+    assert!(image.stdout.starts_with(if format == "--png" {
+        &[0x89, 0x50]
+    } else {
+        &[0xff, 0xd8]
+    }));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -75,7 +106,7 @@ async fn tablet_long_press_and_drag_reach_the_host_once_without_accidental_click
         }
     });
     let result = Command::new("node")
-        .arg(script)
+        .arg(format!("../web/tests/support/{script}.cjs"))
         .arg(format!("http://{addr}"))
         .output()
         .unwrap();
@@ -87,8 +118,12 @@ async fn tablet_long_press_and_drag_reach_the_host_once_without_accidental_click
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    sink.snapshot()
+}
+
+fn assert_tablet_events(events: Vec<String>) {
     assert_eq!(
-        sink.snapshot(),
+        events,
         [
             "drag:Start:0.250,0.500",
             "drag:Move:0.300,0.500",
@@ -105,6 +140,40 @@ async fn tablet_long_press_and_drag_reach_the_host_once_without_accidental_click
             "drag:Move:0.500,0.500",
             "drag:End:0.500,0.500",
         ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright and Chromium on the test machine only"]
+async fn direct_join_opens_the_approved_remote_in_a_browser() {
+    let mut hosts = Vec::new();
+    let mut test = Command::new("node");
+    test.arg("../web/tests/support/lan_join.cjs");
+    for _ in 0..2 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut state = AppState::new(
+            PairingStore::new()
+                .with_lan_discovery(|| vec![NicCandidate::new("test", [192, 168, 8, 40].into())]),
+            CapabilityRegistry::with_defaults(),
+            Box::new(SharedRecordingSink::default()),
+        );
+        Arc::get_mut(&mut state).unwrap().port = addr.port();
+        let dir = state.files.root_dir().to_owned();
+        hosts.push((tokio::spawn(serve(listener, state)), dir));
+        test.arg(format!("http://{addr}"));
+    }
+    let result = test.output().unwrap();
+    for (task, dir) in hosts {
+        task.abort();
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
     );
 }
 
@@ -167,6 +236,12 @@ async fn switching_between_two_computers_keeps_credentials_and_input_separate() 
         ]
     );
     assert_eq!(hosts[1].1.snapshot(), ["click:Right"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
+async fn pasted_images_require_confirmation_and_copy_after_transfer() {
+    exercise_remote("image_paste.cjs", &["paste"]).await;
 }
 
 async fn exercise_remote(script: &str, phases: &[&str]) {

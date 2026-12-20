@@ -99,7 +99,8 @@ body.kb-open .tabbar {
 }
 #open-computers .status-dot { flex-shrink: 0; }
 @media (max-width: 365px) {
-  #latency-pill { display: none; }
+  .topbar { padding-inline: 8px; }
+  .topbar-meta .latency-pill { padding-inline: 5px; font-size: 11px; }
 }
 
 .status-dot {
@@ -129,7 +130,7 @@ body.kb-open .tabbar {
   cursor: pointer;
 }
 
-#security-details, #computers {
+.utility-dialog, #security-details, #computers {
   width: min(360px, calc(100% - 32px));
   border: 1px solid var(--border);
   background: var(--surface);
@@ -138,7 +139,15 @@ body.kb-open .tabbar {
   border-radius: 18px;
 }
 
-#security-details::backdrop, #computers::backdrop { background: rgb(0 0 0 / 60%); }
+.utility-dialog { width: min(460px, calc(100% - 24px)); max-height: 90dvh; overflow: auto; }
+.utility-dialog h2 { margin: 0; font-size: 18px; }
+.utility-dialog p { color: #c1cbdd; line-height: 1.6; font-size: 14px; }
+.utility-dialog p:empty { display: none; }
+.utility-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.utility-actions .action-btn { flex: 1; }
+#diag-summary { font-variant-numeric: tabular-nums; color: #92dfc5; }
+#diag-output { width: 100%; height: 92px; font: 12px monospace; user-select: text; -webkit-user-select: text; }
+.utility-dialog::backdrop, #security-details::backdrop, #computers::backdrop { background: rgb(0 0 0 / 60%); }
 #security-details h2, #computers h2 { margin: 0; font-size: 17px; line-height: 1.5; }
 #security-details p, #computers p { color: #c1cbdd; line-height: 1.65; font-size: 14px; }
 #security-details button { width: 100%; }
@@ -212,6 +221,30 @@ body.kb-open .tabbar {
 .hidden {
   display: none !important;
 }
+
+#pairing-manual {
+  margin: 10px 12px 0;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+#pairing-manual > div { display: flex; gap: 8px; margin-top: 6px; }
+#pairing-manual input {
+  flex: 1;
+  min-width: 0;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  font-size: 16px;
+  -webkit-text-security: disc;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#pairing-manual input::placeholder { -webkit-text-security: none; font-size: 14px; }
+#pairing-manual button { flex: 0 0 auto; min-width: 72px; }
 
 .peer-drop-toast {
   position: fixed;
@@ -617,6 +650,15 @@ body.kb-open .tabbar {
   border: 1px solid var(--border);
 }
 
+.image-previews { display: grid; gap: 8px; max-height: 46dvh; overflow: auto; }
+.image-previews img { max-width: 100%; max-height: 42dvh; margin: auto; user-select: auto; -webkit-user-select: auto; -webkit-touch-callout: default; }
+.image-dialog h2 { overflow-wrap: anywhere; }
+.image-dialog button:disabled { opacity: .55; }
+@media (max-width: 430px) {
+  .shared-file-row { flex-wrap: wrap; }
+  .shared-file-row .shared-file-info { flex-basis: 100%; }
+}
+
 .shared-file-info {
   min-width: 0;
   flex: 1;
@@ -893,6 +935,7 @@ body.kb-open .tabbar {
 body.screen-immersive .topbar,
 body.screen-immersive .tabbar,
 body.screen-immersive .screen-toolbar,
+body.screen-immersive #pairing-manual,
 body.screen-immersive #pairing-banner {
   display: none !important;
 }
@@ -957,6 +1000,19 @@ body.screen-immersive .screen-stage {
 }
 
 .float-menu.hidden ~ #screen-gesture-hint { display: none; }
+
+@media (max-width: 699px) {
+  .float-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    width: min(350px, calc(100vw - 24px));
+    max-height: calc(100dvh - 72px);
+    overflow-y: auto;
+  }
+  .tools-open #screen-gesture-hint { display: none; }
+  .float-menu .float-chip { min-height: 34px; }
+}
 
 @media (min-width: 900px) {
   #screen-gesture-hint {
@@ -1178,6 +1234,14 @@ body.screen-immersive.kb-open .screen-mini-kb {
   font-size: 15px;
   user-select: text;
   -webkit-user-select: text;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  body.screen-immersive .screen-float-dock { top: max(3px, env(safe-area-inset-top, 0px)); }
+  body.screen-immersive .float-menu { padding-block: 3px; }
+  body.screen-immersive:not(.kb-open) .screen-mini-kb { bottom: 3px; padding: 3px 6px; }
+  body.screen-immersive:not(.kb-open) .screen-mini-kb > * { min-height: 0; height: 32px; padding-block: 4px; }
+  body.screen-immersive:not(.kb-open) .no-keyboard-space ~ .screen-mini-kb { top: 54px; bottom: auto; }
 }
 
 .tabbar {

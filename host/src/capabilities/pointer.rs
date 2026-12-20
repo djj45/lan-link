@@ -3,9 +3,9 @@ use super::{Capability, CapabilityError, CommandArgs, DragPhase, InputSink, Mous
 pub struct PointerCapability;
 
 fn parse_norm_coord(args: &CommandArgs, key: &'static str) -> Result<f64, CapabilityError> {
-    let raw = args
-        .get(key)
-        .ok_or(CapabilityError::InvalidArgument("missing normalized coordinate"))?;
+    let raw = args.get(key).ok_or(CapabilityError::InvalidArgument(
+        "missing normalized coordinate",
+    ))?;
     let val: f64 = raw
         .parse()
         .map_err(|_| CapabilityError::InvalidArgument("invalid coordinate float"))?;
@@ -45,7 +45,11 @@ impl Capability for PointerCapability {
                 let pressed = match args.get("active").map(String::as_str) {
                     Some("true") => true,
                     Some("false") => false,
-                    _ => return Err(CapabilityError::InvalidArgument("active must be true/false")),
+                    _ => {
+                        return Err(CapabilityError::InvalidArgument(
+                            "active must be true/false",
+                        ))
+                    }
                 };
                 sink.set_mouse_button(MouseButton::Left, pressed);
                 Ok(None)
@@ -75,7 +79,11 @@ impl Capability for PointerCapability {
                     Some("start") => DragPhase::Start,
                     Some("move") => DragPhase::Move,
                     Some("end") => DragPhase::End,
-                    _ => return Err(CapabilityError::InvalidArgument("phase must be start/move/end")),
+                    _ => {
+                        return Err(CapabilityError::InvalidArgument(
+                            "phase must be start/move/end",
+                        ))
+                    }
                 };
                 sink.drag_pointer_norm(phase, nx, ny);
                 Ok(None)

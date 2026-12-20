@@ -22,7 +22,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{watch, Semaphore};
 use zeroize::Zeroizing;
 
-use crate::capabilities::{CapabilityError, CapabilityRegistry, Command, InputSink, MouseButton};
+use crate::capabilities::{
+    CapabilityError, CapabilityRegistry, Command, InputSink, MouseButton, PointerOp,
+};
 use crate::crypto::{
     base64url_decode, build_lancry1_header, derive_lancry1_key, derive_subkey,
     encrypt_lancry1_chunk, http_exchange_key, open_b64_token, random_bytes, seal_b64_token,
@@ -33,11 +35,11 @@ use crate::file_transfer::{default_transfer_dir, FileTransferStore};
 use crate::lan_join::{LanJoinHub, PollOutcome};
 use crate::pairing::{unix_now_ms, unix_now_sec, Access, PairingStore};
 use crate::peer_hub::{FileShareOrigin, OnlinePeerInfo, PeerBusEvent, PeerHub};
-use crate::transport::Mode;
 use crate::screen_stream::{
     check_screen_capture_permission, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
     ScreenStreamConfig, ScreenStreamManager, TargetViewport,
 };
+use crate::transport::Mode;
 
 macro_rules! web_asset {
     ($file:literal) => {
@@ -69,6 +71,7 @@ const ASSET_DECK_JS: &str = web_asset!("assets/capabilities/deck.js");
 const ASSET_CLIPBOARD_JS: &str = web_asset!("assets/capabilities/clipboard.js");
 const ASSET_SCREEN_JS: &str = web_asset!("assets/capabilities/screen.js");
 const ASSET_SCREEN_GESTURES_JS: &str = web_asset!("assets/capabilities/screen_gestures.js");
+const ASSET_IMAGE_TRANSFER_JS: &str = web_asset!("assets/capabilities/image_transfer.js");
 const ASSET_FILES_JS: &str = web_asset!("assets/capabilities/files.js");
 const ASSET_PEERS_JS: &str = web_asset!("assets/capabilities/peers.js");
 const ASSET_COMPUTERS_JS: &str = web_asset!("assets/capabilities/computers.js");
@@ -317,8 +320,10 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/deck.js" => Some(ASSET_DECK_JS),
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),
+        "capabilities/diagnostics.js" => Some(web_asset!("assets/capabilities/diagnostics.js")),
         "capabilities/screen_gestures.js" => Some(ASSET_SCREEN_GESTURES_JS),
         "capabilities/files.js" => Some(ASSET_FILES_JS),
+        "capabilities/image_transfer.js" => Some(ASSET_IMAGE_TRANSFER_JS),
         "capabilities/peers.js" => Some(ASSET_PEERS_JS),
         "capabilities/computers.js" => Some(ASSET_COMPUTERS_JS),
         "capabilities/transfer_ui.js" => Some(ASSET_TRANSFER_UI_JS),
@@ -872,11 +877,7 @@ async fn api_join_request(
         &host_pub,
         now,
     ) {
-        Ok(accepted) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(accepted),
-        )
-            .into_response(),
+        Ok(accepted) => ([(header::CACHE_CONTROL, "no-store")], Json(accepted)).into_response(),
         Err(reason) => (
             reason.status_code(),
             Json(serde_json::json!({ "ok": false, "error": reason.as_code() })),
@@ -1116,14 +1117,14 @@ impl Drop for PresenceGuard {
 
 struct ScreenSubGuard {
     screen: Arc<ScreenStreamManager>,
-    subscribed: bool,
+    viewer: Option<u64>,
 }
 
 impl ScreenSubGuard {
     fn new(screen: Arc<ScreenStreamManager>) -> Self {
         Self {
             screen,
-            subscribed: false,
+            viewer: None,
         }
     }
 
@@ -1133,29 +1134,30 @@ impl ScreenSubGuard {
         viewport: Option<TargetViewport>,
         rx_slot: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>,
     ) {
-        if !self.subscribed {
-            let rx = self.screen.subscribe_with_viewport(cfg, viewport);
-            *rx_slot = Some(rx);
-            self.subscribed = true;
+        if let Some(id) = self.viewer {
+            self.screen.update_viewer(Some(id), cfg, viewport);
         } else {
-            self.screen.reconfigure_with_viewport(cfg, viewport);
+            let (id, rx) = self.screen.subscribe_viewer(cfg, viewport);
+            *rx_slot = Some(rx);
+            self.viewer = Some(id);
         }
     }
 
     fn unsubscribe(&mut self, rx_slot: &mut Option<watch::Receiver<Option<Arc<ScreenFrame>>>>) {
-        if self.subscribed {
-            self.screen.unsubscribe();
-            self.subscribed = false;
-            *rx_slot = None;
+        self.release();
+        *rx_slot = None;
+    }
+
+    fn release(&mut self) {
+        if let Some(id) = self.viewer.take() {
+            self.screen.remove_viewer(Some(id));
         }
     }
 }
 
 impl Drop for ScreenSubGuard {
     fn drop(&mut self) {
-        if self.subscribed {
-            self.screen.unsubscribe();
-        }
+        self.release();
     }
 }
 
@@ -1325,6 +1327,10 @@ async fn handle_control_session(
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE);
                         if kind == WS_KIND_BINARY {
                             if access != Access::Control { continue; }
+                            if plain.first() == Some(&(PointerOp::MoveAbsolute as u8))
+                                && !screen_rx.as_ref().is_some_and(|rx| rx.borrow().is_some()) {
+                                continue;
+                            }
                             let mut sink = state.sink.lock().expect("sink lock");
                             if revoked.has_changed().is_err() { break; }
                             let _ = state.capabilities.handle_pointer_bytes(&plain, &mut **sink);
@@ -1359,9 +1365,12 @@ async fn handle_control_session(
                                     if cmd.cap == "screen" && (cmd.action == "subscribe" || cmd.action == "unsubscribe") {
                                         let mut initial_frame: Option<Arc<ScreenFrame>> = None;
                                         if cmd.action == "subscribe" {
-                                            let was_subscribed = screen_guard.subscribed;
+                                            let was_subscribed = screen_guard.viewer.is_some();
                                             let (cfg, vp, flow_ack) = ScreenStreamConfig::from_subscribe_args(&cmd.args);
                                             screen_flow.reset(flow_ack, cfg.preset);
+                                            if cmd.args.get("queue").is_some_and(|v| v == "latest") {
+                                                screen_flow.max_in_flight = 1;
+                                            }
                                             screen_guard.subscribe_or_update(cfg, vp, &mut screen_rx);
                                             if !was_subscribed {
                                                 if let Some(rx) = &mut screen_rx {
@@ -1374,7 +1383,7 @@ async fn handle_control_session(
                                         }
 
                                         let status_json = serde_json::json!({
-                                            "subscribed": screen_guard.subscribed,
+                                            "subscribed": screen_guard.viewer.is_some(),
                                             "screenCaptureGranted": check_screen_capture_permission(),
                                         })
                                         .to_string();

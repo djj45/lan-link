@@ -31,6 +31,7 @@ tokio-tungstenite = "0.26"
 
 [target.'cfg(windows)'.dependencies]
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+png = "0.18"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security",
     "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com",

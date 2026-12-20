@@ -19,7 +19,7 @@ export type TouchpadGestureOutput =
 export function bindDesktopMouse(
   surface: HTMLElement,
   click: (button: "right" | "middle", event: PointerEvent) => void,
-  scroll: (dx: number, dy: number) => void,
+  scroll: (dx: number, dy: number, event: WheelEvent) => void,
 ): void {
   const secondary = (event: PointerEvent) => {
     if (event.pointerType !== "mouse" || (event.button !== 1 && event.button !== 2)) return;
@@ -40,7 +40,7 @@ export function bindDesktopMouse(
     if (event.ctrlKey || event.metaKey) return;
     event.preventDefault();
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? surface.clientHeight : 1;
-    scroll(-Math.round(event.deltaX * unit), -Math.round(event.deltaY * unit));
+    scroll(-Math.round(event.deltaX * unit), -Math.round(event.deltaY * unit), event);
   }, { passive: false });
 }
 

@@ -22,7 +22,8 @@ use windows_sys::Win32::{
 
 use self::dxgi::{DxgiCapture, DxgiError, DxgiStep};
 use super::{
-    CapturePlan, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset, SharedCaptureContext,
+    CapturePlan, DesktopStream, LogicalDisplayRect, ScreenFrame, ScreenQualityPreset,
+    SharedCaptureContext,
 };
 use crate::windows_desktop::interactive;
 
@@ -137,6 +138,47 @@ fn encode_bgra_jpeg(
     let mut encoder = Encoder::new(&mut *jpeg, quality);
     encoder.set_sampling_factor(sampling);
     encoder.encode(pixels, w, h, ColorType::Bgra).ok()
+}
+
+// Lossless text frames are opt-in and sent only when movement has stopped.
+// Keep photos or noisy desktops from blocking the next motion frame on Wi-Fi.
+const MAX_STILL_BYTES: usize = 3 * 1024 * 1024;
+
+fn encode_still_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>) -> Option<()> {
+    let (w, h) = size;
+    if !(1..=4096).contains(&w)
+        || !(1..=4096).contains(&h)
+        || pixels.len() != usize::from(w) * usize::from(h) * 4
+    {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(pixels.len() / 4 * 3);
+    for bgra in pixels.as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[bgra[2], bgra[1], bgra[0]]);
+    }
+    out.clear();
+    let mut encoder = png::Encoder::new(&mut *out, w.into(), h.into());
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder.set_filter(png::Filter::Sub);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&rgb).ok()?;
+    writer.finish().ok()?;
+    (out.len() <= MAX_STILL_BYTES).then_some(())
+}
+
+fn motion_size(desktop: DesktopStream, size: (u16, u16)) -> (u16, u16) {
+    if desktop != DesktopStream::Adaptive {
+        return size;
+    }
+    let scale = 1.0_f64
+        .min(1920.0 / f64::from(size.0))
+        .min(1080.0 / f64::from(size.1));
+    (
+        (f64::from(size.0) * scale).round().max(1.0) as u16,
+        (f64::from(size.1) * scale).round().max(1.0) as u16,
+    )
 }
 
 fn build_screen_frame(
@@ -297,7 +339,7 @@ impl Surface {
         }
     }
 
-    fn capture(&mut self, r: SysRect) -> Option<&[u8]> {
+    fn capture(&mut self, r: SysRect, draw_cursor: bool) -> Option<&[u8]> {
         let (width, height) = (i32::from(self.size.0), i32::from(self.size.1));
         let (sw, sh) = (r.right - r.left, r.bottom - r.top);
         unsafe {
@@ -336,7 +378,9 @@ impl Surface {
             if ok == 0 {
                 return None;
             }
-            self.cursor(r);
+            if draw_cursor {
+                self.cursor(r);
+            }
             if GdiFlush() == 0 {
                 return None;
             }
@@ -423,6 +467,7 @@ struct EncodeJob {
     size: (u16, u16),
     quality: u8,
     sampling: SamplingFactor,
+    lossless: bool,
     pixels: Vec<u8>,
 }
 
@@ -494,6 +539,7 @@ impl EncodePool {
         logical_rect: LogicalDisplayRect,
         size: (u16, u16),
         params: (u8, SamplingFactor),
+        lossless: bool,
         src_pixels: &[u8],
     ) {
         let (quality, sampling) = params;
@@ -527,6 +573,7 @@ impl EncodePool {
             size,
             quality,
             sampling,
+            lossless,
             pixels: buf,
         }) {
             state.recycle(superseded.pixels);
@@ -554,7 +601,7 @@ impl Drop for EncodePool {
 
 fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedCaptureContext>) {
     let (lock, cv) = &*shared;
-    let mut jpeg_buf = Vec::<u8>::with_capacity(512 * 1024);
+    let mut encoded_buf = Vec::<u8>::with_capacity(512 * 1024);
     loop {
         let job = {
             let mut state = lock.lock().expect("encode pool lock");
@@ -569,18 +616,26 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
             }
         };
 
-        let encoded = encode_bgra_jpeg(
-            &job.pixels,
-            job.size.0,
-            job.size.1,
-            job.quality,
-            job.sampling,
-            &mut jpeg_buf,
-        );
+        let encoded = if job.lossless {
+            encode_still_png(&job.pixels, job.size, &mut encoded_buf)
+        } else {
+            None
+        }
+        .or_else(|| {
+            encode_bgra_jpeg(
+                &job.pixels,
+                job.size.0,
+                job.size.1,
+                job.quality,
+                job.sampling,
+                &mut encoded_buf,
+            )
+        });
 
         let mut state = lock.lock().expect("encode pool lock");
         let valid = !state.stopped
             && state.generation == job.generation
+            && (!job.lossless || job.order == state.next_order)
             && job.order > state.last_published_order
             && encoded.is_some()
             && interactive();
@@ -594,7 +649,7 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
                 job.size.0,
                 job.size.1,
                 job.logical_rect,
-                &jpeg_buf,
+                &encoded_buf,
             );
             publish_frame(&ctx, frame);
         }
@@ -651,6 +706,8 @@ impl Worker {
                 let mut active_rect: Option<SysRect> = None;
                 let mut active_size: Option<(u16, u16)> = None;
                 let mut active_preset: Option<ScreenQualityPreset> = None;
+                let mut active_desktop = DesktopStream::Shared;
+                let mut settled = false;
                 let mut sent_initial_fallback = false;
                 let mut next_capture_at: Option<Instant> = None;
                 let mut pending_settle_at: Option<Instant> = None;
@@ -685,7 +742,7 @@ impl Worker {
                         None
                     };
 
-                    let Some((disp_idx, disp_count, r, size)) = target else {
+                    let Some((disp_idx, disp_count, r, still_size)) = target else {
                         // Release stale screen data while locked. Retry after unlock
                         // or monitor hot-plug without requiring another pairing.
                         pool.invalidate();
@@ -711,9 +768,25 @@ impl Worker {
                         continue;
                     };
 
-                    let rect_changed = active_rect.is_none_or(|prev| !rect_eq(prev, r));
-                    let size_changed = active_size != Some(size);
+                    let draw_cursor = config.desktop == DesktopStream::Shared;
+                    let lossless = matches!(
+                        config.desktop,
+                        DesktopStream::Text | DesktopStream::Adaptive
+                    );
+                    let size = motion_size(config.desktop, still_size);
+                    let motion_preset = if config.desktop == DesktopStream::Adaptive {
+                        ScreenQualityPreset::Balanced
+                    } else {
+                        config.preset
+                    };
+                    let rect_changed = active_rect.is_none_or(|prev| !rect_eq(prev, r))
+                        || active_desktop != config.desktop;
+                    let size_changed = active_size != Some(still_size);
                     let preset_changed = active_preset != Some(config.preset);
+                    active_desktop = config.desktop;
+                    if rect_changed || size_changed || preset_changed {
+                        settled = false;
+                    }
                     let logical_rect = logical_rect_from(r);
 
                     if rect_changed {
@@ -725,7 +798,7 @@ impl Worker {
                         next_capture_at = None;
                         pending_settle_at = None;
                         active_rect = Some(r);
-                        active_size = Some(size);
+                        active_size = Some(still_size);
                         active_preset = Some(config.preset);
                     } else if size_changed || preset_changed {
                         pool.invalidate();
@@ -733,7 +806,7 @@ impl Worker {
                         last_gdi_hash = None;
                         next_capture_at = None;
                         pending_settle_at = None;
-                        active_size = Some(size);
+                        active_size = Some(still_size);
                         active_preset = Some(config.preset);
 
                         if let Some(cap) = dxgi.as_mut() {
@@ -745,7 +818,7 @@ impl Worker {
                             match rescaled {
                                 Ok(true) => {
                                     let params = windows_jpeg_params(
-                                        config.preset,
+                                        motion_preset,
                                         size,
                                         FrameMotion::Settled,
                                     );
@@ -754,8 +827,11 @@ impl Worker {
                                         logical_rect,
                                         size,
                                         params,
+                                        false,
                                         cap.pixels(),
                                     );
+                                    pending_settle_at =
+                                        lossless.then(|| Instant::now() + SETTLE_DELAY);
                                 }
                                 Ok(false) => {
                                     sent_initial_fallback = false;
@@ -771,7 +847,7 @@ impl Worker {
                     }
 
                     if dxgi.is_none() && Instant::now() >= dxgi_retry_after {
-                        match DxgiCapture::new(r, size) {
+                        match DxgiCapture::new(r, size, draw_cursor) {
                             Ok(cap) => {
                                 dxgi = Some(cap);
                                 gdi = None;
@@ -820,64 +896,84 @@ impl Worker {
                                 } else {
                                     FrameMotion::Minor
                                 };
-                                let params = windows_jpeg_params(config.preset, size, motion);
+                                // Don't alternate between two resolutions on every caret blink.
+                                // Keep isolated small changes at full size once motion has settled.
+                                let detailed = lossless
+                                    && settled
+                                    && !major_motion
+                                    && pending_settle_at.is_none();
+                                let high = detailed
+                                    .then(|| cap.still_pixels(still_size).ok())
+                                    .flatten();
+                                let (pixels, frame_size, preset) = if let Some(pixels) = high {
+                                    (pixels, still_size, config.preset)
+                                } else {
+                                    (cap.pixels(), size, motion_preset)
+                                };
+                                let params = windows_jpeg_params(preset, frame_size, motion);
                                 pool.submit(
                                     (disp_idx, disp_count),
                                     logical_rect,
-                                    size,
+                                    frame_size,
                                     params,
-                                    cap.pixels(),
+                                    false,
+                                    pixels,
                                 );
+                                settled = false;
                                 next_capture_at = Some(acquired_at + pace_interval);
-                                pending_settle_at = needs_settle_after(config.preset, size, motion)
-                                    .then(|| Instant::now() + SETTLE_DELAY);
+                                pending_settle_at = (lossless
+                                    || needs_settle_after(config.preset, size, motion))
+                                .then(|| Instant::now() + SETTLE_DELAY);
                             }
-                            Ok(DxgiStep::Timeout | DxgiStep::NeedsInitialSnapshot) => {
+                            Ok(
+                                DxgiStep::Timeout
+                                | DxgiStep::NeedsInitialSnapshot
+                                | DxgiStep::NoChange,
+                            ) => {
                                 next_capture_at = None;
                                 if !cap.has_desktop() && !sent_initial_fallback {
-                                    // Static desktop on initial subscribe: emit one GDI snapshot
-                                    // immediately so the remote does not wait for a DWM present.
-                                    if gdi.as_ref().map(|s| s.size) != Some(size) {
-                                        gdi = Surface::new(size);
+                                    // DWM may not present a frame until something changes.
+                                    if let Some(mut surface) = Surface::new(still_size) {
+                                        if let Some(pixels) = surface.capture(r, draw_cursor) {
+                                            let params = windows_jpeg_params(
+                                                config.preset,
+                                                still_size,
+                                                FrameMotion::Settled,
+                                            );
+                                            unavailable = false;
+                                            sent_initial_fallback = true;
+                                            pool.submit(
+                                                (disp_idx, disp_count),
+                                                logical_rect,
+                                                still_size,
+                                                params,
+                                                lossless,
+                                                pixels,
+                                            );
+                                        }
                                     }
-                                    if let Some(pixels) = gdi.as_mut().and_then(|s| s.capture(r)) {
-                                        let params = windows_jpeg_params(
-                                            config.preset,
-                                            size,
-                                            FrameMotion::Settled,
-                                        );
-                                        unavailable = false;
-                                        sent_initial_fallback = true;
-                                        pool.submit(
-                                            (disp_idx, disp_count),
-                                            logical_rect,
-                                            size,
-                                            params,
-                                            pixels,
-                                        );
-                                    }
-                                    gdi = None;
                                 } else if pending_settle_at.is_some_and(|at| Instant::now() >= at)
                                     && cap.has_desktop()
                                 {
                                     pending_settle_at = None;
-                                    let params = windows_jpeg_params(
-                                        config.preset,
-                                        size,
-                                        FrameMotion::Settled,
-                                    );
-                                    unavailable = false;
-                                    pool.submit(
-                                        (disp_idx, disp_count),
-                                        logical_rect,
-                                        size,
-                                        params,
-                                        cap.pixels(),
-                                    );
+                                    if let Ok(pixels) = cap.still_pixels(still_size) {
+                                        let params = windows_jpeg_params(
+                                            config.preset,
+                                            still_size,
+                                            FrameMotion::Settled,
+                                        );
+                                        unavailable = false;
+                                        settled = true;
+                                        pool.submit(
+                                            (disp_idx, disp_count),
+                                            logical_rect,
+                                            still_size,
+                                            params,
+                                            lossless,
+                                            pixels,
+                                        );
+                                    }
                                 }
-                            }
-                            Ok(DxgiStep::NoChange) => {
-                                next_capture_at = None;
                             }
                             Err(DxgiError::AccessLost) => {
                                 dxgi = None;
@@ -904,14 +1000,48 @@ impl Worker {
                         last_gdi_hash = None;
                     }
                     let captured = gdi.as_mut().and_then(|surface| {
-                        let pixels = surface.capture(r)?;
+                        let pixels = surface.capture(r, draw_cursor)?;
                         let digest = hash_bgra_frame(pixels);
                         if last_gdi_hash == Some(digest) {
+                            if pending_settle_at.is_some_and(|at| Instant::now() >= at) {
+                                pending_settle_at = None;
+                                let mut full = (still_size != size)
+                                    .then(|| Surface::new(still_size))
+                                    .flatten();
+                                let still = if still_size == size {
+                                    Some(pixels)
+                                } else {
+                                    full.as_mut().and_then(|s| s.capture(r, draw_cursor))
+                                };
+                                if let Some(still) = still {
+                                    let params = windows_jpeg_params(
+                                        config.preset,
+                                        still_size,
+                                        FrameMotion::Settled,
+                                    );
+                                    pool.submit(
+                                        (disp_idx, disp_count),
+                                        logical_rect,
+                                        still_size,
+                                        params,
+                                        lossless,
+                                        still,
+                                    );
+                                }
+                            }
                             return Some(false);
                         }
                         last_gdi_hash = Some(digest);
-                        let params = windows_jpeg_params(config.preset, size, FrameMotion::Minor);
-                        pool.submit((disp_idx, disp_count), logical_rect, size, params, pixels);
+                        let params = windows_jpeg_params(motion_preset, size, FrameMotion::Minor);
+                        pool.submit(
+                            (disp_idx, disp_count),
+                            logical_rect,
+                            size,
+                            params,
+                            false,
+                            pixels,
+                        );
+                        pending_settle_at = lossless.then(|| Instant::now() + SETTLE_DELAY);
                         Some(true)
                     });
 
@@ -966,13 +1096,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lossless_still_keeps_text_colours_and_ignores_undefined_alpha() {
+        let pixels = [
+            3, 2, 1, 0, 64, 127, 231, 255, 0, 255, 60, 23, 203, 222, 255, 12,
+        ];
+        let mut png_data = Vec::new();
+        encode_still_png(&pixels, (2, 2), &mut png_data).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&png_data))
+            .read_info()
+            .unwrap();
+        let mut decoded = [0; 12];
+        let info = reader.next_frame(&mut decoded).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(decoded, [1, 2, 3, 231, 127, 64, 60, 255, 0, 255, 222, 203]);
+        assert!(encode_still_png(&pixels[..15], (2, 2), &mut Vec::new()).is_none());
+        assert!(encode_still_png(&[], (0, 0), &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn only_adaptive_desktops_limit_motion_size_and_never_upscale() {
+        let size = (2880, 1620);
+        assert_eq!(motion_size(DesktopStream::Shared, size), size);
+        assert_eq!(motion_size(DesktopStream::Text, size), size);
+        assert_eq!(motion_size(DesktopStream::Adaptive, size), (1920, 1080));
+        assert_eq!(
+            motion_size(DesktopStream::Adaptive, (2560, 1600)),
+            (1728, 1080)
+        );
+        assert_eq!(motion_size(DesktopStream::Adaptive, (960, 540)), (960, 540));
+    }
+
+    #[test]
     fn large_frames_use_adaptive_motion_and_settle_quality() {
         assert_eq!(
-            windows_jpeg_params(ScreenQualityPreset::Native, (3840, 2160), FrameMotion::Major),
+            windows_jpeg_params(
+                ScreenQualityPreset::Native,
+                (3840, 2160),
+                FrameMotion::Major
+            ),
             (84, SamplingFactor::F_2_1)
         );
         assert_eq!(
-            windows_jpeg_params(ScreenQualityPreset::Native, (3840, 2160), FrameMotion::Minor),
+            windows_jpeg_params(
+                ScreenQualityPreset::Native,
+                (3840, 2160),
+                FrameMotion::Minor
+            ),
             (97, SamplingFactor::R_4_4_4)
         );
         assert_eq!(
@@ -984,7 +1154,11 @@ mod tests {
             (97, SamplingFactor::R_4_4_4)
         );
         assert_eq!(
-            windows_jpeg_params(ScreenQualityPreset::Native, (2800, 1575), FrameMotion::Major),
+            windows_jpeg_params(
+                ScreenQualityPreset::Native,
+                (2800, 1575),
+                FrameMotion::Major
+            ),
             (88, SamplingFactor::F_2_1)
         );
         assert!(needs_settle_after(

@@ -21,7 +21,7 @@ use crate::{
         base64url_decode, base64url_encode, derive_subkey, host_pubkey_fingerprint, open_b64_token,
         random_bytes, seal_b64_token, sha256, x25519_base, x25519_ecdh,
     },
-    net_discovery::NicCandidate,
+    net_discovery::{rank_lan_candidates, NicCandidate},
     pairing::{sanitize_device_label, unix_now_sec, Access},
     transport::Mode,
 };
@@ -37,7 +37,7 @@ const MAX_REQUESTS_PER_IP: usize = 4;
 const MAX_RATE_TRACKED_IPS: usize = 256;
 const HTTP_CLIENT_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4096;
-const DISCOVERY_LISTEN_MS: u64 = 650;
+const DISCOVERY_LISTEN_MS: u64 = 950;
 
 pub fn local_computer_name() -> String {
     let raw = std::env::var("COMPUTERNAME")
@@ -285,7 +285,10 @@ impl LanJoinState {
             !times.is_empty()
         });
         if let Some(out) = &mut self.outgoing {
-            if matches!(out.status, OutgoingStatus::Pending { .. }) && now_sec >= out.expires_at_sec
+            if matches!(
+                out.status,
+                OutgoingStatus::Pending { .. } | OutgoingStatus::Approved { .. }
+            ) && now_sec >= out.expires_at_sec
             {
                 out.status = OutgoingStatus::Expired;
             }
@@ -408,13 +411,8 @@ impl LanJoinHub {
             .map_err(|_| JoinRejectReason::InvalidRequest)?;
 
         let request_id = format!("jrq_{}", base64url_encode(&random_bytes::<12>()));
-        let material = derive_join_material(
-            &shared,
-            &request_id,
-            client_nonce,
-            host_pub,
-            &requester_pub,
-        );
+        let material =
+            derive_join_material(&shared, &request_id, client_nonce, host_pub, &requester_pub);
         let clean_name = sanitize_device_label(requester_name);
         let requester_name = if clean_name.is_empty() {
             "LAN Computer".to_owned()
@@ -688,7 +686,7 @@ impl LanJoinHub {
 
         let mut guard = self.state.lock().expect("lan join lock");
         let out = guard.outgoing.as_mut()?;
-        if out.request_id != request_id {
+        if out.request_id != request_id || !matches!(out.status, OutgoingStatus::Pending { .. }) {
             return Some(format_outgoing_view(out));
         }
 
@@ -741,10 +739,13 @@ impl LanJoinHub {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) =>
                     {
+                        // Use a distinct desktop entry URL. Only the non-secret
+                        // marker reaches the network; the ticket stays in the fragment.
                         let pairing_url = format!(
-                            "http://{}:{}/#ticket={}&pk={}",
+                            "http://{}:{}/?join=1#ticket={}&pk={}",
                             out.target_ip, out.target_port, payload.ticket, out.host_pub_b64
                         );
+                        out.expires_at_sec = now.saturating_add(APPROVED_TICKET_TTL_SEC);
                         out.status = OutgoingStatus::Approved {
                             pairing_url,
                             access: payload.access,
@@ -768,12 +769,7 @@ fn format_outgoing_view(out: &OutgoingRequest) -> OutgoingJoinView {
         OutgoingStatus::Approved {
             pairing_url,
             access,
-        } => (
-            "approved",
-            Some(pairing_url.clone()),
-            Some(*access),
-            None,
-        ),
+        } => ("approved", Some(pairing_url.clone()), Some(*access), None),
         OutgoingStatus::Rejected => ("rejected", None, None, None),
         OutgoingStatus::Expired => ("expired", None, None, None),
         OutgoingStatus::Failed(code) => ("failed", None, None, Some(code.clone())),
@@ -916,7 +912,8 @@ struct UdpAnnounce {
 /// silent unless the local user explicitly opened the LAN join window.
 pub fn spawn_discovery_responder(state: Arc<crate::server::AppState>) {
     tokio::spawn(async move {
-        let Ok(socket) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], DISCOVERY_UDP_PORT))).await
+        let Ok(socket) =
+            UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], DISCOVERY_UDP_PORT))).await
         else {
             return;
         };
@@ -993,102 +990,143 @@ pub async fn discover_lan_hosts(
         return Vec::new();
     };
 
-    let mut sockets = Vec::new();
-    for nic in nics {
-        if let Ok(sock) = UdpSocket::bind(SocketAddr::from((nic.ip, 0))).await {
-            if sock.set_broadcast(true).is_ok() {
-                let octets = nic.ip.octets();
-                let subnet_bcast = Ipv4Addr::new(octets[0], octets[1], octets[2], 255);
-                let _ = sock
-                    .send_to(&probe_bytes, SocketAddr::from((subnet_bcast, udp_port)))
-                    .await;
-                let _ = sock
-                    .send_to(
-                        &probe_bytes,
-                        SocketAddr::from((Ipv4Addr::BROADCAST, udp_port)),
-                    )
-                    .await;
-                sockets.push(sock);
-            }
-        }
-    }
-    if sockets.is_empty() {
-        if let Ok(sock) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await {
-            if sock.set_broadcast(true).is_ok() {
-                let _ = sock
-                    .send_to(
-                        &probe_bytes,
-                        SocketAddr::from((Ipv4Addr::BROADCAST, udp_port)),
-                    )
-                    .await;
-                sockets.push(sock);
-            }
-        }
-    }
-    if sockets.is_empty() {
+    let nics = rank_lan_candidates(nics);
+    let scans = nics
+        .iter()
+        .map(|nic| probe_interface(nic, udp_port, &probe_bytes, &nonce, own_pub_key));
+    let mut found: Vec<_> = futures_util::future::join_all(scans)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    found.sort_by(|a, b| a.ip.cmp(&b.ip).then(a.port.cmp(&b.port)));
+    found.dedup_by(|a, b| a.ip == b.ip && a.port == b.port);
+    found
+}
+
+async fn probe_interface(
+    nic: &NicCandidate,
+    udp_port: u16,
+    probe: &[u8],
+    nonce: &str,
+    own_pub_key: &str,
+) -> Vec<DiscoveredHost> {
+    let Ok(sock) = UdpSocket::bind(SocketAddr::from((nic.ip, 0))).await else {
+        return Vec::new();
+    };
+    if sock.set_broadcast(true).is_err() {
         return Vec::new();
     }
-
-    let deadline = Instant::now() + Duration::from_millis(DISCOVERY_LISTEN_MS);
+    let mut targets = vec![SocketAddr::from((Ipv4Addr::BROADCAST, udp_port))];
+    if let Some(addr) = nic.subnet_broadcast() {
+        targets.push(SocketAddr::from((addr, udp_port)));
+    }
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-    let mut buf = [0u8; 1024];
+    collect_discovery_replies(&sock, &targets, probe, |buf, peer| {
+        if found.len() >= 64 || peer.port() != udp_port {
+            return;
+        }
+        let IpAddr::V4(v4) = peer.ip().to_canonical() else {
+            return;
+        };
+        if !is_allowed_join_target(IpAddr::V4(v4), false) {
+            return;
+        }
+        let Ok(ann) = serde_json::from_slice::<UdpAnnounce>(buf) else {
+            return;
+        };
+        if ann.v != 1
+            || ann.op != "announce"
+            || ann.nonce != nonce
+            || ann.port == 0
+            || ann.host_pub_key == own_pub_key
+            || ann.host_pub_key.len() != 43
+        {
+            return;
+        }
+        let Ok(pk_bytes) = base64url_decode(&ann.host_pub_key) else {
+            return;
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return;
+        };
+        let fp = host_pubkey_fingerprint(&pk_arr);
+        if fp != ann.host_fingerprint {
+            return;
+        }
+        if !seen.insert((v4, ann.port)) {
+            return;
+        }
+        let clean_name = sanitize_device_label(&ann.host_name);
+        found.push(DiscoveredHost {
+            host_name: if clean_name.is_empty() {
+                v4.to_string()
+            } else {
+                clean_name
+            },
+            ip: v4.to_string(),
+            port: ann.port,
+            mode: ann.mode,
+            host_fingerprint: fp,
+            host_pub_key: ann.host_pub_key,
+        });
+    })
+    .await;
+    found
+}
 
-    for sock in &sockets {
-        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-            let step = rem.min(Duration::from_millis(120));
-            match tokio::time::timeout(step, sock.recv_from(&mut buf)).await {
-                Ok(Ok((len, peer))) => {
-                    let IpAddr::V4(v4) = peer.ip().to_canonical() else {
-                        continue;
-                    };
-                    if !is_allowed_join_target(IpAddr::V4(v4), false) {
-                        continue;
-                    }
-                    let Ok(ann) = serde_json::from_slice::<UdpAnnounce>(&buf[..len]) else {
-                        continue;
-                    };
-                    if ann.v != 1
-                        || ann.op != "announce"
-                        || ann.nonce != nonce
-                        || ann.port == 0
-                        || ann.host_pub_key == own_pub_key
-                        || ann.host_pub_key.len() != 43
-                    {
-                        continue;
-                    }
-                    let Ok(pk_bytes) = base64url_decode(&ann.host_pub_key) else {
-                        continue;
-                    };
-                    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
-                        continue;
-                    };
-                    let fp = host_pubkey_fingerprint(&pk_arr);
-                    if fp != ann.host_fingerprint {
-                        continue;
-                    }
-                    if !seen.insert((v4, ann.port)) {
-                        continue;
-                    }
-                    let clean_name = sanitize_device_label(&ann.host_name);
-                    found.push(DiscoveredHost {
-                        host_name: if clean_name.is_empty() {
-                            v4.to_string()
-                        } else {
-                            clean_name
-                        },
-                        ip: v4.to_string(),
-                        port: ann.port,
-                        mode: ann.mode,
-                        host_fingerprint: fp,
-                        host_pub_key: ann.host_pub_key,
-                    });
-                }
+// Each eligible interface gets its own concurrent receive window, including
+// silent periods. Wi-Fi multicast/broadcast delivery may wait for a beacon.
+async fn collect_discovery_replies(
+    sock: &UdpSocket,
+    targets: &[SocketAddr],
+    probe: &[u8],
+    mut handle: impl FnMut(&[u8], SocketAddr),
+) {
+    let start = tokio::time::Instant::now();
+    let mut buf = [0u8; 1024];
+    for until in [330, DISCOVERY_LISTEN_MS] {
+        for target in targets {
+            let _ = sock.send_to(probe, target).await;
+        }
+        let deadline = start + Duration::from_millis(until);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
+                Ok(Ok((len, peer))) => handle(&buf[..len], peer),
                 _ => break,
             }
         }
     }
+}
 
-    found.sort_by(|a, b| a.ip.cmp(&b.ip).then(a.port.cmp(&b.port)));
-    found
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retries_a_lost_probe_and_accepts_a_delayed_wifi_reply() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = responder.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 32];
+            for i in 0..2 {
+                let (len, peer) = responder.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], b"probe");
+                if i == 1 {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    responder.send_to(b"delayed", peer).await.unwrap();
+                }
+            }
+        });
+        let mut replies = Vec::new();
+        collect_discovery_replies(&socket, &[target], b"probe", |data, peer| {
+            assert_eq!(peer, target);
+            replies.push(data.to_vec());
+        })
+        .await;
+        assert_eq!(replies, [b"delayed".to_vec()]);
+        task.await.unwrap();
+    }
 }

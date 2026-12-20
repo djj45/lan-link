@@ -1,3 +1,4 @@
+import { bindImagePaste, IMAGE_LIMIT, imageCopyButton, rasterType } from "./image_transfer.ts";
 import type { CommandEnvelope } from "../protocol/frames.ts";
 import {
   downloadEncryptedFileBlob,
@@ -32,6 +33,7 @@ export interface TransferPanelHooks {
   getSession: () => ActiveSession | null;
   onSessionUpdated: (updated: ActiveSession) => void;
   showBanner: (msg: string | null) => void;
+  logPaste?: (event: "paste_preview" | "paste_cancel" | "paste_send") => void;
 }
 
 export class TransferPanelController {
@@ -39,6 +41,7 @@ export class TransferPanelController {
   private onlinePeers: OnlinePeer[] = [];
   private selectedTransferTarget: TransferTargetId = "all";
   private activeToastThumbUrl: string | null = null;
+  private toastVersion = 0;
 
   constructor(hooks: TransferPanelHooks) {
     this.hooks = hooks;
@@ -50,6 +53,11 @@ export class TransferPanelController {
   }
 
   setOnlinePeers(peers: OnlinePeer[]): void {
+    if (!this.hooks.getSession()) {
+      this.revokeToastThumbUrl();
+      document.getElementById("peer-drop-toast")!.classList.add("hidden");
+      document.getElementById("peer-toast-thumb")!.removeAttribute("src");
+    }
     this.onlinePeers = distinguishPeerLabels(peers);
     this.renderTransferTargets();
   }
@@ -155,12 +163,22 @@ export class TransferPanelController {
           void this.triggerDecryptedSave(item.name, dlBtn);
         });
 
-        row.append(info, dlBtn);
+        row.append(info);
+        this.appendImageCopy(row, item, session);
+        row.append(dlBtn);
         container.appendChild(row);
       }
     } catch {
       container.innerHTML = `<span class="card-label">网络异常，无法读取电脑共享目录</span>`;
     }
+  }
+
+  private appendImageCopy(parent: HTMLElement, file: SharedFileItem, session: ActiveSession): void {
+    if (!isPreviewableImageName(file.name) || file.sizeBytes > IMAGE_LIMIT) return;
+    parent.append(imageCopyButton(
+      () => downloadEncryptedFileBlob(session, file.name, guessMimeTypeFromFileName(file.name), IMAGE_LIMIT),
+      session.signal,
+    ));
   }
 
   showIncomingFileToast(fromLabel: string, file: SharedFileItem): void {
@@ -179,14 +197,17 @@ export class TransferPanelController {
     thumbEl.removeAttribute("src");
     thumbEl.classList.add("hidden");
 
-    if (isPreviewableImageName(file.name) && file.sizeBytes <= 25 * 1024 * 1024) {
+    if (isPreviewableImageName(file.name) && file.sizeBytes <= IMAGE_LIMIT) {
+      const version = this.toastVersion;
       void downloadEncryptedFileBlob(
         session,
         file.name,
         guessMimeTypeFromFileName(file.name),
+        IMAGE_LIMIT,
       )
-        .then((blob) => {
-          if (!blob || toast.classList.contains("hidden")) return;
+        .then(async (blob) => {
+          if (!blob || !(await rasterType(blob)) || version !== this.toastVersion ||
+              session.signal.aborted || toast.classList.contains("hidden")) return;
           this.revokeToastThumbUrl();
           this.activeToastThumbUrl = URL.createObjectURL(blob);
           thumbEl.src = this.activeToastThumbUrl;
@@ -205,6 +226,7 @@ export class TransferPanelController {
     saveBtn.addEventListener("click", () => {
       void this.triggerDecryptedSave(file.name, saveBtn);
     });
+    this.appendImageCopy(actionsEl, file, session);
     actionsEl.appendChild(saveBtn);
 
     toast.classList.remove("hidden");
@@ -271,6 +293,7 @@ export class TransferPanelController {
   }
 
   private revokeToastThumbUrl(): void {
+    this.toastVersion++;
     if (this.activeToastThumbUrl) {
       URL.revokeObjectURL(this.activeToastThumbUrl);
       this.activeToastThumbUrl = null;
@@ -407,7 +430,7 @@ export class TransferPanelController {
     const speedLabel = document.getElementById("upload-speed-label")!;
     const fillBar = document.getElementById("upload-progress-fill")!;
 
-    const enqueueUploadBatch = async (files: FileList | null, isCameraCapture: boolean) => {
+    const enqueueUploadBatch = async (files: FileList | File[] | null, isCameraCapture: boolean) => {
       if (!files || files.length === 0) return;
       const list = Array.from(files);
       const session = this.hooks.getSession();
@@ -468,6 +491,19 @@ export class TransferPanelController {
       }
     };
 
+    bindImagePaste({
+      active: event => !!document.querySelector("#panel-clipboard.active") &&
+        (!(event.target instanceof HTMLInputElement) || event.target.type === "file"),
+      recipient: () => {
+        const session = this.hooks.getSession();
+        const to = resolveTransferTarget(this.selectedTransferTarget, this.onlinePeers);
+        return session && to ? { ...to, session, signal: session.signal } : null;
+      },
+      send: files => { void enqueueUploadBatch(files, false); },
+      warn: msg => this.hooks.showBanner(msg),
+      log: this.hooks.logPaste,
+    });
+
     cameraInput.addEventListener("change", () => {
       void enqueueUploadBatch(cameraInput.files, true);
       cameraInput.value = "";
@@ -481,7 +517,7 @@ export class TransferPanelController {
     const dropzone = document.querySelector<HTMLElement>(".file-hero")!;
     if (window.matchMedia("(pointer: fine)").matches) {
       dropzone.querySelector(".hero-title")!.textContent = "选择文件或拖到这里";
-      dropzone.querySelector(".hero-sub")!.textContent = "发送给上方选择的收件设备";
+      dropzone.querySelector(".hero-sub")!.textContent = "也可用 ⌘V / Ctrl+V 粘贴图片";
     }
     dropzone.addEventListener("dragover", event => {
       if (!event.dataTransfer?.types.includes("Files")) return;

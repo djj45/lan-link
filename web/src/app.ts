@@ -1,3 +1,4 @@
+import { Diagnostics, nativeFullscreen } from "./capabilities/diagnostics.ts";
 import {
   utf8Decode,
   utf8Encode,
@@ -6,9 +7,11 @@ import {
   type WsCipherSession,
 } from "./protocol/crypto.ts";
 import {
+  absoluteAxis,
   createCommand,
   encodePointerFrame,
   POINTER_OP,
+  type PointerOpCode,
   type CommandEnvelope,
 } from "./protocol/frames.ts";
 import {
@@ -16,6 +19,8 @@ import {
   computeReconnectDelayMs,
   detectMobileDeviceLabel,
   extractPairingFromHash,
+  pairingForCurrentHost,
+  uploadEncryptedFileWithProgress,
   type ActiveSession,
   type QrPairingFragment,
   type StoredSession,
@@ -64,11 +69,14 @@ import {
   ScreenCanvasView,
   ScreenDecoder,
   FullscreenStateController,
+  requestNativeScreen,
+  leaveNativeScreen,
   physicalPointToLogical,
   resolveEffectiveRotation,
   SCREEN_QUALITY_OPTIONS,
   ScreenViewportTransform,
   toLogicalViewportSize,
+  viewerProfile,
   type DecodedScreenFrame,
   type DirectTouchOutput,
   type ScreenInputController,
@@ -133,7 +141,11 @@ class LanControlApp {
   private currentSession: ActiveSession | null = null;
 
   private activePanelId = "pointer";
-  private screenQuality: ScreenQualityName = "native";
+  private readonly diagnostics = new Diagnostics();
+  private readonly viewer = viewerProfile(navigator.userAgent, navigator.maxTouchPoints ?? 0,
+    window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+  private screenQuality: ScreenQualityName = this.viewer.macSafari ? "auto" : "native";
+  private refreshQualityOptions?: () => void;
   private screenDisplayIdx = 0;
   private screenDisplayCount = 1;
   private screenTouchMode: ScreenTouchMode = "direct";
@@ -162,6 +174,7 @@ class LanControlApp {
     (frame, image) => this.showScreenFrame(frame, image),
     undefined,
     (seq) => this.sendScreenAck(seq),
+    this.diagnostics,
   );
   private readonly fsCtrl = new FullscreenStateController();
   private screenInputCtrl: ScreenInputController | null = null;
@@ -191,9 +204,20 @@ class LanControlApp {
       if (this.currentSession === updated) updateStoredSession(updated.pairing);
     },
     showBanner: (msg) => this.showBanner(msg),
+    logPaste: event => this.diagnostics.event(event),
   });
 
   async boot(rawHash: string): Promise<void> {
+    this.diagnostics.bind(() => ({
+      screen: this.activePanelId === "screen", quality: this.screenQuality, mode: this.screenTouchMode,
+      zoom: this.screenTransform.zoom, stretch: this.screenTransform.stretchFill,
+      queuedBytes: this.ws?.bufferedAmount ?? 0,
+    }), async file => {
+      const session = this.currentSession;
+      if (!session || session.signal.aborted) return false;
+      const result = await uploadEncryptedFileWithProgress(session, file, file.name, "host", () => {});
+      return result.ok;
+    });
     bindComputers(rawHash);
     const secure = window.location.protocol === "https:";
     if (secure) {
@@ -220,6 +244,7 @@ class LanControlApp {
     if (!pairingFrag && new URLSearchParams(rawHash.replace(/^#/, "")).has("ticket")) {
       this.setConnectionState("disconnected", "需刷新二维码");
       this.showBanner("配对码不完整或版本过旧，请刷新电脑端二维码后重新扫码。");
+      this.offerManualPairing();
       return;
     }
 
@@ -230,6 +255,7 @@ class LanControlApp {
         return;
       }
       this.setConnectionState("disconnected", "配对未完成");
+      this.offerManualPairing();
       return;
     }
 
@@ -239,6 +265,7 @@ class LanControlApp {
     }
 
     this.setConnectionState("disconnected", "未配对");
+    this.offerManualPairing();
     this.showBanner(
       reason === "invalid"
         ? "手机上的配对记录已损坏，请重新扫描电脑端二维码。"
@@ -246,8 +273,39 @@ class LanControlApp {
           ? "配对协议已升级，请重新扫描电脑端二维码。"
           : secure
             ? "请扫描电脑端 HTTPS 模式的配对二维码。"
-            : "请在可信局域网内使用手机相机扫描电脑端的配对二维码。",
+            : "请在可信局域网内扫描电脑端二维码，或在下方粘贴配对链接。",
     );
+  }
+
+  private offerManualPairing(): void {
+    const form = document.getElementById("pairing-manual") as HTMLFormElement;
+    const input = document.getElementById("pairing-link") as HTMLInputElement;
+    const submit = form.querySelector("button")!;
+    form.classList.remove("hidden");
+    const clear = () => { input.value = ""; };
+    window.addEventListener("pagehide", clear);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) clear(); });
+    form.onsubmit = async ev => {
+      ev.preventDefault();
+      if (submit.disabled) return;
+      const frag = pairingForCurrentHost(input.value, location.origin);
+      clear();
+      if (!frag) {
+        this.showBanner(`请粘贴 ${location.host} 的完整配对链接，地址、端口和协议须与当前页面一致。`);
+        input.focus();
+        return;
+      }
+      submit.disabled = input.disabled = true;
+      this.showBanner(null);
+      const paired = await this.redeemEncryptedQr(frag, loadStoredSession().session);
+      if (!paired) {
+        submit.disabled = input.disabled = false;
+        this.setConnectionState("disconnected", "配对未完成");
+        return;
+      }
+      form.classList.add("hidden");
+      await this.resumeSession(paired);
+    };
   }
 
   private nextReqId(): string {
@@ -260,6 +318,8 @@ class LanControlApp {
     text: string,
     fingerprint?: string,
   ): void {
+    this.diagnostics.event(state);
+    if (state !== "connected") this.latencyPill.textContent = "诊断";
     this.connDot.className = `status-dot ${state === "disconnected" ? "" : state}`.trim();
     this.connLabel.textContent = text;
     if (state === "connected" && fingerprint) {
@@ -373,6 +433,8 @@ class LanControlApp {
       renderHostKeyboard(session.hostPlatform);
       renderHostDeck(session.hostPlatform);
       renderScreenHelp(session.hostPlatform);
+      if (session.hostPlatform !== "windows" && this.screenQuality === "auto") this.screenQuality = "native";
+      this.refreshQualityOptions?.();
       document.body.classList.toggle("transfer-only", session.access === "transfer");
       this.transferPanel.renderTransferTargets();
       this.reconnectAttempt = 0;
@@ -394,15 +456,18 @@ class LanControlApp {
         return;
       }
       try {
+        const start = performance.now();
         const opened = this.wsCipher.openFrame(new Uint8Array(ev.data));
         if (opened.kind === WS_KIND_BINARY) {
           if (this.activePanelId === "screen" && !document.hidden && session.access === "control") {
+            this.diagnostics.receive(opened.payload.byteLength, performance.now() - start);
             this.screenDecoder.push(opened.payload);
           }
         } else if (opened.kind === WS_KIND_TEXT) {
           this.onDecryptedTextFrame(utf8Decode(opened.payload), session);
         }
       } catch {
+        this.diagnostics.event("frame_error");
         // Reject tampered or replayed frame by terminating connection
         ws.close();
       }
@@ -412,6 +477,7 @@ class LanControlApp {
       window.clearTimeout(deadline);
       window.removeEventListener("pagehide", disconnect);
       session.close();
+      this.diagnostics.event("disconnected");
       this.stopHeartbeat();
       this.ws = null;
       this.wsCipher = null;
@@ -447,8 +513,10 @@ class LanControlApp {
       };
       if (msg.type === "pong" && typeof msg.ts === "number") {
         const rtt = Math.max(1, Date.now() - msg.ts);
-        this.latencyPill.textContent = `${rtt} ms`;
+        this.diagnostics.latency(rtt);
+        this.latencyPill.textContent = `诊断 · ${rtt} ms`;
       } else if (msg.type === "screen_unavailable" && this.activePanelId === "screen") {
+        this.diagnostics.event("screen_unavailable");
         this.clearScreenFrame();
         document.getElementById("screen-perm-card")!.classList.remove("hidden");
         document.getElementById("screen-hud")!.textContent = "等待桌面可用";
@@ -506,7 +574,7 @@ class LanControlApp {
   }
 
   private sendPointerBinary(
-    op: typeof POINTER_OP.MOVE | typeof POINTER_OP.SCROLL,
+    op: PointerOpCode,
     dx: number,
     dy: number,
     dtMs: number,
@@ -516,8 +584,12 @@ class LanControlApp {
       this.ws &&
       this.ws.readyState === WebSocket.OPEN &&
       this.wsCipher &&
-      (dx !== 0 || dy !== 0)
+      (op === POINTER_OP.ABSOLUTE || dx !== 0 || dy !== 0)
     ) {
+      if (op === POINTER_OP.ABSOLUTE) {
+        this.diagnostics.count("absolute");
+        if (dy === 32767) this.diagnostics.count("bottomEdge");
+      } else if (op === POINTER_OP.SCROLL) this.diagnostics.count("scroll");
       const raw9 = encodePointerFrame({ op, dx, dy, dtMs });
       this.ws.send(this.wsCipher.sealFrame(WS_KIND_BINARY, raw9));
     }
@@ -542,6 +614,10 @@ class LanControlApp {
       }
 
       if (panelId === "screen") {
+        const landscape = innerWidth > innerHeight * 1.15 && this.isDeviceOrientationLandscape();
+        if (ev.isTrusted && (this.viewer.desktop || landscape) && this.currentSession?.access === "control") {
+          this.enterScreenFullscreen(true);
+        }
         this.screenView.refreshSize();
         this.syncScreenSubscription(true);
         this.redrawScreenCanvas();
@@ -591,6 +667,7 @@ class LanControlApp {
           this.screenQuality,
           this.screenDisplayIdx,
           vp,
+          this.viewer,
         ),
       );
     };
@@ -610,6 +687,7 @@ class LanControlApp {
     this.lastHudText = "";
     const permCard = this.screenPermCard;
     const hud = this.screenHud;
+    this.diagnostics.event(subscribe && !document.hidden ? "screen_start" : "screen_stop");
     if (!subscribe || document.hidden) {
       this.lastSubSignature = "";
       this.sendCommand(buildScreenUnsubscribeCommand(this.nextReqId()));
@@ -624,6 +702,7 @@ class LanControlApp {
       this.screenQuality,
       this.screenDisplayIdx,
       vp,
+      this.viewer,
     );
     this.pendingReplies.set(cmd.id, (data, ok) => {
       if (!ok || !data) return;
@@ -692,8 +771,10 @@ class LanControlApp {
     const dispKey = `${parsed.displayIndex}/${parsed.displayCount}`;
     if (dispKey !== this.lastDispKey) {
       this.lastDispKey = dispKey;
-      this.screenDispBtn.classList.toggle("hidden", parsed.displayCount <= 1);
-      this.screenDispBtn.textContent = `屏幕 ${parsed.displayIndex + 1}/${parsed.displayCount}`;
+      for (const btn of [this.screenDispBtn, document.getElementById("btn-float-display")!]) {
+        btn.classList.toggle("hidden", parsed.displayCount <= 1);
+        btn.textContent = `屏幕 ${parsed.displayIndex + 1}/${parsed.displayCount}`;
+      }
     }
 
     this.frameCounter += 1;
@@ -718,7 +799,7 @@ class LanControlApp {
 
   private currentScreenRotation(physW: number, physH: number): ScreenRotationDeg {
     return resolveEffectiveRotation(
-      this.fsCtrl.immersive,
+      this.fsCtrl.immersive && !this.viewer.desktop,
       physW,
       physH,
       this.preferredPortraitRot,
@@ -757,7 +838,7 @@ class LanControlApp {
     }
     this.syncImmersiveDom(true);
 
-    if (!this.pushedFullscreenHistory) {
+    if (!this.viewer.desktop && !this.pushedFullscreenHistory) {
       this.pushedFullscreenHistory = true;
       try {
         history.pushState({ lanFullscreen: true }, "");
@@ -766,25 +847,19 @@ class LanControlApp {
       }
     }
 
+    const retry = document.getElementById("btn-retry-fullscreen")!;
+    retry.classList.toggle("hidden", requestNativeApi || nativeFullscreen());
     if (requestNativeApi) {
-      const rootEl = document.documentElement as HTMLElement & {
-        webkitRequestFullscreen?: () => Promise<void> | void;
-      };
-      try {
-        if (typeof rootEl.requestFullscreen === "function" && !document.fullscreenElement) {
-          void rootEl.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
-        } else if (typeof rootEl.webkitRequestFullscreen === "function") {
-          rootEl.webkitRequestFullscreen();
+      this.diagnostics.event("fullscreen_request");
+      void requestNativeScreen(!this.viewer.desktop).then(entered => {
+        if (!this.fsCtrl.immersive) {
+          if (entered) leaveNativeScreen();
+          return;
         }
-        const orient = screen.orientation as ScreenOrientation & {
-          lock?: (mode: string) => Promise<void>;
-        };
-        if (orient && typeof orient.lock === "function") {
-          void orient.lock("landscape").catch(() => {});
-        }
-      } catch {
-        // Fallback: CSS fixed 100vw x 100dvh + 90-deg canvas projection
-      }
+        if (!entered) this.diagnostics.event("fullscreen_fallback");
+        retry.classList.toggle("hidden", entered);
+        this.screenInputCtrl?.onFullscreenTransition();
+      });
     }
 
     window.setTimeout(() => {
@@ -799,26 +874,8 @@ class LanControlApp {
     this.fsCtrl.exitManual();
     this.syncImmersiveDom(false);
 
-    const docAny = document as Document & {
-      webkitFullscreenElement?: Element | null;
-      webkitExitFullscreen?: () => Promise<void> | void;
-    };
-    try {
-      const orient = screen.orientation as ScreenOrientation & {
-        unlock?: () => void;
-      };
-      if (orient && typeof orient.unlock === "function") {
-        orient.unlock();
-      }
-      if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
-        void document.exitFullscreen().catch(() => {});
-      } else if (docAny.webkitFullscreenElement && typeof docAny.webkitExitFullscreen === "function") {
-        docAny.webkitExitFullscreen();
-      }
-    } catch {
-      // Ignore
-    }
-
+    this.diagnostics.event("fullscreen_exit");
+    leaveNativeScreen();
     this.screenInputCtrl?.onFullscreenTransition();
     window.setTimeout(() => {
       this.screenInputCtrl?.onFullscreenTransition();
@@ -829,13 +886,16 @@ class LanControlApp {
   }
 
   private redrawScreenCanvas(): void {
+    const started = performance.now();
     this.screenView.draw(
       this.latestBitmap,
       this.latestFrameW,
       this.latestFrameH,
       this.screenTransform,
       (w, h) => this.currentScreenRotation(w, h),
+      this.viewer.macSafari && this.screenQuality !== "native",
     );
+    if (this.latestBitmap) this.diagnostics.painted(performance.now() - started);
   }
 
   private bindScreenViewer(): void {
@@ -860,7 +920,9 @@ class LanControlApp {
         b.classList.toggle("active", b.dataset.touchMode === this.screenTouchMode);
       }
       floatModeBtn.textContent = this.screenTouchMode === "direct" ? "👆 直点" : "🖱️ 指针";
-      document.getElementById("screen-gesture-hint")!.textContent = this.screenTouchMode === "direct"
+      document.getElementById("screen-gesture-hint")!.textContent = this.viewer.desktop
+        ? "鼠标跟随 · 按住左键拖动 · 移至画面底边唤出任务栏"
+        : this.screenTouchMode === "direct"
         ? "长按拖动 · 双指轻点右键 · 双指缩放"
         : "双击按住拖动 · 双指轻点右键 · 双指滚动";
     };
@@ -868,7 +930,7 @@ class LanControlApp {
     const handleViewportChange = () => {
       if (this.activePanelId !== "screen") return;
       this.screenView.refreshSize();
-      if (!this.screenInputCtrl?.isKeyboardOpen() && !this.screenInputCtrl?.isEditableFocused()) {
+      if (!this.viewer.desktop && !this.screenInputCtrl?.isKeyboardOpen() && !this.screenInputCtrl?.isEditableFocused()) {
         const wasImmersive = this.fsCtrl.immersive;
         const nextImmersive = this.fsCtrl.onViewportResize(
           window.innerWidth,
@@ -906,12 +968,17 @@ class LanControlApp {
     window.addEventListener("orientationchange", () => {
       window.setTimeout(() => this.screenInputCtrl?.syncViewport(), 80);
     });
-    document.addEventListener("fullscreenchange", () => {
+    const fullscreenChanged = () => {
+      if (!this.fsCtrl.immersive) return;
+      if (!nativeFullscreen()) return this.exitScreenFullscreen();
+      this.diagnostics.event("fullscreen_native");
+      document.getElementById("btn-retry-fullscreen")!.classList.add("hidden");
       this.screenInputCtrl?.onFullscreenTransition();
-      if (!document.fullscreenElement && this.fsCtrl.immersive) {
-        this.exitScreenFullscreen();
-      }
-    });
+    };
+    document.addEventListener("fullscreenchange", fullscreenChanged);
+    document.addEventListener("webkitfullscreenchange", fullscreenChanged);
+    document.getElementById("btn-retry-fullscreen")!.addEventListener("click", () => this.enterScreenFullscreen(true));
+    if (this.viewer.desktop) fullscreenBtn.textContent = "⛶ 全屏";
     window.addEventListener("popstate", () => {
       this.pushedFullscreenHistory = false;
       if (this.fsCtrl.immersive) {
@@ -993,6 +1060,7 @@ class LanControlApp {
 
       qualityPopover.innerHTML = "";
       for (const opt of SCREEN_QUALITY_OPTIONS) {
+        if (opt.key === "auto" && (!this.viewer.desktop || this.currentSession?.hostPlatform !== "windows")) continue;
         const selected = opt.key === this.screenQuality;
         const row = document.createElement("button");
         row.type = "button";
@@ -1048,6 +1116,7 @@ class LanControlApp {
       qualityPopover.style.top = `${Math.round(top)}px`;
     };
 
+    this.refreshQualityOptions = renderQualityOptions;
     renderQualityOptions();
 
     qualityBtn.addEventListener("click", (ev) => {
@@ -1083,6 +1152,7 @@ class LanControlApp {
       closeQualityPopover();
     });
 
+    document.getElementById("btn-float-display")!.addEventListener("click", () => displayBtn.click());
     displayBtn.addEventListener("click", () => {
       this.screenDisplayIdx = (this.screenDisplayIdx + 1) % Math.max(1, this.screenDisplayCount);
       this.screenTransform.reset();
@@ -1111,7 +1181,7 @@ class LanControlApp {
       );
     };
 
-    const toNorm = (clientX: number, clientY: number) => {
+    const toNorm = (clientX: number, clientY: number, mouse?: "hover" | "exit") => {
       if (!this.latestFrameW || !this.latestFrameH) return null;
       const bounds = canvas.getBoundingClientRect();
       const rot = this.currentScreenRotation(bounds.width, bounds.height);
@@ -1123,6 +1193,7 @@ class LanControlApp {
         this.latestFrameW,
         this.latestFrameH,
         rot,
+        mouse,
       );
     };
 
@@ -1133,7 +1204,7 @@ class LanControlApp {
           // immediately, so sending two more would select a line of text.
           const clicks = this.currentSession?.hostPlatform === "windows" ? 1 : item.clicks;
           this.sendCommand(buildNormTapCommand(this.nextReqId(), item.normX, item.normY, item.button, clicks));
-          if (item.button === "left") {
+          if (item.button === "left" && !this.viewer.desktop) {
             this.screenInputCtrl?.scheduleCaretProbe({ x: item.normX, y: item.normY });
           }
         } else if (item.kind === "move_norm") {
@@ -1141,6 +1212,7 @@ class LanControlApp {
         } else if (item.kind === "scroll") {
           this.sendPointerBinary(POINTER_OP.SCROLL, item.dx, item.dy, item.dtMs);
         } else if (item.kind === "drag") {
+          if (item.phase === "start") this.diagnostics.count("drag");
           this.sendCommand(
             buildNormDragCommand(this.nextReqId(), item.phase, item.normX, item.normY),
           );
@@ -1164,17 +1236,11 @@ class LanControlApp {
       }
     };
 
-    bindDesktopMouse(canvas, (button, ev) => {
-      if (this.screenTouchMode === "trackpad") {
-        this.emitTouchpadOutputs([{ kind: "click", button }]);
-        return;
-      }
-      const point = toNorm(ev.clientX, ev.clientY);
-      if (point) this.sendCommand(buildNormTapCommand(this.nextReqId(), point.x, point.y, button));
-    }, (dx, dy) => this.sendPointerBinary(POINTER_OP.SCROLL, dx, dy, 0));
-
     this.cancelScreenPointers = bindScreenPointers({
       canvas,
+      emitMousePosition: (x, y) => this.sendPointerBinary(
+        POINTER_OP.ABSOLUTE, absoluteAxis(x), absoluteAxis(y), 0,
+      ),
       trackpad: this.overlayTrackpad,
       useTrackpad: () => this.screenTouchMode === "trackpad",
       toLogicalPoint,

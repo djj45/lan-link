@@ -22,6 +22,27 @@ use lan_control_host::{
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
+#[test]
+fn broadcast_uses_the_real_lan_mask_and_skips_point_to_point_links() {
+    use lan_control_host::net_discovery::NicCandidate;
+    let nic = |mask: [u8; 4]| {
+        NicCandidate::new("en0", [192, 168, 10, 17].into())
+            .with_netmask(mask.into())
+            .subnet_broadcast()
+    };
+    assert_eq!(
+        nic([255, 255, 252, 0]),
+        Some(Ipv4Addr::new(192, 168, 11, 255))
+    );
+    assert_eq!(
+        nic([255, 255, 255, 192]),
+        Some(Ipv4Addr::new(192, 168, 10, 63))
+    );
+    assert_eq!(nic([255, 255, 255, 254]), None);
+    assert_eq!(nic([255, 255, 255, 255]), None);
+    assert_eq!(nic([255, 0, 255, 0]), None);
+}
+
 fn test_state() -> std::sync::Arc<AppState> {
     AppState::new(
         PairingStore::new(),
@@ -107,9 +128,13 @@ fn rejects_non_private_ssrf_targets_and_enforces_rate_limits_and_queue_caps() {
             )
             .unwrap();
         // Reject immediately so queue doesn't hit cap before per-IP rate limit does.
-        hub.decide(&ok.request_id, false, Access::Transfer, 100, |_| {
-            unreachable!()
-        });
+        hub.decide(
+            &ok.request_id,
+            false,
+            Access::Transfer,
+            100,
+            |_| unreachable!(),
+        );
     }
     let limited = hub.receive_request(
         spam_ip,
@@ -230,7 +255,8 @@ async fn end_to_end_lan_join_matches_sas_encrypts_ticket_and_enforces_chosen_acc
         unix_now_sec(),
         |granted| {
             let mut store = state_a.pairing.lock().unwrap();
-            let t = store.issue_direct_join_ticket(granted, unix_now_sec(), APPROVED_TICKET_TTL_SEC);
+            let t =
+                store.issue_direct_join_ticket(granted, unix_now_sec(), APPROVED_TICKET_TTL_SEC);
             (t.code, store.host_public_key_b64())
         },
     );
@@ -241,6 +267,13 @@ async fn end_to_end_lan_join_matches_sas_encrypts_ticket_and_enforces_chosen_acc
     assert_eq!(done.status, "approved");
     assert_eq!(done.access, Some(Access::Transfer));
     let url = done.pairing_url.expect("approved pairing URL");
+    assert_eq!(
+        url.split_once('#').unwrap().0,
+        format!("http://127.0.0.1:{port_a}/?join=1")
+    );
+    let expired = state_b.lan_join.outgoing_view(done.expires_at_sec).unwrap();
+    assert_eq!(expired.status, "expired");
+    assert!(expired.pairing_url.is_none());
     let frag = url.split_once('#').unwrap().1;
     let mut ticket_code = "";
     let mut pk_b64 = "";
@@ -259,7 +292,8 @@ async fn end_to_end_lan_join_matches_sas_encrypts_ticket_and_enforces_chosen_acc
     let browser_sk = random_bytes::<32>();
     let browser_pk = x25519_base(&browser_sk);
     let ecdh = x25519_ecdh(&browser_sk, &host_pk).unwrap();
-    let master = derive_pairing_master_key(&ecdh, ticket_code, "pc_b_browser", &browser_pk, &host_pk);
+    let master =
+        derive_pairing_master_key(&ecdh, ticket_code, "pc_b_browser", &browser_pk, &host_pk);
     let c2s = derive_subkey(&master, b"", "lan-pair-c2s-v1");
     let inner = serde_json::json!({ "ticket": ticket_code, "deviceLabel": "Desktop B" });
     let sealed = seal_b64_token(

@@ -6,6 +6,24 @@ import {
   ScreenViewportTransform,
 } from "../src/capabilities/screen.ts";
 
+test("a Retina mouse reaches the hidden taskbar without making black bars clickable", () => {
+  const transform = new ScreenViewportTransform();
+  const point = (y: number, mouse?: "hover" | "exit") =>
+    transform.physicalClientToNormalized(720, y, 1440, 903, 2880, 1620, 0, mouse);
+  assert.deepEqual(point(855, "hover"), {x: 0.5, y: 1});
+  assert.ok(point(855)!.y < 1);
+  assert.equal(point(866, "hover"), null);
+  assert.equal(point(866), null);
+  assert.deepEqual(point(866, "exit"), {x: 0.5, y: 1});
+  assert.deepEqual(point(44, "exit"), {x: 0.5, y: 0});
+  assert.deepEqual(transform.physicalClientToNormalized(47, 720, 903, 1440, 2880, 1620, 90, "hover"), {x: 0.5, y: 1});
+  transform.applyPinchAndPan(2, 0, 0, 1440, 903, 2880, 1620);
+  assert.ok(point(903, "hover")!.y < 1);
+  assert.deepEqual(point(2000, "exit"), point(903));
+  const stretch = new ScreenViewportTransform(true);
+  assert.deepEqual(stretch.clientToNormalized(1439, 902, 1440, 903, 1920, 1080, "hover"), {x: 1, y: 1});
+});
+
 function setup() {
   const engine = new DirectTouchGestureEngine();
   const norm = (x: number, y: number) =>

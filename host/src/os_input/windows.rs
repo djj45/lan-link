@@ -389,10 +389,8 @@ impl InputSink for OsInputSink {
         };
         let ci_ok = unsafe { GetCursorInfo(&mut ci) != 0 };
         let ibeam = unsafe { LoadCursorW(null_mut(), IDC_IBEAM) };
-        let is_ibeam = ci_ok
-            && (ci.flags & CURSOR_SHOWING) != 0
-            && !ibeam.is_null()
-            && ci.hCursor == ibeam;
+        let is_ibeam =
+            ci_ok && (ci.flags & CURSOR_SHOWING) != 0 && !ibeam.is_null() && ci.hCursor == ibeam;
 
         let screen_pt = caret_screen_pt.or_else(|| {
             if ci_ok {

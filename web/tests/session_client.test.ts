@@ -18,7 +18,31 @@ import {
   detectMobileDeviceLabel,
   extractPairingFromHash,
   extractTicketFromHash,
+  pairingForCurrentHost,
 } from "../src/protocol/session_client.ts";
+
+test("manual pairing accepts only the complete fragment for this exact host", () => {
+  const origin = "http://192.168.1.15:9845";
+  const ticket = "tkt_" + "v".repeat(22);
+  const hostPubKeyB64 = "p".repeat(43);
+  const fragment = `#ticket=${ticket}&pk=${hostPubKeyB64}`;
+  for (const base of [origin, "https://remote.example"]) {
+    for (const query of ["", "?join=1", "?test=1"]) {
+      assert.deepEqual(pairingForCurrentHost(" " + base + "/" + query + fragment + " ", base),
+        { ticket, hostPubKeyB64 });
+    }
+  }
+  for (const prefix of [
+    "http://192.168.1.16:9845/", "https://192.168.1.15:9845/", "http://192.168.1.15:9846/",
+    "http://other@192.168.1.15:9845/", "http://192.168.1.15:9845@other/",
+    "javascript:ignored", "blob:" + origin + "/", "/", origin + "/host", origin + "/?ticket=wrong",
+    origin + "/a/../", origin + "/?join=1&unexpected=2",
+  ]) assert.equal(pairingForCurrentHost(prefix + fragment, origin), null);
+  for (const invalid of [
+    "", "#ticket=" + ticket, fragment + "&pk=other", fragment + "&ticket=extra",
+    fragment.slice(0,-1), fragment.replace("tkt_", "temp_"), fragment + "&from=other",
+  ]) assert.equal(pairingForCurrentHost(origin + "/" + invalid, origin), null);
+});
 
 test("extracts single-use Pairing Ticket and Host X25519 Public Key from URL hash fragment", () => {
   assert.equal(extractTicketFromHash("#ticket=tkt_991a2b"), "tkt_991a2b");

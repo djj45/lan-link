@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 pub struct NicCandidate {
     pub interface_name: String,
     pub ip: Ipv4Addr,
+    broadcast: Option<Ipv4Addr>,
 }
 
 impl NicCandidate {
@@ -11,7 +12,24 @@ impl NicCandidate {
         Self {
             interface_name: interface_name.into(),
             ip,
+            broadcast: None,
         }
+    }
+
+    pub fn with_netmask(mut self, netmask: Ipv4Addr) -> Self {
+        let mask = u32::from(netmask);
+        let prefix = mask.leading_ones();
+        let addr = Ipv4Addr::from(u32::from(self.ip) | !mask);
+        self.broadcast = (prefix <= 30
+            && prefix + mask.trailing_zeros() == 32
+            && addr != self.ip
+            && addr.is_private())
+        .then_some(addr);
+        self
+    }
+
+    pub fn subnet_broadcast(&self) -> Option<Ipv4Addr> {
+        self.broadcast
     }
 }
 
@@ -104,7 +122,9 @@ pub(crate) fn system_ipv4_interfaces() -> Vec<NicCandidate> {
     interfaces
         .into_iter()
         .filter_map(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(v4) => Some(NicCandidate::new(iface.name, v4.ip)),
+            if_addrs::IfAddr::V4(v4) => {
+                Some(NicCandidate::new(iface.name, v4.ip).with_netmask(v4.netmask))
+            }
             if_addrs::IfAddr::V6(_) => None,
         })
         .collect()

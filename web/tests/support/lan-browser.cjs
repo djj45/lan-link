@@ -11,6 +11,8 @@ async function remote(browser, destinations, desktop = false) {
   page.on("pageerror", e => errors.push(e.name));
   await page.route("**/*", async route => {
     const url = new URL(route.request().url());
+    // WebKit also intercepts in-memory blob URLs. No LAN hop is necessary.
+    if (url.protocol === "blob:" && destinations.has(url.origin)) return route.continue();
     requests.push(url.pathname);
     const origin = destinations.get(url.origin);
     if (!origin || url.hash || url.href.includes("ticket=") || url.href.includes("from=")) {

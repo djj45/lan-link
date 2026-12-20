@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use lan_control_host::capabilities::{
-    CapabilityError, CapabilityRegistry, Command, DragPhase, InputSink, MouseButton, PointerFrame, PointerOp,
-    SystemAction,
+    CapabilityError, CapabilityRegistry, Command, DragPhase, InputSink, MouseButton, PointerFrame,
+    PointerOp, SystemAction,
 };
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -14,6 +14,10 @@ struct RecordingSink {
 }
 
 impl InputSink for RecordingSink {
+    fn move_pointer_norm(&mut self, x: f64, y: f64) {
+        self.events.push(format!("absolute:{x:.3},{y:.3}"));
+    }
+
     fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
         self.events.push(format!("move:{dx},{dy}"));
     }
@@ -101,13 +105,33 @@ fn decodes_binary_pointer_frames_and_dispatches_to_sink() {
 }
 
 #[test]
+fn absolute_motion_reaches_the_last_pixel_and_rejects_signed_offsets() {
+    let registry = CapabilityRegistry::with_defaults();
+    let mut sink = RecordingSink::default();
+    let bytes = [3, 0, 0, 127, 255, 0, 0, 0, 0];
+    let frame = registry.handle_pointer_bytes(&bytes, &mut sink).unwrap();
+    assert_eq!(frame.op, PointerOp::MoveAbsolute);
+    assert_eq!(frame.encode(), bytes);
+    let bad = [3, 0, 0, 255, 255, 0, 0, 0, 0];
+    assert!(registry.handle_pointer_bytes(&bad, &mut sink).is_err());
+    assert_eq!(sink.events, vec!["absolute:0.000,1.000"]);
+}
+
+#[test]
 fn routes_commands_across_registered_capability_seams() {
     let registry = CapabilityRegistry::with_defaults();
     let mut sink = RecordingSink::default();
 
     assert_eq!(
         registry.registered_names(),
-        vec!["clipboard", "deck", "keyboard", "media", "pointer", "screen"]
+        vec![
+            "clipboard",
+            "deck",
+            "keyboard",
+            "media",
+            "pointer",
+            "screen"
+        ]
     );
 
     let mut ime_args = BTreeMap::new();

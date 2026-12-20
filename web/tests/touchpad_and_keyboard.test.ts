@@ -32,6 +32,7 @@ test("registers default Remote capabilities and Deck Macro Tiles", () => {
     "clipboard",
     "files",
     "computers",
+    "diagnostics",
   ]);
   assert.ok(DEFAULT_DECK_TILES.length >= 6);
 });

@@ -453,13 +453,16 @@ async fn screen_ack_flow_control_caps_in_flight_frames_and_skips_stale_frames() 
     use tokio::time::{timeout, Duration};
 
     let mut pairing = PairingStore::new();
+    let sink = SharedRecordingSink::default();
     let id = "phone-flow";
     let ticket = pairing.issue_random_ticket(10, 300);
-    let dev = pairing.redeem_ticket(&ticket.code, id, "Phone", 11).unwrap();
+    let dev = pairing
+        .redeem_ticket(&ticket.code, id, "Phone", 11)
+        .unwrap();
     let state = AppState::new(
         pairing,
         CapabilityRegistry::with_defaults(),
-        Box::new(SharedRecordingSink::default()),
+        Box::new(sink.clone()),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -474,8 +477,7 @@ async fn screen_ack_flow_control_caps_in_flight_frames_and_skips_stale_frames() 
     });
 
     let master = dev.master_key_bytes().unwrap();
-    let keys =
-        connection::negotiate(&build_router(state.clone()), id, &state.epoch, &master).await;
+    let keys = connection::negotiate(&build_router(state.clone()), id, &state.epoch, &master).await;
     let sid = keys.id();
     let key = derive_subkey(keys.ws_key(), b"", "lan-ws-auth-v3");
     let salt = [77u8; 16];
@@ -496,6 +498,12 @@ async fn screen_ack_flow_control_caps_in_flight_frames_and_skips_stale_frames() 
     .unwrap();
     let mut cipher = WsCipherSession::new_client(keys.ws_key(), &salt);
 
+    let absolute = [3, 0, 0, 127, 255, 0, 0, 0, 0];
+    ws.send(WsMessage::Binary(
+        cipher.seal_frame(WS_KIND_BINARY, &absolute).into(),
+    ))
+    .await
+    .unwrap();
     let sub_cmd = br#"{"id":"sub","cap":"screen","action":"subscribe","args":{"preset":"native","display":"0","flow":"ack"}}"#;
     ws.send(WsMessage::Binary(
         cipher.seal_frame(WS_KIND_TEXT, sub_cmd).into(),
@@ -534,26 +542,46 @@ async fn screen_ack_flow_control_caps_in_flight_frames_and_skips_stale_frames() 
         panic!("socket closed before screen frame");
     }
 
+    assert!(
+        sink.snapshot().is_empty(),
+        "motion before subscribing is ignored"
+    );
     // First 2 frames should be delivered immediately (in-flight window = 2).
-    state.screen.inject_test_frame(&[0xff, 0xd8, 1, 0xff, 0xd9], 3840, 2160);
+    state
+        .screen
+        .inject_test_frame(&[0xff, 0xd8, 1, 0xff, 0xd9], 3840, 2160);
     assert_eq!(
-        timeout(Duration::from_secs(1), next_screen_seq(&mut ws, &mut cipher))
-            .await
-            .unwrap(),
+        timeout(
+            Duration::from_secs(1),
+            next_screen_seq(&mut ws, &mut cipher)
+        )
+        .await
+        .unwrap(),
         1
     );
-    state.screen.inject_test_frame(&[0xff, 0xd8, 2, 0xff, 0xd9], 3840, 2160);
+    state
+        .screen
+        .inject_test_frame(&[0xff, 0xd8, 2, 0xff, 0xd9], 3840, 2160);
     assert_eq!(
-        timeout(Duration::from_secs(1), next_screen_seq(&mut ws, &mut cipher))
-            .await
-            .unwrap(),
+        timeout(
+            Duration::from_secs(1),
+            next_screen_seq(&mut ws, &mut cipher)
+        )
+        .await
+        .unwrap(),
         2
     );
 
     // Inject frames 3, 4, 5 while window is full (neither 1 nor 2 acked yet).
-    state.screen.inject_test_frame(&[0xff, 0xd8, 3, 0xff, 0xd9], 3840, 2160);
-    state.screen.inject_test_frame(&[0xff, 0xd8, 4, 0xff, 0xd9], 3840, 2160);
-    state.screen.inject_test_frame(&[0xff, 0xd8, 5, 0xff, 0xd9], 3840, 2160);
+    state
+        .screen
+        .inject_test_frame(&[0xff, 0xd8, 3, 0xff, 0xd9], 3840, 2160);
+    state
+        .screen
+        .inject_test_frame(&[0xff, 0xd8, 4, 0xff, 0xd9], 3840, 2160);
+    state
+        .screen
+        .inject_test_frame(&[0xff, 0xd8, 5, 0xff, 0xd9], 3840, 2160);
 
     // Nothing should be sent while window is full.
     assert!(
@@ -574,10 +602,74 @@ async fn screen_ack_flow_control_caps_in_flight_frames_and_skips_stale_frames() 
     .await
     .unwrap();
     assert_eq!(
-        timeout(Duration::from_secs(1), next_screen_seq(&mut ws, &mut cipher))
-            .await
-            .unwrap(),
+        timeout(
+            Duration::from_secs(1),
+            next_screen_seq(&mut ws, &mut cipher)
+        )
+        .await
+        .unwrap(),
         5
+    );
+
+    ws.send(WsMessage::Binary(
+        cipher.seal_frame(WS_KIND_BINARY, &absolute).into(),
+    ))
+    .await
+    .unwrap();
+    let adaptive = br#"{"id":"adaptive","cap":"screen","action":"subscribe","args":{"flow":"ack","queue":"latest","cursor":"local","still":"png","motion":"1080"}}"#;
+    ws.send(WsMessage::Binary(
+        cipher.seal_frame(WS_KIND_TEXT, adaptive).into(),
+    ))
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while let Some(Ok(WsMessage::Binary(wire))) = ws.next().await {
+            let (kind, plain) = cipher.open_frame(&wire).unwrap();
+            if kind == WS_KIND_TEXT
+                && serde_json::from_slice::<serde_json::Value>(&plain).unwrap()["id"] == "adaptive"
+            {
+                return;
+            }
+        }
+        panic!("missing adaptive subscribe ack");
+    })
+    .await
+    .unwrap();
+    assert_eq!(sink.snapshot(), ["absolute:0.000,1.000"]);
+    assert_eq!(state.screen.subscriber_count(), 1);
+    state.screen.inject_test_frame(&[6], 1920, 1080);
+    assert_eq!(
+        timeout(
+            Duration::from_secs(1),
+            next_screen_seq(&mut ws, &mut cipher)
+        )
+        .await
+        .unwrap(),
+        6
+    );
+    state.screen.inject_test_frame(&[7], 1920, 1080);
+    state.screen.inject_test_frame(&[8], 2880, 1620);
+    assert!(timeout(
+        Duration::from_millis(120),
+        next_screen_seq(&mut ws, &mut cipher)
+    )
+    .await
+    .is_err());
+    ws.send(WsMessage::Binary(
+        cipher
+            .seal_frame(WS_KIND_TEXT, br#"{"type":"screen_ack","seq":6}"#)
+            .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        timeout(
+            Duration::from_secs(1),
+            next_screen_seq(&mut ws, &mut cipher)
+        )
+        .await
+        .unwrap(),
+        8
     );
 
     server.abort();

@@ -56,7 +56,7 @@ A discrete, structured control intent sent within a **Control Session** to invok
 _Avoid_: Packet, request, message, event
 
 **Pointer Frame**:
-A compact binary motion sample carrying high-frequency relative cursor movement or scroll deltas from a **Remote** to the **Host**.
+A 9-byte binary sample carrying relative cursor movement, scrolling, or normalized absolute cursor position from a **Remote** to the **Host**. Absolute movement requires an active screen subscription and uses the same two signed big-endian fields with values from 0 to 32767.
 _Avoid_: Mouse packet, touch sample, raw event
 
 **Screen Frame**:

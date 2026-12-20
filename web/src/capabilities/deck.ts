@@ -129,7 +129,7 @@ export function bindDeckAndPresenter(hooks: DeckPanelHooks): void {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.isComposing || hooks.isImeComposing() || ev.keyCode === 229) return;
-    if (ev.key === "Escape") {
+    if (ev.key === "Escape" && !document.querySelector("dialog[open]")) {
       const qualityPop = document.getElementById("screen-quality-popover");
       if (qualityPop && !qualityPop.classList.contains("hidden")) {
         ev.preventDefault();

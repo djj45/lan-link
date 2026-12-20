@@ -453,7 +453,8 @@ impl PairingStore {
         now_sec: u64,
         ttl_sec: u64,
     ) -> PairingTicket {
-        self.ephemeral_tickets.retain(|t| now_sec < t.expires_at_sec);
+        self.ephemeral_tickets
+            .retain(|t| now_sec < t.expires_at_sec);
         while self.ephemeral_tickets.len() >= 4 {
             self.ephemeral_tickets.remove(0);
         }
@@ -597,7 +598,8 @@ impl PairingStore {
         } else {
             self.active_ticket = None;
         }
-        self.ephemeral_tickets.retain(|t| now_sec < t.expires_at_sec);
+        self.ephemeral_tickets
+            .retain(|t| now_sec < t.expires_at_sec);
         Ok((trusted, master))
     }
 

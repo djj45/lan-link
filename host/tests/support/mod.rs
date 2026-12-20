@@ -13,6 +13,12 @@ impl SharedRecordingSink {
 }
 
 impl InputSink for SharedRecordingSink {
+    fn move_pointer_norm(&mut self, x: f64, y: f64) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("absolute:{x:.3},{y:.3}"));
+    }
     fn move_pointer_rel(&mut self, dx: i32, dy: i32) {
         self.events.lock().unwrap().push(format!("move:{dx},{dy}"));
     }

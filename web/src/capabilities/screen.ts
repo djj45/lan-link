@@ -1,11 +1,29 @@
 import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
+import { type Diagnostics, nativeFullscreen } from "./diagnostics.ts";
 import { buildImeCommitCommand } from "./keyboard.ts";
 
 export const SCREEN_FRAME_OPCODE = 0x10;
 export const SCREEN_FRAME_HEADER_BYTES = 12;
 
-export type ScreenQualityName = "native" | "hd" | "balanced" | "eco";
+export type ScreenQualityName = "native" | "auto" | "hd" | "balanced" | "eco";
 export type ScreenTouchMode = "direct" | "trackpad";
+
+export function viewerProfile(userAgent: string, touches: number, finePointer: boolean) {
+  const desktop = touches === 0 && finePointer;
+  const macSafari = desktop && /Macintosh/.test(userAgent) &&
+    /Version\/\S+.*Safari\//.test(userAgent) && !/Chrome|Chromium|Edg\/|Mobile\//.test(userAgent);
+  return { desktop, macSafari };
+}
+
+// Keep the CSS rectangle unchanged for input. A scaled-down stream has no
+// extra source detail to paint into a much larger Retina backing store.
+export function fitCanvasToSource(
+  width: number, height: number, frameW: number, frameH: number,
+): { width: number; height: number } {
+  if (Math.min(width, height, frameW, frameH) <= 0) return { width, height };
+  const factor = Math.min(1, Math.max(frameW / width, frameH / height));
+  return { width: Math.max(1, Math.round(width * factor)), height: Math.max(1, Math.round(height * factor)) };
+}
 export type ScreenRotationDeg = 0 | 90 | 270;
 
 export interface ScreenQualityOption {
@@ -16,6 +34,7 @@ export interface ScreenQualityOption {
 
 export const SCREEN_QUALITY_OPTIONS: readonly ScreenQualityOption[] = [
   { key: "native", label: "原生超清", detail: "优先保留文字和细节" },
+  { key: "auto", label: "自适应", detail: "动态 1080P，静止恢复原生细节" },
   { key: "hd", label: "高清 2.5K", detail: "最宽 2560 像素" },
   { key: "balanced", label: "流畅 1080P", detail: "最宽 1920 像素" },
   { key: "eco", label: "极速 720P", detail: "最宽 1280 像素" },
@@ -50,6 +69,7 @@ export interface DecodedScreenFrame {
   width: number;
   height: number;
   seq: number;
+  png?: boolean;
   jpegBytes: Uint8Array;
 }
 
@@ -66,6 +86,7 @@ export function decodeScreenFrame(bytes: Uint8Array): DecodedScreenFrame | null 
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
+    ...(view.getUint8(3) & 1 ? { png: true } : {}),
     displayIndex: view.getUint8(1),
     displayCount: Math.max(1, view.getUint8(2)),
     width: view.getUint16(4, false),
@@ -80,12 +101,19 @@ export function buildScreenSubscribeCommand(
   preset: ScreenQualityName = "native",
   displayIndex = 0,
   targetViewport?: ScreenTargetViewport,
+  viewer?: ReturnType<typeof viewerProfile>,
 ): CommandEnvelope {
   const args: Record<string, string> = {
-    preset,
+    preset: preset === "auto" ? "native" : preset,
     display: String(displayIndex),
     flow: "ack",
   };
+  if (viewer?.desktop) {
+    args.cursor = "local";
+    if (preset === "native" || preset === "auto") args.still = "png";
+    if (viewer.macSafari || preset === "auto") args.queue = "latest";
+    if (preset === "auto") args.motion = "1080";
+  }
   if (
     targetViewport &&
     targetViewport.width >= 320 &&
@@ -347,6 +375,36 @@ export {
   type NormResolver,
 } from "./screen_gestures.ts";
 
+// Request during the original click. A later resize callback no longer has
+// browser user activation. Older WebKit may signal success only via events.
+export async function requestNativeScreen(lockLandscape: boolean): Promise<boolean> {
+  const root = document.documentElement as HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+  try {
+    if (!nativeFullscreen()) {
+      if (root.requestFullscreen) await root.requestFullscreen({ navigationUI: "hide" });
+      else if (root.webkitRequestFullscreen) await root.webkitRequestFullscreen();
+      else return false;
+    }
+    if (lockLandscape && nativeFullscreen()) {
+      const orientation = screen.orientation as ScreenOrientation & { lock?: (mode: string) => Promise<void> };
+      await orientation?.lock?.("landscape").catch(() => {});
+    }
+  } catch { /* Keep the in-page controls available when the browser declines. */ }
+  return nativeFullscreen();
+}
+
+export function leaveNativeScreen(): void {
+  const doc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+    webkitExitFullscreen?: () => Promise<void> | void;
+  };
+  try { screen.orientation?.unlock?.(); } catch { /* Some desktops have no orientation lock. */ }
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) void document.exitFullscreen().catch(() => {});
+    else if (doc.webkitFullscreenElement) void Promise.resolve(doc.webkitExitFullscreen?.()).catch(() => {});
+  } catch { /* The browser may have handled Escape first. */ }
+}
+
 export class FullscreenStateController {
   immersive = false;
   autoImmersive = false;
@@ -580,20 +638,30 @@ export class ScreenViewportTransform {
     logicalH: number,
     imageW: number,
     imageH: number,
+    mouse?: "hover" | "exit",
   ): { x: number; y: number } | null {
     const rect = this.computeImageRect(logicalW, logicalH, imageW, imageH);
     if (rect.width <= 0 || rect.height <= 0) {
       return null;
     }
+    if (mouse === "exit") {
+      logicalX = Math.max(0, Math.min(logicalW, logicalX));
+      logicalY = Math.max(0, Math.min(logicalH, logicalY));
+    }
     const relX = (logicalX - rect.left) / rect.width;
     const relY = (logicalY - rect.top) / rect.height;
-    if (relX < 0 || relX > 1 || relY < 0 || relY > 1) {
+    if (mouse !== "exit" && (relX < 0 || relX > 1 || relY < 0 || relY > 1)) {
       return null;
     }
-    return {
-      x: Math.max(0, Math.min(1, relX)),
-      y: Math.max(0, Math.min(1, relY)),
+    // A Retina browser can stop several source pixels short of the Windows
+    // taskbar. Give hover a narrow edge target without expanding hit tests
+    // for clicks, touch, or a zoomed image's invisible edges.
+    const axis = (relative: number, start: number, span: number, limit: number) => {
+      if (mouse && start >= -0.5 && relative * span <= 3) return 0;
+      if (mouse && start + span <= limit + 0.5 && (1 - relative) * span <= 3) return 1;
+      return Math.max(0, Math.min(1, relative));
     };
+    return { x: axis(relX, rect.left, rect.width, logicalW), y: axis(relY, rect.top, rect.height, logicalH) };
   }
 
   physicalClientToNormalized(
@@ -604,6 +672,7 @@ export class ScreenViewportTransform {
     imageW: number,
     imageH: number,
     rotation: ScreenRotationDeg = 0,
+    mouse?: "hover" | "exit",
   ): { x: number; y: number } | null {
     const logicalSize = toLogicalViewportSize(physW, physH, rotation);
     const logicalPt = physicalPointToLogical(physX, physY, physW, physH, rotation);
@@ -614,6 +683,7 @@ export class ScreenViewportTransform {
       logicalSize.height,
       imageW,
       imageH,
+      mouse,
     );
   }
 }
@@ -650,16 +720,19 @@ export class ScreenDecoder {
   private readonly draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void;
   private readonly decode: (frame: DecodedScreenFrame) => Promise<ImageBitmap>;
   private readonly onAck?: (seq: number) => void;
+  private readonly stats?: Diagnostics;
 
   constructor(
     draw: (frame: DecodedScreenFrame, bitmap: ImageBitmap) => void,
     decode = (frame: DecodedScreenFrame) =>
-      createImageBitmap(new Blob([frame.jpegBytes as BlobPart], { type: "image/jpeg" })),
+      createImageBitmap(new Blob([frame.jpegBytes as BlobPart], { type: frame.png ? "image/png" : "image/jpeg" })),
     onAck?: (seq: number) => void,
+    stats?: Diagnostics,
   ) {
     this.draw = draw;
     this.decode = decode;
     this.onAck = onAck;
+    this.stats = stats;
   }
 
   clear(): void {
@@ -668,6 +741,7 @@ export class ScreenDecoder {
   }
 
   push(bytes: Uint8Array): void {
+    if (this.queued) this.stats?.count("skipped");
     this.queued = bytes;
     if (!this.busy) void this.process();
   }
@@ -678,13 +752,16 @@ export class ScreenDecoder {
       const version = this.version;
       const frame = decodeScreenFrame(this.queued);
       this.queued = null;
-      if (!frame) continue;
+      if (!frame) { this.stats?.count("errors"); continue; }
       try {
+        const start = performance.now();
         const bitmap = await this.decode(frame);
-        if (version === this.version) this.draw(frame, bitmap);
-        else bitmap.close();
+        if (version === this.version) {
+          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start);
+          this.draw(frame, bitmap);
+        } else bitmap.close();
       } catch {
-        // Drop corrupt frames and keep processing the next packet.
+        this.stats?.count("errors");
       } finally {
         if (version === this.version) this.onAck?.(frame.seq);
       }
@@ -783,7 +860,7 @@ export class ScreenCanvasView {
     transform: ScreenViewportTransform,
     resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
   ): ScreenTargetViewport | undefined {
-    if (preset !== "native") {
+    if (preset !== "native" && preset !== "auto") {
       return undefined;
     }
     if (this.cssW <= 0 || this.cssH <= 0) {
@@ -933,12 +1010,13 @@ export class ScreenCanvasView {
     frameH: number,
     transform: ScreenViewportTransform,
     resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
+    limitBackingStore = false,
   ): void {
     if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
     const cssW = this.cssW;
     const cssH = this.cssH;
-    const devW = this.devW;
-    const devH = this.devH;
+    let devW = this.devW;
+    let devH = this.devH;
     this.syncScaleButton(transform);
     if (cssW <= 0 || cssH <= 0 || devW <= 0 || devH <= 0) return;
 
@@ -951,6 +1029,10 @@ export class ScreenCanvasView {
     }
     if (!bitmap) return;
 
+    if (limitBackingStore && !transform.stretchFill && transform.zoom === 1) {
+      const source = toLogicalViewportSize(frameW, frameH, rot);
+      ({ width: devW, height: devH } = fitCanvasToSource(devW, devH, source.width, source.height));
+    }
     if (this.canvas.width !== devW || this.canvas.height !== devH) {
       this.canvas.width = devW;
       this.canvas.height = devH;
@@ -965,6 +1047,7 @@ export class ScreenCanvasView {
     this.coverBtn.classList.toggle("hidden", !showCover);
     const cssRect = transform.computeImageRect(cssLogical.width, cssLogical.height, frameW, frameH);
     this.stage.classList.toggle("controls-over-image", rot !== 0 || cssRect.top < 48);
+    this.stage.classList.toggle("no-keyboard-space", rot !== 0 || cssH - cssRect.top - cssRect.height < 45);
     const devRect = snapRectToDevicePixels(
       cssRect,
       cssLogical.width,
@@ -986,7 +1069,7 @@ export class ScreenCanvasView {
     const exactOneToOne = devRect.width === frameW && devRect.height === frameH;
     ctx.imageSmoothingEnabled = !exactOneToOne;
     if (!exactOneToOne) {
-      ctx.imageSmoothingQuality = "high";
+      ctx.imageSmoothingQuality = limitBackingStore ? "medium" : "high";
     }
 
     ctx.save();

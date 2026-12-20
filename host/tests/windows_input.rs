@@ -162,7 +162,11 @@ fn windows_relative_pointer_bypasses_epp_with_exact_virtual_desktop_coordinates_
         .move_on_desktop((-500, 10), desktop, 10, -20, 1920.0)
         .map(to_phys)
         .unwrap();
-    assert_eq!(jumped, (-488, 0), "clamps Y at top edge while still sliding horizontally");
+    assert_eq!(
+        jumped,
+        (-488, 0),
+        "clamps Y at top edge while still sliding horizontally"
+    );
 }
 
 #[test]

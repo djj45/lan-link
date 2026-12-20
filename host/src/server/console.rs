@@ -47,6 +47,10 @@ pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         )
         .route("/api/host/files/reveal", post(api_host_files_reveal))
         .route(
+            "/api/host/files/image",
+            post(api_host_image).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/api/host/lan-join/window",
             post(api_host_lan_join_window).layer(DefaultBodyLimit::max(128)),
         )
@@ -54,12 +58,18 @@ pub(super) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/api/host/lan-join/decision",
             post(api_host_lan_join_decision).layer(DefaultBodyLimit::max(512)),
         )
-        .route("/api/host/lan-join/discover", post(api_host_lan_join_discover))
+        .route(
+            "/api/host/lan-join/discover",
+            post(api_host_lan_join_discover),
+        )
         .route(
             "/api/host/lan-join/request",
             post(api_host_lan_join_request).layer(DefaultBodyLimit::max(512)),
         )
-        .route("/api/host/lan-join/outgoing", get(api_host_lan_join_outgoing))
+        .route(
+            "/api/host/lan-join/outgoing",
+            get(api_host_lan_join_outgoing),
+        )
         .route("/api/host/lan-join/cancel", post(api_host_lan_join_cancel))
         .route_layer(middleware::from_fn_with_state(state, guard))
 }
@@ -126,9 +136,10 @@ async fn guard(
 async fn serve_host_console(State(state): State<Arc<AppState>>) -> Response {
     let nonce = base64url_encode(&random_bytes::<18>());
     let html = include_str!("../host_console.html")
+        .replace("__IMAGE_TRANSFER_JS__", super::ASSET_IMAGE_TRANSFER_JS)
         .replace("__CONSOLE_TOKEN__", &state.console_token)
         .replace("__SCRIPT_NONCE__", &nonce);
-    let csp = format!("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    let csp = format!("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
     ([(header::CONTENT_SECURITY_POLICY, csp)], Html(html)).into_response()
 }
 
@@ -421,6 +432,43 @@ async fn api_host_files_upload(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleImage {
+    name: String,
+}
+
+// A loopback-only, token-guarded preview. Keep filenames out of access
+// URLs, refuse paths and links via the store, and never serve active content.
+async fn api_host_image(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ConsoleImage>,
+) -> Response {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 25 * 1024 * 1024;
+    let missing = || StatusCode::NOT_FOUND.into_response();
+    let Ok((name, size, file)) = state.files.open_for_download(&request.name).await else {
+        return missing();
+    };
+    if size > LIMIT || size == 0 {
+        return missing();
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    if file.take(LIMIT + 1).read_to_end(&mut data).await.is_err() || data.len() as u64 != size {
+        return missing();
+    }
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let mime = match ext.to_ascii_lowercase().as_str() {
+        "png" if data.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
+        "jpg" | "jpeg" if data.starts_with(&[0xff, 0xd8, 0xff]) => "image/jpeg",
+        "gif" if data.starts_with(b"GIF8") => "image/gif",
+        "bmp" if data.starts_with(b"BM") => "image/bmp",
+        "webp" if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") => "image/webp",
+        _ => return missing(),
+    };
+    ([(header::CONTENT_TYPE, mime)], data).into_response()
 }
 
 async fn api_host_files_reveal(State(state): State<Arc<AppState>>) -> Response {

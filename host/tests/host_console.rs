@@ -101,6 +101,45 @@ async fn token(router: &Router, host: &str) -> String {
 }
 
 #[tokio::test]
+async fn image_preview_is_local_only_and_refuses_non_images_and_paths() {
+    let state = AppState::new(
+        PairingStore::new(),
+        CapabilityRegistry::with_defaults(),
+        Box::new(OsInputSink::new()),
+    );
+    let router = build_router(state.clone());
+    let host = "127.0.0.1:9845";
+    let key = token(&router, host).await;
+    let root = state.files.root_dir();
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("test.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::write(root.join("fake.png"), b"<svg></svg>").unwrap();
+    for (peer, name, expected) in [
+        ("127.0.0.1:4321", "test.png", StatusCode::OK),
+        ("192.168.1.8:4321", "test.png", StatusCode::FORBIDDEN),
+        ("127.0.0.1:4321", "fake.png", StatusCode::NOT_FOUND),
+        ("127.0.0.1:4321", "../test.png", StatusCode::NOT_FOUND),
+        ("127.0.0.1:4321", "test.svg", StatusCode::NOT_FOUND),
+    ] {
+        let req = request("/api/host/files/image", host)
+            .method("POST")
+            .header("origin", "http://127.0.0.1:9845")
+            .header("content-type", "application/json")
+            .header("x-console-token", &key)
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .body(Body::from(serde_json::json!({"name": name}).to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(response.headers()["content-type"], "image/png");
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn console_requires_local_peer_expected_authority_and_same_origin() {
     let app = app();
     let local = "127.0.0.1:9845";
@@ -151,6 +190,7 @@ async fn console_requires_local_peer_expected_authority_and_same_origin() {
         "request-screen-permission",
         "files/upload",
         "files/reveal",
+        "files/image",
     ] {
         let req = request(&format!("/api/host/{route}"), local)
             .method("POST")

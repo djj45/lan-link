@@ -112,6 +112,24 @@ export function extractPairingFromHash(hash: string): QrPairingFragment | null {
   return { ticket, hostPubKeyB64: pk };
 }
 
+// A pasted URL supplies only a fragment. Never navigate to it or send a
+// credential to a different origin, even if it is another trusted computer.
+export function pairingForCurrentHost(input: string, origin: string): QrPairingFragment | null {
+  const value = input.trim();
+  if (value.length > 1024 || !/^https?:\/\/[^/?#@\\\s]+\/(?:\?(?:join|test)=1)?#/i.test(value)) return null;
+  try {
+    const url = new URL(value);
+    if (url.origin !== origin || url.username || url.password || url.pathname !== "/") return null;
+    const pair = extractPairingFromHash(url.hash);
+    if (!pair || !/^tkt_[A-Za-z0-9_-]{22}$/.test(pair.ticket)
+        || !/^[A-Za-z0-9_-]{43}$/.test(pair.hostPubKeyB64)) return null;
+    if (url.hash !== `#ticket=${pair.ticket}&pk=${pair.hostPubKeyB64}`) return null;
+    return pair;
+  } catch {
+    return null;
+  }
+}
+
 export function computeReconnectDelayMs(attempt: number): number {
   const clamped = Math.max(0, Math.min(attempt, 5));
   return Math.min(8000, 400 * Math.pow(2, clamped));
@@ -392,6 +410,7 @@ export async function downloadEncryptedFileBlob(
   session: ActiveSession,
   fileName: string,
   mimeType = "application/octet-stream",
+  maxBytes = Infinity,
 ): Promise<Blob | null> {
   const path = "/api/files/download";
   const { headers, key } = session.beginExchange("POST", path);
@@ -419,6 +438,7 @@ export async function downloadEncryptedFileBlob(
     decryptor = new Lancry1StreamDecryptor(downloadKey, session.deviceId);
     downloadKey.fill(0);
     const plainChunks: Uint8Array[] = [];
+    let received = 0;
 
     if (resp.body && typeof resp.body.getReader === "function") {
       const reader = resp.body.getReader();
@@ -426,12 +446,19 @@ export async function downloadEncryptedFileBlob(
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.length > 0) {
-          plainChunks.push(...decryptor.pushBytes(value));
+          const chunks = decryptor.pushBytes(value);
+          for (const chunk of chunks) received += chunk.byteLength;
+          if (received > maxBytes) {
+            await reader.cancel();
+            return null;
+          }
+          plainChunks.push(...chunks);
         }
       }
     } else {
       const ab = await resp.arrayBuffer();
       plainChunks.push(...decryptor.pushBytes(new Uint8Array(ab)));
+      if (plainChunks.reduce((n, chunk) => n + chunk.byteLength, 0) > maxBytes) return null;
     }
 
     decryptor.finish();

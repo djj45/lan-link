@@ -28,7 +28,7 @@
         </button>
         <div class="topbar-meta">
           <button type="button" class="latency-pill hidden" id="e2ee-pill" aria-haspopup="dialog" aria-controls="security-details">🔒 连接详情</button>
-          <span class="latency-pill" id="latency-pill">-- ms</span>
+          <button type="button" class="latency-pill" id="latency-pill" data-diagnostics aria-haspopup="dialog" aria-controls="diagnostics" aria-label="诊断日志">诊断</button>
         </div>
       </header>
 
@@ -56,6 +56,31 @@
         <p>快捷方式保存在本浏览器的当前站点。切换会中断本页传输，目标电脑可看到返回地址。跨设备互传时，请各自加入同一台主机。</p>
       </dialog>
 
+      <dialog id="diagnostics" class="utility-dialog" aria-labelledby="diag-title">
+        <div class="card-header-row">
+          <h2 id="diag-title">诊断日志</h2>
+          <form method="dialog"><button class="chip-toggle" autofocus>关闭</button></form>
+        </div>
+        <p id="diag-summary"></p>
+        <p>仅在本页内存保留最近 5 分钟的连接、画面和操作统计。静止时主机会暂停发送重复画面。不会记录屏幕内容、按键、坐标、剪贴板或配对凭据。</p>
+        <div class="utility-actions">
+          <button type="button" class="chip-toggle" id="diag-mark">标记此刻</button>
+          <button type="button" class="chip-toggle" id="diag-pause">暂停记录</button>
+          <button type="button" class="chip-toggle" id="diag-clear">清空</button>
+        </div>
+        <p>复现问题后在刷新前导出，文件由你自行分享。</p>
+        <div class="utility-actions">
+          <button type="button" class="action-btn primary" id="diag-download">导出日志</button>
+          <button type="button" class="action-btn" id="diag-copy">复制日志</button>
+        </div>
+        <div id="diag-transfer" hidden>
+          <p>也可以直接存到当前主机的互传目录。日志以明文保存，不共享给其他设备。</p>
+          <button type="button" class="chip-toggle" id="diag-send">仅发给主机</button>
+        </div>
+        <p role="status" id="diag-status"></p>
+        <textarea id="diag-output" aria-label="诊断日志文本" readonly hidden></textarea>
+      </dialog>
+
       <dialog id="security-details" aria-labelledby="security-title">
         <h2 id="security-title">本设备与电脑之间的传输已加密</h2>
         <p>已启用前向保密。每次连接都会协商新的临时密钥。</p>
@@ -69,6 +94,14 @@
       </dialog>
 
       <div class="banner hidden" id="pairing-banner" role="status"></div>
+      <form id="pairing-manual" class="hidden" autocomplete="off">
+        <label for="pairing-link">用一次性链接配对</label>
+        <div>
+          <input id="pairing-link" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+                 maxlength="1024" placeholder="粘贴这台电脑的完整配对链接" required />
+          <button type="submit" class="action-btn primary">配对</button>
+        </div>
+      </form>
 
       <div class="peer-drop-toast hidden" id="peer-drop-toast" role="alert">
         <div class="peer-toast-header">
@@ -128,6 +161,8 @@
 
             <div class="screen-float-dock hidden" id="screen-float-dock">
               <div class="float-menu hidden" id="screen-float-menu">
+                <button type="button" class="float-chip" data-diagnostics aria-haspopup="dialog">诊断日志</button>
+                <button type="button" class="float-chip hidden" id="btn-float-display">切换屏幕</button>
                 <button type="button" class="float-chip" id="btn-float-mode">👆 直点</button>
                 <button type="button" class="float-chip" id="btn-float-quality" aria-haspopup="listbox" aria-expanded="false">
                   原生超清 ▾
@@ -137,6 +172,7 @@
                 <button type="button" class="float-chip hidden" id="btn-float-cover" title="保持比例放大，单指平移查看边缘">等比放大</button>
                 <button type="button" class="float-chip" id="btn-float-zoom-reset">铺满</button>
               </div>
+              <button type="button" id="btn-retry-fullscreen" class="float-chip hidden">⛶ 进入全屏</button>
               <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="更多工具" aria-controls="screen-float-menu" aria-expanded="false">
                 ☰
               </button>
@@ -296,7 +332,7 @@
                 <label class="capture-hero-btn file-hero" for="input-file-picker">
                   <span class="hero-icon">📁</span>
                   <span class="hero-title">发文件 / 相册</span>
-                  <span class="hero-sub">支持照片、视频、文档多选</span>
+                  <span class="hero-sub">也可在下方文字框粘贴图片</span>
                 </label>
                 <input
                   id="input-file-picker"

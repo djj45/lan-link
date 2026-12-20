@@ -3,9 +3,15 @@ export const POINTER_FRAME_BYTES = 9;
 export const POINTER_OP = {
   MOVE: 0x01,
   SCROLL: 0x02,
+  ABSOLUTE: 0x03,
 } as const;
 
 export type PointerOpCode = (typeof POINTER_OP)[keyof typeof POINTER_OP];
+
+export function absoluteAxis(norm: number): number {
+  if (!Number.isFinite(norm)) throw new RangeError("Invalid absolute pointer coordinate");
+  return Math.round(Math.max(0, Math.min(1, norm)) * 32767);
+}
 
 export interface PointerFrameSample {
   op: PointerOpCode;
@@ -42,8 +48,11 @@ export function decodePointerFrame(bytes: Uint8Array): PointerFrameSample {
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const op = view.getUint8(0);
-  if (op !== POINTER_OP.MOVE && op !== POINTER_OP.SCROLL) {
+  if (op !== POINTER_OP.MOVE && op !== POINTER_OP.SCROLL && op !== POINTER_OP.ABSOLUTE) {
     throw new Error(`Unknown pointer opcode: ${op}`);
+  }
+  if (op === POINTER_OP.ABSOLUTE && (view.getInt16(1, false) < 0 || view.getInt16(3, false) < 0)) {
+    throw new RangeError("Invalid absolute pointer position");
   }
   return {
     op,

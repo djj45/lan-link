@@ -14,11 +14,13 @@ fn encodes_binary_screen_frames_and_manages_refcounted_subscriptions() {
     let mut rx1 = mgr.subscribe(ScreenStreamConfig {
         display_index: 0,
         preset: ScreenQualityPreset::Native,
+        ..Default::default()
     });
     assert_eq!(ScreenQualityPreset::Native.params(), (0, 30, 0.92));
     let _rx2 = mgr.subscribe(ScreenStreamConfig {
         display_index: 0,
         preset: ScreenQualityPreset::Hd,
+        ..Default::default()
     });
     assert_eq!(mgr.subscriber_count(), 2);
 
@@ -114,6 +116,39 @@ fn scales_windows_displays_without_upscaling_or_overflow() {
         Native.output_size_for_viewport(1920, 1080, stretch_vp, 1),
         Some((1920, 1080))
     );
+}
+
+#[test]
+fn desktop_screen_modes_are_negotiated_without_changing_mobile_defaults() {
+    use lan_control_host::screen_stream::DesktopStream;
+    let mut args = std::collections::BTreeMap::from([
+        ("flow".to_owned(), "ack".to_owned()),
+        ("vw".to_owned(), "2880".to_owned()),
+        ("vh".to_owned(), "1806".to_owned()),
+    ]);
+    let (cfg, vp, ack) = ScreenStreamConfig::from_subscribe_args(&args);
+    assert!(ack);
+    assert_eq!(cfg.desktop, DesktopStream::Shared);
+    assert_eq!(
+        cfg.preset.output_size_for_viewport(3840, 2160, vp, 1),
+        Some((2880, 1620))
+    );
+    let mode = |a: &std::collections::BTreeMap<String, String>| {
+        ScreenStreamConfig::from_subscribe_args(a).0.desktop
+    };
+    args.insert("cursor".into(), "local".into());
+    assert_eq!(mode(&args), DesktopStream::LocalCursor);
+    args.insert("still".into(), "png".into());
+    assert_eq!(mode(&args), DesktopStream::Text);
+    args.insert("motion".into(), "1080".into());
+    assert_eq!(mode(&args), DesktopStream::Adaptive);
+    args.insert("preset".into(), "eco".into());
+    assert_eq!(mode(&args), DesktopStream::LocalCursor);
+    let mgr = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
+    let rx = mgr.subscribe(cfg);
+    mgr.inject_test_frame(b"\x89PNG\r\n\x1a\n", 2880, 1620);
+    assert_eq!(rx.borrow().as_ref().unwrap().wire_bytes[3], 1);
+    mgr.unsubscribe();
 }
 
 #[cfg(windows)]

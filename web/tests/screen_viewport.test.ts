@@ -144,7 +144,7 @@ test("Android regression: exiting fullscreen while holding phone in landscape mu
   );
   assert.deepEqual(
     SCREEN_QUALITY_OPTIONS.map((o) => o.key),
-    ["native", "hd", "balanced", "eco"],
+    ["native", "auto", "hd", "balanced", "eco"],
   );
 });
 

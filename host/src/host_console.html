@@ -233,6 +233,14 @@
         flex-wrap: wrap;
       }
       .hidden { display: none; }
+      .image-dialog { color: var(--text); background: var(--card); border: 1px solid var(--border);
+        width: min(460px, calc(100vw - 32px)); border-radius: 18px; padding: 20px; max-height: 90dvh; overflow: auto; }
+      .image-dialog h2 { overflow-wrap: anywhere; }
+      .image-dialog::backdrop { background: #0009; }
+      .image-previews { display: grid; gap: 8px; max-height: 50dvh; overflow: auto; }
+      .image-previews img { max-width: 100%; max-height: 45dvh; margin: auto; }
+      .image-dialog p { color: var(--muted); font-size: 14px; line-height: 1.6; }
+      .utility-actions { display: flex; gap: 10px; justify-content: flex-end; }
     </style>
   </head>
   <body>
@@ -378,13 +386,14 @@
           </div>
         </div>
         <div class="dropzone" id="host-dropzone">
-          将文件拖到此处，发送给上方选定的设备。<span id="host-upload-status" role="status"></span>
+          将文件拖到此处，或按 ⌘V / Ctrl+V 粘贴图片并确认收件人。<span id="host-upload-status" role="status"></span>
         </div>
         <div class="file-list" id="host-file-list"></div>
       </section>
     </div>
 
-    <script nonce="__SCRIPT_NONCE__">
+    <script type="module" nonce="__SCRIPT_NONCE__">
+      __IMAGE_TRANSFER_JS__
       const consoleToken = document.querySelector('meta[name="console-token"]').content;
       async function consoleFetch(url, options = {}, silentError = false) {
         const headers = new Headers(options.headers);
@@ -582,7 +591,9 @@
           openBtn.textContent = "延长 5 分钟";
           openBtn.classList.remove("hidden");
           closeBtn.classList.remove("hidden");
-          hint.textContent = "本机正在等待同局域网电脑申请加入。收到申请后请务必核对 6 位核对码，再选择授权范围。";
+          const address = byId("host-address").textContent;
+          hint.textContent = (address ? "搜索不到时，在对方电脑手动填写 IP " + new URL(address).hostname + " 和端口 " + data.port + "。" : "")
+            + "收到申请后请核对两台电脑上的 6 位码，再选择授权范围。";
         } else {
           badge.className = "badge";
           badge.textContent = "已关闭";
@@ -717,28 +728,26 @@
         } else if (out.status === "approved" && out.pairingUrl) {
           const role = out.access === "control" ? "控制与互传" : "仅互传";
           title.textContent = `已通过 ${out.hostName} 的审批（${role}）`;
-          sub.textContent = "点击下方「打开对方页面」完成一次性加密配对（若浏览器开启了全局代理，请确认局域网地址 192.168.* 已设为直连）。";
+          sub.textContent = "请在批准后 5 分钟内打开对方页面。如果看到白屏，点「复制配对链接」，再点「打开配对首页」，在首页粘贴链接。换浏览器需重新申请。";
 
-          let redeemedOnce = false;
           const baseOrigin = `http://${out.targetIp}:${out.targetPort}/`;
-          const openLink = document.createElement("a");
-          openLink.className = "btn primary";
-          openLink.style.textDecoration = "none";
-          openLink.href = out.pairingUrl;
-          openLink.target = "_blank";
-          openLink.rel = "noopener noreferrer";
-          openLink.textContent = "打开对方页面";
+          function joinLink(label, href, primary) {
+            const link = document.createElement("a");
+            link.className = primary ? "btn primary" : "btn";
+            link.style.textDecoration = "none";
+            link.href = href;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = label;
+            return link;
+          }
+          // Opening a tab does not prove the browser loaded or used its ticket.
+          // Keep the one-time link separate from the credential-free home page.
+          const openLink = joinLink("打开对方页面", out.pairingUrl, true);
+          const homeLink = joinLink("打开配对首页", baseOrigin + "?join=1", false);
           openLink.addEventListener("click", () => {
-            if (!redeemedOnce) {
-              redeemedOnce = true;
-              // After the first click opens the single-use ticket tab, point
-              // subsequent clicks to the plain origin so re-clicking reuses the
-              // saved session instead of re-submitting a consumed ticket.
-              setTimeout(() => {
-                openLink.href = baseOrigin;
-                openLink.textContent = "再次打开对方页面";
-              }, 800);
-            }
+            openLink.textContent = "重试一次性链接";
+            sub.textContent = "已连接时可从「打开配对首页」重连。白屏时点「复制配对链接」，打开配对首页后粘贴。一次性链接只供一个浏览器使用。";
           });
 
           const copyBtn = document.createElement("button");
@@ -759,7 +768,7 @@
           clearBtn.className = "btn";
           clearBtn.textContent = "清除记录";
           clearBtn.addEventListener("click", cancelOutgoingJoin);
-          actions.append(openLink, copyBtn, clearBtn);
+          actions.append(openLink, copyBtn, homeLink, clearBtn);
           box.append(title, sub, actions);
         } else {
           title.textContent = out.status === "rejected"
@@ -863,9 +872,10 @@
         try {
           const resp = await consoleFetch("/api/host/lan-join/discover", { method: "POST" }, true);
           const body = await resp.json().catch(() => ({}));
-          const hosts = body.hosts || [];
+          if (!resp.ok || !Array.isArray(body.hosts)) throw new Error("discovery_failed");
+          const hosts = body.hosts;
           if (hosts.length === 0) {
-            feedback.textContent = "未发现开启「允许加入」的局域网主机。请确认对方已点击开启，或直接输入对方 IP。";
+            feedback.textContent = "没搜到电脑。请确认对方已开启「允许加入」。若网络限制广播，在下方填写对方控制台显示的 IP 和端口，点「申请加入」。";
             return;
           }
           feedback.textContent = `发现 ${hosts.length} 台局域网主机：`;
@@ -935,6 +945,7 @@
             selectedNic = { ip: nic.ip, interfaceName: nic.interfaceName };
             try { sessionStorage.setItem("lan_control_nic", JSON.stringify(selectedNic)); } catch {}
             renderTicket(latestState);
+            renderLanJoin(latestState);
           });
           nicTabs.appendChild(btn);
         });
@@ -943,8 +954,10 @@
         const visible = activeNic && !busy;
         for (const id of ["qr-box","ticket-actions","ticket-details","address-line"]) byId(id).classList.toggle("hidden", !visible);
         byId("qr-box").innerHTML = visible ? activeNic.qrSvg : "";
-        byId("pairing-url").textContent = visible ? activeNic.pairingUrl : "";
-        byId("host-address").textContent = visible ? new URL(activeNic.pairingUrl).origin : "";
+        const desktopUrl = visible ? new URL(activeNic.pairingUrl) : null;
+        if (desktopUrl) desktopUrl.search = "?join=1";
+        byId("pairing-url").textContent = desktopUrl?.href ?? "";
+        byId("host-address").textContent = desktopUrl?.origin ?? "";
       }
 
       function renderRecipients(data) {
@@ -1045,6 +1058,14 @@
             fSize.textContent = mb;
             fRow.appendChild(fName);
             fRow.appendChild(fSize);
+            if (/\.(jpe?g|png|webp|gif|bmp)$/i.test(f.name) && f.sizeBytes <= IMAGE_LIMIT) {
+              fRow.append(imageCopyButton(async () => {
+                const response = await consoleFetch("/api/host/files/image", {
+                  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({name: f.name})
+                });
+                return response.ok ? response.blob() : null;
+              }));
+            }
             fileList.appendChild(fRow);
           }
         }
@@ -1132,6 +1153,19 @@
         await pollStatus();
       }
 
+      bindImagePaste({
+        active: event => !event.target.closest?.("input, textarea, [contenteditable=true]"),
+        recipient: () => {
+          const select = byId("host-target");
+          const opt = select.selectedOptions[0];
+          if (select.disabled || !opt || opt.disabled || opt.value !== selectedRecipient) return null;
+          return { id: opt.value, label: opt.text, session: select, hint: opt.value === "all"
+            ? "所有已配对和今后配对的设备都能下载。图片会保存在本机互传目录。"
+            : "图片会保存在本机互传目录，仅发送给所选设备。" };
+        },
+        send: files => { void uploadHostFiles(files); },
+        warn: message => { byId("host-upload-status").textContent = message; },
+      });
       const hostInput = document.getElementById("host-file-input");
       hostInput.addEventListener("change", () => {
         if (hostInput.files && hostInput.files.length > 0) {

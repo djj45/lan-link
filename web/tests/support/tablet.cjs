@@ -5,7 +5,7 @@ const path = require("node:path");
 const { headlessChromium } = require("./lan-browser.cjs");
 
 async function makeFrame(page) {
-  const url = await page.evaluate(() => {
+  const url = await page.evaluate(png => {
     const canvas = document.createElement("canvas");
     canvas.width = 2800;
     canvas.height = 1575;
@@ -27,8 +27,8 @@ async function makeFrame(page) {
     ctx.fillStyle = "#fff";
     ctx.font = "36px sans-serif";
     ctx.fillText("→", 682, 800);
-    return canvas.toDataURL("image/jpeg", 0.94);
-  });
+    return canvas.toDataURL(png ? "image/png" : "image/jpeg", 0.94);
+  }, process.argv[2] === "--png");
   process.stdout.write(Buffer.from(url.split(",")[1], "base64"));
 }
 
@@ -134,9 +134,10 @@ async function tablet(browser, origin) {
 }
 
 async function main() {
-  const browser = await headlessChromium();
+  const browser = process.env.LAN_CONTROL_TEST_WEBKIT
+    ? await require("playwright").webkit.launch({ headless: true }) : await headlessChromium();
   try {
-    if (process.argv[2] === "--frame") await makeFrame(await browser.newPage());
+    if (["--frame", "--png"].includes(process.argv[2])) await makeFrame(await browser.newPage());
     else await tablet(browser, process.argv[2]);
   } finally {
     await browser.close();

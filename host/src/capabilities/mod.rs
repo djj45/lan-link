@@ -5,8 +5,8 @@ pub mod media;
 pub mod pointer;
 pub mod screen;
 
-use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use self::clipboard::ClipboardCapability;
 use self::deck::DeckCapability;
@@ -22,6 +22,8 @@ pub const POINTER_FRAME_LEN: usize = 9;
 pub enum PointerOp {
     Move = 0x01,
     Scroll = 0x02,
+    /// Absolute position on the subscribed desktop, each axis in 0..=32767.
+    MoveAbsolute = 0x03,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,7 @@ pub struct PointerFrame {
 pub enum FrameDecodeError {
     InvalidLength(usize),
     UnknownOpcode(u8),
+    InvalidPosition,
 }
 
 impl PointerFrame {
@@ -55,10 +58,14 @@ impl PointerFrame {
         let op = match bytes[0] {
             0x01 => PointerOp::Move,
             0x02 => PointerOp::Scroll,
+            0x03 => PointerOp::MoveAbsolute,
             other => return Err(FrameDecodeError::UnknownOpcode(other)),
         };
         let dx = i16::from_be_bytes([bytes[1], bytes[2]]);
         let dy = i16::from_be_bytes([bytes[3], bytes[4]]);
+        if op == PointerOp::MoveAbsolute && (dx < 0 || dy < 0) {
+            return Err(FrameDecodeError::InvalidPosition);
+        }
         let dt_ms = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
         Ok(Self { op, dx, dy, dt_ms })
     }
@@ -217,6 +224,10 @@ impl CapabilityRegistry {
         match frame.op {
             PointerOp::Move => sink.move_pointer_rel(i32::from(frame.dx), i32::from(frame.dy)),
             PointerOp::Scroll => sink.scroll_rel(i32::from(frame.dx), i32::from(frame.dy)),
+            PointerOp::MoveAbsolute => sink.move_pointer_norm(
+                f64::from(frame.dx) / f64::from(i16::MAX),
+                f64::from(frame.dy) / f64::from(i16::MAX),
+            ),
         }
         Ok(frame)
     }

@@ -1,5 +1,5 @@
 import type { ScreenRotationDeg } from "./screen.ts";
-import { eventTimeMs, type TouchpadGestureEngine, type TouchpadGestureOutput } from "./touchpad.ts";
+import { bindDesktopMouse, eventTimeMs, type TouchpadGestureEngine, type TouchpadGestureOutput } from "./touchpad.ts";
 
 export function physicalDeltaToLogical(
   pdx: number,
@@ -19,13 +19,13 @@ type Point = { x: number; y: number };
 type Contact = Point & { start: Point; type: string };
 
 export type DirectTouchOutput =
-  | { kind: "tap"; normX: number; normY: number; button: "left" | "right"; clicks: 1 | 2 }
+  | { kind: "tap"; normX: number; normY: number; button: "left" | "right" | "middle"; clicks: 1 | 2 }
   | { kind: "move_norm"; normX: number; normY: number }
   | { kind: "scroll"; dx: number; dy: number; dtMs: number }
   | { kind: "drag"; phase: "start" | "move" | "end"; normX: number; normY: number }
   | { kind: "pinch_pan"; scaleFactor: number; panDx: number; panDy: number; anchor?: Point };
 
-export type NormResolver = (clientX: number, clientY: number) => { x: number; y: number } | null;
+export type NormResolver = (clientX: number, clientY: number, mouse?: "hover" | "exit") => Point | null;
 
 export const DIRECT_TOUCH_DRAG_HOLD_MS = 260;
 const SWIPE_SLOP = 10;
@@ -245,6 +245,7 @@ interface ScreenPointerOptions {
   rotation: () => ScreenRotationDeg;
   zoom: () => number;
   emitDirect: (outputs: DirectTouchOutput[]) => void;
+  emitMousePosition: (x: number, y: number) => void;
   emitTrackpad: (outputs: TouchpadGestureOutput[]) => void;
   preview: (point: Point | null, dragging: boolean) => void;
 }
@@ -252,6 +253,49 @@ interface ScreenPointerOptions {
 export function bindScreenPointers(options: ScreenPointerOptions): () => void {
   const { canvas, trackpad, toLogicalPoint, toNorm, emitDirect, emitTrackpad, preview } = options;
   const direct = new DirectTouchGestureEngine();
+  // The OS already accelerates a physical mouse or Mac trackpad. Map its
+  // visible position once per paint, even when the touch mode is relative.
+  let mouseFrame: number | undefined;
+  let mouseTarget: Point | null = null;
+  let insideDesktop = false;
+  function clearMouse(): void {
+    if (mouseFrame !== undefined) window.cancelAnimationFrame(mouseFrame);
+    mouseFrame = undefined;
+    mouseTarget = null;
+    insideDesktop = false;
+  }
+  function queueMouse(point: Point | null): void {
+    mouseTarget = point;
+    if (mouseFrame !== undefined || !point) return;
+    mouseFrame = window.requestAnimationFrame(() => {
+      mouseFrame = undefined;
+      if (mouseTarget) options.emitMousePosition(mouseTarget.x, mouseTarget.y);
+      mouseTarget = null;
+    });
+  }
+
+  bindDesktopMouse(canvas, (button, event) => {
+    clearMouse();
+    const pos = toNorm(event.clientX, event.clientY);
+    if (pos) emitDirect([{ kind: "tap", button, normX: pos.x, normY: pos.y, clicks: 1 }]);
+  }, (dx, dy, event) => {
+    const pos = toNorm(event.clientX, event.clientY);
+    if (!pos || (!dx && !dy)) return;
+    clearMouse();
+    options.emitMousePosition(pos.x, pos.y);
+    emitDirect([{ kind: "scroll", dx, dy, dtMs: 0 }]);
+  });
+  function exitDesktop(ev: PointerEvent): void {
+    if (!insideDesktop) return;
+    // Fast movements may skip the last CSS pixel entirely. Send the edge
+    // once on crossing, but ignore subsequent moves within a black bar.
+    const edge = toNorm(ev.clientX, ev.clientY, "exit");
+    clearMouse();
+    if (edge) options.emitMousePosition(edge.x, edge.y);
+  }
+  canvas.addEventListener("pointerleave", ev => {
+    if (ev.pointerType === "mouse" && !ev.buttons) exitDesktop(ev);
+  });
   let holdTimer: number | undefined;
   function clearHold(): void {
     window.clearTimeout(holdTimer);
@@ -259,6 +303,7 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
   }
 
   const cancel = () => {
+    clearMouse();
     clearHold();
     preview(null, false);
     emitDirect(direct.cancel());
@@ -266,9 +311,10 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
   };
 
   canvas.addEventListener("pointerdown", ev => {
+    clearMouse();
     canvas.setPointerCapture(ev.pointerId);
     const ts = eventTimeMs(ev);
-    if (options.useTrackpad()) {
+    if (ev.pointerType !== "mouse" && options.useTrackpad()) {
       const pos = toLogicalPoint(ev.clientX, ev.clientY);
       emitTrackpad(trackpad.onPointerDown(ev.pointerId, pos.x, pos.y, ts));
       return;
@@ -291,7 +337,14 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
 
   canvas.addEventListener("pointermove", ev => {
     const ts = eventTimeMs(ev);
-    if (options.useTrackpad()) {
+    if (ev.pointerType === "mouse" && ev.buttons === 0) {
+      const point = toNorm(ev.clientX, ev.clientY, "hover");
+      if (!point) return exitDesktop(ev);
+      insideDesktop = true;
+      queueMouse(point);
+      return;
+    }
+    if (ev.pointerType !== "mouse" && options.useTrackpad()) {
       const pos = toLogicalPoint(ev.clientX, ev.clientY);
       emitTrackpad(trackpad.onPointerMove(ev.pointerId, pos.x, pos.y, ts));
       return;
@@ -303,15 +356,26 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
     );
     if (!outputs.length) return;
     clearHold();
+    if (ev.pointerType === "mouse") {
+      for (const item of outputs) {
+        if (item.kind === "drag" && item.phase === "move") {
+          queueMouse({ x: item.normX, y: item.normY });
+        } else {
+          emitDirect([item]);
+        }
+      }
+      return;
+    }
     emitDirect(outputs);
-    if (ev.pointerType !== "mouse" && outputs.some(o => o.kind === "drag" && o.phase === "move")) {
+    if (outputs.some(o => o.kind === "drag" && o.phase === "move")) {
       preview({ x: ev.clientX, y: ev.clientY }, true);
     }
   });
 
   const end = (ev: PointerEvent, cancelled: boolean) => {
     const ts = eventTimeMs(ev);
-    if (options.useTrackpad()) {
+    clearMouse();
+    if (ev.pointerType !== "mouse" && options.useTrackpad()) {
       emitTrackpad(cancelled ? trackpad.onPointerCancel(ev.pointerId) : trackpad.onPointerUp(ev.pointerId, ts));
       return;
     }

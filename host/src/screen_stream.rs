@@ -117,10 +117,20 @@ impl ScreenQualityPreset {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopStream {
+    #[default]
+    Shared,
+    LocalCursor,
+    Text,
+    Adaptive,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenStreamConfig {
     pub display_index: u32,
     pub preset: ScreenQualityPreset,
+    pub desktop: DesktopStream,
 }
 
 impl Default for ScreenStreamConfig {
@@ -128,11 +138,21 @@ impl Default for ScreenStreamConfig {
         Self {
             display_index: 0,
             preset: ScreenQualityPreset::Native,
+            desktop: DesktopStream::Shared,
         }
     }
 }
 
 impl ScreenStreamConfig {
+    // One shared capture cannot hide the pointer or change codecs for a
+    // second client that did not request these features.
+    fn for_subscribers(mut self, count: usize) -> Self {
+        if count != 1 {
+            self.desktop = DesktopStream::Shared;
+        }
+        self
+    }
+
     pub fn from_subscribe_args(
         args: &BTreeMap<String, String>,
     ) -> (Self, Option<TargetViewport>, bool) {
@@ -144,6 +164,17 @@ impl ScreenStreamConfig {
             .get("preset")
             .map(|s| ScreenQualityPreset::from_name(s))
             .unwrap_or(ScreenQualityPreset::Native);
+        let desktop = if !args.get("cursor").is_some_and(|v| v == "local") {
+            DesktopStream::Shared
+        } else if preset != ScreenQualityPreset::Native
+            || !args.get("still").is_some_and(|v| v == "png")
+        {
+            DesktopStream::LocalCursor
+        } else if args.get("motion").is_some_and(|v| v == "1080") {
+            DesktopStream::Adaptive
+        } else {
+            DesktopStream::Text
+        };
         let flow_ack = args.get("flow").is_some_and(|v| v == "ack");
         let vw = args
             .get("vw")
@@ -166,6 +197,7 @@ impl ScreenStreamConfig {
             Self {
                 display_index,
                 preset,
+                desktop,
             },
             viewport,
             flow_ack,
@@ -206,7 +238,7 @@ impl ScreenFrame {
         wire_bytes.push(SCREEN_FRAME_OPCODE);
         wire_bytes.push(display_index);
         wire_bytes.push(display_count.max(1));
-        wire_bytes.push(0); // reserved flags
+        wire_bytes.push(u8::from(jpeg_bytes.starts_with(b"\x89PNG\r\n\x1a\n")));
         wire_bytes.extend_from_slice(&pixel_width.to_be_bytes());
         wire_bytes.extend_from_slice(&pixel_height.to_be_bytes());
         wire_bytes.extend_from_slice(&seq.to_be_bytes());
@@ -365,8 +397,16 @@ extern "C" fn on_macos_frame(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Viewer {
+    id: u64,
+    config: ScreenStreamConfig,
+    viewport: Option<TargetViewport>,
+}
+
 struct ManagerState {
-    subscribers: usize,
+    viewers: Vec<Viewer>,
+    next_id: u64,
     config: ScreenStreamConfig,
     viewport: Option<TargetViewport>,
     session: Option<NativeCaptureSession>,
@@ -389,7 +429,8 @@ impl ScreenStreamManager {
             watch_rx,
             active_rect,
             state: Mutex::new(ManagerState {
-                subscribers: 0,
+                viewers: Vec::new(),
+                next_id: 0,
                 config: ScreenStreamConfig::default(),
                 viewport: None,
                 session: None,
@@ -417,21 +458,24 @@ impl ScreenStreamManager {
         config: ScreenStreamConfig,
         viewport: Option<TargetViewport>,
     ) -> watch::Receiver<Option<Arc<ScreenFrame>>> {
-        let mut guard = self.state.lock().expect("screen manager lock");
-        guard.subscribers += 1;
-        let prev_display = guard.config.display_index;
-        let changed = guard.config != config || guard.viewport != viewport;
-        guard.config = config;
-        guard.viewport = viewport;
+        self.subscribe_viewer(config, viewport).1
+    }
 
-        if !self.test_mode && guard.session.is_none() {
-            self.restart(&mut guard);
-        } else if changed {
-            self.apply_config_update(&mut guard, prev_display != config.display_index);
-        } else {
-            self.sync_live_worker_plan(&guard);
-        }
-        self.watch_rx.clone()
+    pub(crate) fn subscribe_viewer(
+        &self,
+        config: ScreenStreamConfig,
+        viewport: Option<TargetViewport>,
+    ) -> (u64, watch::Receiver<Option<Arc<ScreenFrame>>>) {
+        let mut state = self.state.lock().expect("screen manager lock");
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state.viewers.push(Viewer {
+            id,
+            config,
+            viewport,
+        });
+        self.refresh_plan(&mut state);
+        (id, self.watch_rx.clone())
     }
 
     pub fn reconfigure(&self, config: ScreenStreamConfig) {
@@ -443,15 +487,53 @@ impl ScreenStreamManager {
         config: ScreenStreamConfig,
         viewport: Option<TargetViewport>,
     ) {
-        let mut guard = self.state.lock().expect("screen manager lock");
-        let prev_display = guard.config.display_index;
-        let same = guard.config == config && guard.viewport == viewport;
-        guard.config = config;
-        guard.viewport = viewport;
-        if guard.subscribers == 0 || (same && (self.test_mode || guard.session.is_some())) {
+        self.update_viewer(None, config, viewport);
+    }
+
+    pub(crate) fn update_viewer(
+        &self,
+        id: Option<u64>,
+        config: ScreenStreamConfig,
+        viewport: Option<TargetViewport>,
+    ) {
+        let mut state = self.state.lock().expect("screen manager lock");
+        let Some(idx) = state
+            .viewers
+            .iter()
+            .rposition(|v| id.is_none_or(|id| v.id == id))
+        else {
             return;
+        };
+        let id = state.viewers.remove(idx).id;
+        state.viewers.push(Viewer {
+            id,
+            config,
+            viewport,
+        });
+        self.refresh_plan(&mut state);
+    }
+
+    // The latest request selects the shared screen. Remember the other
+    // viewers' sizes and preferences to restore on close or disconnect.
+    fn refresh_plan(&self, state: &mut ManagerState) {
+        let Some(viewer) = state.viewers.last().copied() else {
+            state.viewport = None;
+            state.session = None;
+            self.clear_frame();
+            return;
+        };
+        let config = viewer.config.for_subscribers(state.viewers.len());
+        let display_changed = state.config.display_index != config.display_index;
+        let changed = state.config != config || state.viewport != viewer.viewport;
+        state.config = config;
+        state.viewport = viewer.viewport;
+        if !self.test_mode && state.session.is_none() {
+            self.restart(state);
+        } else if changed {
+            self.apply_config_update(state, display_changed);
+        } else {
+            self.sync_live_worker_plan(state);
         }
-        self.apply_config_update(&mut guard, prev_display != config.display_index);
     }
 
     fn sync_live_worker_plan(&self, state: &ManagerState) -> bool {
@@ -460,7 +542,7 @@ impl ScreenStreamManager {
             session.worker.update_plan(CapturePlan {
                 config: state.config,
                 viewport: state.viewport,
-                subscribers: state.subscribers,
+                subscribers: state.viewers.len(),
             });
             return true;
         }
@@ -488,24 +570,32 @@ impl ScreenStreamManager {
         self.clear_frame();
         if !self.test_mode {
             state.session =
-                self.start_native_session(state.config, state.viewport, state.subscribers);
+                self.start_native_session(state.config, state.viewport, state.viewers.len());
         }
     }
 
     pub fn unsubscribe(&self) {
-        let mut guard = self.state.lock().expect("screen manager lock");
-        guard.subscribers = guard.subscribers.saturating_sub(1);
-        if guard.subscribers == 0 {
-            guard.viewport = None;
-            guard.session = None;
-            self.clear_frame();
-        } else {
-            self.sync_live_worker_plan(&guard);
+        self.remove_viewer(None);
+    }
+
+    pub(crate) fn remove_viewer(&self, id: Option<u64>) {
+        let mut state = self.state.lock().expect("screen manager lock");
+        if let Some(idx) = state
+            .viewers
+            .iter()
+            .rposition(|v| id.is_none_or(|id| v.id == id))
+        {
+            state.viewers.remove(idx);
+            self.refresh_plan(&mut state);
         }
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.state.lock().expect("screen manager lock").subscribers
+        self.state
+            .lock()
+            .expect("screen manager lock")
+            .viewers
+            .len()
     }
 
     pub fn inject_test_frame(&self, jpeg_bytes: &[u8], width: u16, height: u16) {
@@ -580,6 +670,55 @@ impl ScreenStreamManager {
         {
             let _ = (config, viewport, subscribers);
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_the_remaining_viewers_size_and_cursor_in_both_disconnect_orders() {
+        for desktop_first in [false, true] {
+            let manager = ScreenStreamManager::new_headless_for_test(Arc::new(Mutex::new(None)));
+            let desktop = ScreenStreamConfig {
+                desktop: DesktopStream::Adaptive,
+                ..Default::default()
+            };
+            let tablet = ScreenStreamConfig::default();
+            let retina = Some(TargetViewport {
+                width: 2880,
+                height: 1806,
+                stretch: false,
+            });
+            let mobile = Some(TargetViewport {
+                width: 2800,
+                height: 1840,
+                stretch: false,
+            });
+            let (mac, _) = manager.subscribe_viewer(desktop, retina);
+            let (pad, _) = manager.subscribe_viewer(tablet, mobile);
+            manager.update_viewer(Some(mac), desktop, retina);
+            assert_eq!(
+                manager.state.lock().unwrap().config.desktop,
+                DesktopStream::Shared
+            );
+            let (first, last, config, viewport) = if desktop_first {
+                (mac, pad, tablet, mobile)
+            } else {
+                (pad, mac, desktop, retina)
+            };
+            manager.remove_viewer(Some(first));
+            manager.remove_viewer(Some(first));
+            assert_eq!(manager.subscriber_count(), 1);
+            {
+                let state = manager.state.lock().unwrap();
+                assert_eq!(state.config, config);
+                assert_eq!(state.viewport, viewport);
+            }
+            manager.remove_viewer(Some(last));
+            assert_eq!(manager.subscriber_count(), 0);
         }
     }
 }

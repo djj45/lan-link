@@ -188,7 +188,11 @@ async function main() {
     assert.equal(new URL(await host.locator("#pairing-url").textContent()).protocol, "http:");
     assert.equal(await host.locator("#download-ca").isVisible(), false);
     assert.equal(await alice.connected(), id);
-    await host.evaluate(() => render({ ...latestState, nics: [] }));
+    // Simulate the next real status response after losing the last LAN NIC.
+    await host.route("**/api/host/status", async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, json: {...await response.json(), nics: []}});
+    });
     await host.locator("#no-lan").waitFor();
     assert.equal(await host.locator("#pairing-url").textContent(), "");
     assert.equal(await host.locator("#qr-box svg").count(), 0);

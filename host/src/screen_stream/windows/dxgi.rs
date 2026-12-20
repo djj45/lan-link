@@ -436,7 +436,8 @@ fn compile_hlsl(entry: &[u8], target: &[u8]) -> windows::core::Result<ID3DBlob> 
 /// VideoProcessor queue sync) using a Catmull-Rom + CAS pixel shader.
 struct ShaderScaler {
     dst_tex: ID3D11Texture2D,
-    _dst_rtv: ID3D11RenderTargetView,
+    dst_rtv: ID3D11RenderTargetView,
+    viewport: D3D11_VIEWPORT,
     staging_tex: ID3D11Texture2D,
     _vs: ID3D11VertexShader,
     _ps: ID3D11PixelShader,
@@ -537,7 +538,8 @@ impl ShaderScaler {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        // This device context is private to DxgiCapture, so bind pipeline state once.
+        // Both sizes share the same source, shaders and sampler. Bind the
+        // output and viewport at draw time so we can switch without recompiling.
         unsafe {
             context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetInputLayout(None);
@@ -546,13 +548,12 @@ impl ShaderScaler {
             context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
             context.RSSetState(&rasterizer);
-            context.RSSetViewports(Some(&[viewport]));
-            context.OMSetRenderTargets(Some(&[Some(dst_rtv.clone())]), None);
         }
 
         Ok(Self {
             dst_tex,
-            _dst_rtv: dst_rtv,
+            dst_rtv,
+            viewport,
             staging_tex,
             _vs: vs,
             _ps: ps,
@@ -563,6 +564,8 @@ impl ShaderScaler {
 
     fn scale_to_staging(&self, context: &ID3D11DeviceContext) -> &ID3D11Texture2D {
         unsafe {
+            context.RSSetViewports(Some(&[self.viewport]));
+            context.OMSetRenderTargets(Some(&[Some(self.dst_rtv.clone())]), None);
             context.Draw(3, 0);
             context.CopyResource(&self.staging_tex, &self.dst_tex);
         }
@@ -719,6 +722,12 @@ fn is_major_desktop_motion(
     changed_pixels.saturating_mul(100) > total_pixels.saturating_mul(MINOR_MOTION_MAX_AREA_PCT)
 }
 
+struct StillTransfer {
+    size: (u16, u16),
+    transfer: DxgiTransfer,
+    pixels: Vec<u8>,
+}
+
 pub(super) struct DxgiCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -726,6 +735,8 @@ pub(super) struct DxgiCapture {
     desktop_cache: ID3D11Texture2D,
     desktop_srv: ID3D11ShaderResourceView,
     transfer: DxgiTransfer,
+    still: Option<StillTransfer>,
+    draw_cursor: bool,
     src_size: (u32, u32),
     dst_size: (u16, u16),
     frame_bgra: Vec<u8>,
@@ -771,7 +782,11 @@ fn build_dxgi_transfer(
 }
 
 impl DxgiCapture {
-    pub(super) fn new(r: SysRect, dst_size: (u16, u16)) -> Result<Self, DxgiError> {
+    pub(super) fn new(
+        r: SysRect,
+        dst_size: (u16, u16),
+        draw_cursor: bool,
+    ) -> Result<Self, DxgiError> {
         let src_w = (r.right - r.left) as u32;
         let src_h = (r.bottom - r.top) as u32;
         if src_w == 0 || src_h == 0 {
@@ -867,6 +882,8 @@ impl DxgiCapture {
             desktop_cache,
             desktop_srv,
             transfer,
+            draw_cursor,
+            still: None,
             src_size: (src_w, src_h),
             dst_size,
             frame_bgra: vec![0u8; buf_len],
@@ -889,6 +906,7 @@ impl DxgiCapture {
             self.src_size,
             dst_size,
         )?;
+        self.still = None;
         self.dst_size = dst_size;
         self.saved_patch.clear();
         let buf_len = usize::from(dst_size.0) * usize::from(dst_size.1) * 4;
@@ -902,12 +920,14 @@ impl DxgiCapture {
                 &mut self.frame_bgra,
                 &self.desktop_cache,
             )?;
-            self.cursor.draw_onto(
-                &mut self.frame_bgra,
-                self.dst_size,
-                self.src_size,
-                &mut self.saved_patch,
-            );
+            if self.draw_cursor {
+                self.cursor.draw_onto(
+                    &mut self.frame_bgra,
+                    self.dst_size,
+                    self.src_size,
+                    &mut self.saved_patch,
+                );
+            }
             return Ok(true);
         }
         Ok(false)
@@ -921,11 +941,45 @@ impl DxgiCapture {
         &self.frame_bgra
     }
 
+    // The cache is the original desktop texture, never a JPEG or the
+    // motion-size readback. Use the full source for the settled text frame.
+    pub(super) fn still_pixels(&mut self, size: (u16, u16)) -> Result<&[u8], DxgiError> {
+        if size == self.dst_size {
+            return Ok(self.pixels());
+        }
+        if self.still.as_ref().is_none_or(|t| t.size != size) {
+            let transfer = build_dxgi_transfer(
+                &self.device,
+                &self.context,
+                &self.desktop_srv,
+                self.src_size,
+                size,
+            )?;
+            self.still = Some(StillTransfer {
+                size,
+                transfer,
+                pixels: vec![0; usize::from(size.0) * usize::from(size.1) * 4],
+            });
+        }
+        let still = self.still.as_mut().ok_or(DxgiError::Unsupported)?;
+        copy_desktop_texture(
+            &self.context,
+            &still.transfer,
+            self.src_size,
+            size,
+            &mut still.pixels,
+            &self.desktop_cache,
+        )?;
+        Ok(&still.pixels)
+    }
+
     pub(super) fn acquire_next(&mut self, timeout_ms: u32) -> Result<DxgiStep, DxgiError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let acquire_res =
-            unsafe { self.duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) };
+        let acquire_res = unsafe {
+            self.duplication
+                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
+        };
         if let Err(err) = acquire_res {
             return match err.code() {
                 DXGI_ERROR_WAIT_TIMEOUT => Ok(DxgiStep::Timeout),
@@ -937,7 +991,7 @@ impl DxgiCapture {
         let _release_guard = AcquiredFrame(&self.duplication);
 
         let mut mouse_changed = false;
-        if info.LastMouseUpdateTime != 0 {
+        if self.draw_cursor && info.LastMouseUpdateTime != 0 {
             let new_visible = info.PointerPosition.Visible.as_bool();
             let new_pos = (
                 info.PointerPosition.Position.x,
@@ -1014,12 +1068,14 @@ impl DxgiCapture {
                 &self.desktop_cache,
             )?;
             self.has_desktop = true;
-            self.cursor.draw_onto(
-                &mut self.frame_bgra,
-                self.dst_size,
-                self.src_size,
-                &mut self.saved_patch,
-            );
+            if self.draw_cursor {
+                self.cursor.draw_onto(
+                    &mut self.frame_bgra,
+                    self.dst_size,
+                    self.src_size,
+                    &mut self.saved_patch,
+                );
+            }
             return Ok(DxgiStep::Updated {
                 acquired_at,
                 major_motion,
@@ -1032,12 +1088,14 @@ impl DxgiCapture {
             }
             self.saved_patch
                 .restore(&mut self.frame_bgra, usize::from(self.dst_size.0));
-            self.cursor.draw_onto(
-                &mut self.frame_bgra,
-                self.dst_size,
-                self.src_size,
-                &mut self.saved_patch,
-            );
+            if self.draw_cursor {
+                self.cursor.draw_onto(
+                    &mut self.frame_bgra,
+                    self.dst_size,
+                    self.src_size,
+                    &mut self.saved_patch,
+                );
+            }
             return Ok(DxgiStep::Updated {
                 acquired_at,
                 major_motion: false,
@@ -1261,8 +1319,38 @@ mod tests {
         )
         .expect("map scaled output");
 
+        // An adaptive stream alternates between two render targets on
+        // the same context. Each draw must restore its own viewport/RTV.
+        let motion = ShaderScaler::new(&device, &context, &src_srv, (24, 8)).unwrap();
+        let mut smaller = vec![0u8; 24 * 8 * 4];
+        copy_mapped_rows(
+            &context,
+            motion.scale_to_staging(&context),
+            24,
+            8,
+            &mut smaller,
+        )
+        .unwrap();
+        assert_eq!(smaller[0], 255);
+        let mut restored = vec![0u8; gpu_out.len()];
+        copy_mapped_rows(
+            &context,
+            scaler.scale_to_staging(&context),
+            usize::from(dw),
+            usize::from(dh),
+            &mut restored,
+        )
+        .unwrap();
+        assert_eq!(restored, gpu_out);
+
         let mut bilin_out = vec![0u8; usize::from(dw) * usize::from(dh) * 4];
-        downscale_bgra_bilinear(&src_pixels, (sw * 4) as usize, (sw, sh), &mut bilin_out, (dw, dh));
+        downscale_bgra_bilinear(
+            &src_pixels,
+            (sw * 4) as usize,
+            (sw, sh),
+            &mut bilin_out,
+            (dw, dh),
+        );
 
         let mid_row = 6usize;
         let mut min_gpu_luma = 255u8;
@@ -1276,7 +1364,10 @@ mod tests {
             if !(15..=19).contains(&x) {
                 assert_eq!(gpu_out[gi], 255, "zero background halo ringing at x={x}");
             }
-            assert!(gpu_out[gi] >= 32, "strict box_min clamp prevents under-shoot below stroke color");
+            assert!(
+                gpu_out[gi] >= 32,
+                "strict box_min clamp prevents under-shoot below stroke color"
+            );
         }
         assert!(
             min_gpu_luma + 30 <= min_bilin_luma,
