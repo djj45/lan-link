@@ -86,7 +86,8 @@
         <p>已启用前向保密。每次连接都会协商新的临时密钥。</p>
         <p>可在电脑控制台核对主机指纹</p>
         <code id="host-fingerprint" dir="ltr"></code>
-        <p id="transport-details">请只在可信局域网内使用。手机加载的 HTTP 页面可能被网络中的人篡改。</p>
+        <p id="transport-details">请只在可信局域网内使用。网络中的人可能篡改浏览器加载的 HTTP 页面。</p>
+        <p>此浏览器保存配对凭据后可以自动重连。请锁好设备。在电脑控制台点「解除授权」可立即断开并阻止重连。</p>
         <p>设备互传时，电脑会解密转发文字和文件。文件以明文保存在电脑上。</p>
         <form method="dialog">
           <button class="action-btn primary">关闭</button>
@@ -149,7 +150,8 @@
                 原生超清 ▾
               </button>
               <button type="button" class="chip-toggle" id="btn-screen-reset-zoom">铺满</button>
-              <button type="button" class="chip-toggle" id="btn-screen-kb-toggle">⌨️</button>
+              <button type="button" class="chip-toggle" data-native-keyboard disabled aria-pressed="false">⌨ 原生键盘</button>
+              <button type="button" class="chip-toggle" id="btn-screen-kb-toggle" aria-label="打开或收起输入框">输入框</button>
               <button type="button" class="chip-toggle active" id="btn-screen-fullscreen">⛶ 横屏全屏</button>
             </div>
           </div>
@@ -157,6 +159,8 @@
           <div class="screen-stage" id="screen-stage" data-rot="0">
             <canvas id="screen-canvas" draggable="false" aria-describedby="screen-gesture-hint"></canvas>
             <canvas id="screen-drag-preview" class="hidden" aria-hidden="true"></canvas>
+            <textarea id="native-keyboard-input" disabled rows="1" tabindex="-1" aria-label="远程键盘，按 Ctrl 加 Alt 加 K 停止输入"
+              autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
             <div class="screen-hud" id="screen-hud">等待电脑画面…</div>
 
             <div class="screen-float-dock hidden" id="screen-float-dock">
@@ -167,12 +171,13 @@
                 <button type="button" class="float-chip" id="btn-float-quality" aria-haspopup="listbox" aria-expanded="false">
                   原生超清 ▾
                 </button>
-                <button type="button" class="float-chip" id="btn-float-kb">⌨️ 键盘</button>
+                <button type="button" class="float-chip" id="btn-float-kb">输入框</button>
                 <button type="button" class="float-chip hidden" id="btn-float-rotate">↻ 翻转</button>
                 <button type="button" class="float-chip hidden" id="btn-float-cover" title="保持比例放大，单指平移查看边缘">等比放大</button>
                 <button type="button" class="float-chip" id="btn-float-zoom-reset">铺满</button>
               </div>
               <button type="button" id="btn-retry-fullscreen" class="float-chip hidden">⛶ 进入全屏</button>
+              <button type="button" class="float-chip" data-native-keyboard disabled aria-pressed="false">⌨ 原生键盘</button>
               <button type="button" class="float-trigger" id="btn-float-menu-toggle" aria-label="更多工具" aria-controls="screen-float-menu" aria-expanded="false">
                 ☰
               </button>

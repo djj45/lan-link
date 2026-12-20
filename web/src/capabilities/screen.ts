@@ -1,11 +1,12 @@
 import { createCommand, type CommandEnvelope } from "../protocol/frames.ts";
 import { type Diagnostics, nativeFullscreen } from "./diagnostics.ts";
 import { buildImeCommitCommand } from "./keyboard.ts";
+import type { NativeKeyboardController } from "./native_keyboard.ts";
 
 export const SCREEN_FRAME_OPCODE = 0x10;
 export const SCREEN_FRAME_HEADER_BYTES = 12;
 
-export type ScreenQualityName = "native" | "auto" | "hd" | "balanced" | "eco";
+export type ScreenQualityName = "native" | "pixel" | "auto" | "hd" | "balanced" | "eco";
 export type ScreenTouchMode = "direct" | "trackpad";
 
 export function viewerProfile(userAgent: string, touches: number, finePointer: boolean) {
@@ -33,7 +34,8 @@ export interface ScreenQualityOption {
 }
 
 export const SCREEN_QUALITY_OPTIONS: readonly ScreenQualityOption[] = [
-  { key: "native", label: "原生超清", detail: "优先保留文字和细节" },
+  { key: "native", label: "原生超清", detail: "适配画面，优先保留文字和细节" },
+  { key: "pixel", label: "1:1 像素", detail: "按源像素读小字，⌥ / Alt + 滚动平移" },
   { key: "auto", label: "自适应", detail: "动态 1080P，静止恢复原生细节" },
   { key: "hd", label: "高清 2.5K", detail: "最宽 2560 像素" },
   { key: "balanced", label: "流畅 1080P", detail: "最宽 1920 像素" },
@@ -55,6 +57,13 @@ export function nativeScreenViewport(
   const h = Math.round(height * zoom);
   if (w < 320 || h < 240 || w > 4096 || h > 4096) return undefined;
   return { width: w, height: h, stretch };
+}
+
+// Fit normally scales by min(view/frame). Inverting that scale lets one
+// received pixel land on one physical display pixel, independent of DPR.
+export function sourcePixelZoom(viewW: number, viewH: number, frameW: number, frameH: number): number {
+  if (![viewW, viewH, frameW, frameH].every(n => n > 0 && Number.isFinite(n))) return 1;
+  return Math.max(frameW / viewW, frameH / viewH);
 }
 
 export function coverZoom(viewW: number, viewH: number, frameW: number, frameH: number): number {
@@ -104,18 +113,18 @@ export function buildScreenSubscribeCommand(
   viewer?: ReturnType<typeof viewerProfile>,
 ): CommandEnvelope {
   const args: Record<string, string> = {
-    preset: preset === "auto" ? "native" : preset,
+    preset: preset === "auto" || preset === "pixel" ? "native" : preset,
     display: String(displayIndex),
     flow: "ack",
   };
   if (viewer?.desktop) {
     args.cursor = "local";
-    if (preset === "native" || preset === "auto") args.still = "png";
+    if (preset === "native" || preset === "pixel" || preset === "auto") args.still = "png";
     if (viewer.macSafari || preset === "auto") args.queue = "latest";
     if (preset === "auto") args.motion = "1080";
   }
   if (
-    targetViewport &&
+    preset !== "pixel" && targetViewport &&
     targetViewport.width >= 320 &&
     targetViewport.height >= 240
   ) {
@@ -982,8 +991,8 @@ export class ScreenCanvasView {
     }
   }
 
-  syncScaleButton(transform: ScreenViewportTransform): void {
-    const zoomed = transform.zoom > 1.03;
+  syncScaleButton(transform: ScreenViewportTransform, pixels = false): void {
+    const zoomed = pixels || transform.zoom > 1.03;
     const active = zoomed || transform.stretchFill;
     const btnText = zoomed
       ? `${Math.round(transform.zoom * 100)}% ↺`
@@ -1011,16 +1020,21 @@ export class ScreenCanvasView {
     transform: ScreenViewportTransform,
     resolveRot: (physW: number, physH: number) => ScreenRotationDeg,
     limitBackingStore = false,
+    pixels = false,
   ): void {
     if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
     const cssW = this.cssW;
     const cssH = this.cssH;
     let devW = this.devW;
     let devH = this.devH;
-    this.syncScaleButton(transform);
     if (cssW <= 0 || cssH <= 0 || devW <= 0 || devH <= 0) return;
 
     const rot = resolveRot(cssW, cssH);
+    if (pixels && bitmap) {
+      const size = toLogicalViewportSize(devW, devH, rot);
+      transform.zoom = sourcePixelZoom(size.width, size.height, frameW, frameH);
+    }
+    this.syncScaleButton(transform, pixels);
     const rotStr = String(rot);
     if (rotStr !== this.lastRotStr) {
       this.lastRotStr = rotStr;
@@ -1042,7 +1056,7 @@ export class ScreenCanvasView {
 
     const cssLogical = toLogicalViewportSize(cssW, cssH, rot);
     const devLogical = toLogicalViewportSize(devW, devH, rot);
-    const showCover = !transform.keyboardOpen && !transform.stretchFill && transform.zoom <= 1.03 &&
+    const showCover = !pixels && !transform.keyboardOpen && !transform.stretchFill && transform.zoom <= 1.03 &&
       coverZoom(cssLogical.width, cssLogical.height, frameW, frameH) > 1.05;
     this.coverBtn.classList.toggle("hidden", !showCover);
     const cssRect = transform.computeImageRect(cssLogical.width, cssLogical.height, frameW, frameH);
@@ -1112,6 +1126,7 @@ export class ScreenCanvasView {
 }
 
 export interface ScreenInputController {
+  closeMiniKeyboard: () => void;
   onCaretDetected: (active: boolean) => void;
   scheduleCaretProbe: (hintNorm?: { x: number; y: number }) => void;
   isEditableFocused: () => boolean;
@@ -1121,6 +1136,7 @@ export interface ScreenInputController {
 }
 
 export interface BindScreenInputOptions {
+  nativeKeyboard: Pick<NativeKeyboardController, "enabled" | "disable">;
   transform: ScreenViewportTransform;
   nextReqId: () => string;
   sendCommand: (
@@ -1219,6 +1235,7 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
   };
 
   const toggleManualKb = (): void => {
+    opts.nativeKeyboard.disable();
     const visible = kbState.toggleManual();
     syncMiniKbDom();
     if (visible) {
@@ -1232,13 +1249,16 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
 
   kbToggleBtn.addEventListener("click", toggleManualKb);
   floatKbBtn.addEventListener("click", toggleManualKb);
-  closeKbBtn.addEventListener("click", () => {
+  const closeMiniKeyboard = () => {
+    probeGen += 1;
+    if (probeTimer !== null) window.clearTimeout(probeTimer);
     kbState.close();
     quickInput.blur();
     syncMiniKbDom();
     syncViewport();
     scheduleBurstSync();
-  });
+  };
+  closeKbBtn.addEventListener("click", closeMiniKeyboard);
 
   // Prevent mobile tap on Send / Backspace / Enter from blurring quickInput and collapsing IME.
   for (const btn of [sendTextBtn, backspaceBtn, enterBtn]) {
@@ -1329,6 +1349,7 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
     if (hintNorm) {
       opts.transform.setKeyboardFocus(hintNorm.x, hintNorm.y);
     }
+    if (opts.nativeKeyboard.enabled()) return;
     probeGen += 1;
     const gen = probeGen;
     if (probeTimer !== null) {
@@ -1349,6 +1370,7 @@ export function bindScreenInputViewport(opts: BindScreenInputOptions): ScreenInp
   syncViewport();
 
   return {
+    closeMiniKeyboard,
     onCaretDetected,
     scheduleCaretProbe,
     isEditableFocused,

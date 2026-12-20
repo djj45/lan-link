@@ -27,6 +27,7 @@ test("registers default Remote capabilities and Deck Macro Tiles", () => {
     "pointer",
     "screen",
     "keyboard",
+    "native_keyboard",
     "media",
     "deck",
     "clipboard",

@@ -31,7 +31,8 @@ function currentBrowser() {
 
 interface ViewState {
   screen: boolean;
-  quality: "auto" | "native" | "hd" | "balanced" | "eco";
+  nativeKeyboard: "off" | "active" | "paused";
+  quality: "auto" | "native" | "pixel" | "hd" | "balanced" | "eco";
   mode: "direct" | "trackpad";
   zoom: number;
   stretch: boolean;
@@ -41,8 +42,8 @@ interface ViewState {
 function counters() {
   return {
     frames: 0, bytes: 0, png: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
-    decryptMs: 0, decodeMs: 0, maxDecodeMs: 0, paintMs: 0, maxPaintMs: 0, maxGapMs: 0,
-    hover: 0, absolute: 0, bottomEdge: 0, touch: 0, cancel: 0, drag: 0, scroll: 0,
+    decryptMs: 0, maxDecryptMs: 0, decodeMs: 0, maxDecodeMs: 0, paintMs: 0, maxPaintMs: 0, maxGapMs: 0,
+    pinch: 0, hover: 0, absolute: 0, bottomEdge: 0, touch: 0, cancel: 0, drag: 0, scroll: 0,
   };
 }
 
@@ -93,7 +94,7 @@ export class Diagnostics {
     if (!this.paused) this.rtt = Math.round(Math.min(60000, Math.max(0, ms)));
   }
 
-  count(key: "hover" | "absolute" | "bottomEdge" | "touch" | "scroll" | "drag" | "cancel" | "skipped" | "errors"): void {
+  count(key: "pinch" | "hover" | "absolute" | "bottomEdge" | "touch" | "scroll" | "drag" | "cancel" | "skipped" | "errors"): void {
     if (!this.paused) this.stats[key]++;
   }
 
@@ -104,6 +105,7 @@ export class Diagnostics {
     s.bytes += bytes;
     s.frames++;
     s.decryptMs += decryptMs;
+    s.maxDecryptMs = Math.max(s.maxDecryptMs, decryptMs);
     if (this.lastFrame) s.maxGapMs = Math.max(s.maxGapMs, now - this.lastFrame);
     this.lastFrame = now;
   }
@@ -148,6 +150,7 @@ export class Diagnostics {
     const stats = Object.fromEntries(Object.entries(this.stats).map(([k,v]) => [k, Math.round(v * 10) / 10]));
     this.samples.push({
       t: this.time(), duration, state: this.connection, rttMs: this.rtt, ...layout,
+      nativeKeyboard: view.nativeKeyboard,
       screen: view.screen, quality: view.quality, mode: view.mode, zoom: Math.round(view.zoom * 100) / 100,
       stretch: view.stretch, queuedBytes: view.queuedBytes, frame: this.frameSize, ...stats,
     });

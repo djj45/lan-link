@@ -19,6 +19,80 @@ async function report(page) {
   return JSON.parse(raw);
 }
 
+async function verifyDesktopZoom(page) {
+  const canvas = page.locator("#screen-canvas");
+  const quality = page.locator("#btn-float-quality");
+  const reset = page.locator("#btn-float-zoom-reset");
+  const previous = await quality.textContent();
+  await page.locator("#btn-exit-fullscreen").click();
+  await page.waitForFunction(() => !document.fullscreenElement && !document.webkitFullscreenElement);
+  await page.setViewportSize({ width: 1050, height: 650 });
+  await page.locator("#btn-screen-fullscreen").click();
+  await page.locator("#btn-float-menu-toggle").click();
+  await page.waitForFunction(() => document.querySelector("#screen-canvas").width === 2100);
+  const wheel = (fields) => canvas.evaluate((el, fields) => !el.dispatchEvent(new WheelEvent("wheel", {
+    clientX: 262, clientY: 325, bubbles: true, cancelable: true, ...fields,
+  })), fields);
+  const gesture = (name, scale) => canvas.evaluate((el, [name, scale]) => {
+    const event = new Event(name, { bubbles: true, cancelable: true });
+    Object.assign(event, { clientX: 262, clientY: 325, scale });
+    return !el.dispatchEvent(event);
+  }, [name, scale]);
+  const atZoom = percent => page.waitForFunction(percent =>
+    document.getElementById("btn-float-zoom-reset").textContent.startsWith(percent + "%"), percent);
+
+  // Pinch is local in both touch modes. Ordinary wheel is still remote.
+  assert.equal(await wheel({ctrlKey: true, deltaY: -100 * Math.log(2)}), true);
+  await atZoom(200);
+  assert.equal(await wheel({metaKey: true, deltaY: 1}), false);
+  assert.equal(await wheel({ctrlKey: true, deltaY: 100 * Math.log(2)}), true);
+  await page.waitForFunction(() => !document.getElementById("btn-float-zoom-reset").textContent.includes("%"));
+  await page.locator("#btn-float-mode").click();
+  assert.ok(await gesture("gesturestart", 1));
+  assert.ok(await gesture("gesturechange", 1.25));
+  assert.ok(await wheel({ctrlKey: true, deltaY: -46}));
+  assert.ok(await gesture("gesturechange", 1.5));
+  assert.ok(await gesture("gestureend", 1.5));
+  await atZoom(150);
+  await reset.click();
+  assert.ok(await wheel({deltaY: 48}));
+  assert.deepEqual(await canvas.evaluate(el => {
+    const {x,y,width,height} = el.getBoundingClientRect();
+    return [x,y,width,height];
+  }), [0,0,1050,650]);
+
+  await quality.click();
+  await page.locator('[data-quality="pixel"]').click();
+  await atZoom(133);
+  // The source has a sharp 100-pixel-wide blue block at source x=650.
+  // A 2800px PNG in a 2100px backing store must crop exactly 350px per side.
+  const block = () => canvas.evaluate(el => {
+    const ctx = el.getContext("2d");
+    const px = ctx.getImageData(0, el.height / 2 - 24, el.width, 1).data;
+    const found = [];
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i] === 35 && px[i + 1] === 74 && px[i + 2] === 182) found.push(i / 4);
+    }
+    return [found[0], found.length, ctx.imageSmoothingEnabled];
+  });
+  assert.deepEqual(await block(), [300, 100, false]);
+  await preview(page, "pixel-zoom");
+  assert.ok(await wheel({altKey: true, deltaX: 40}));
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  assert.deepEqual(await block(), [220, 100, false]);
+  await reset.click();
+  assert.equal(await quality.textContent(), previous);
+  await quality.click();
+  await page.locator('[data-quality="pixel"]').click();
+  await atZoom(133);
+  await gesture("gesturestart", 1);
+  await gesture("gesturechange", 1.2);
+  await gesture("gesturechange", 1.5);
+  await gesture("gestureend", 1.5);
+  await atZoom(200);
+  await reset.click();
+}
+
 async function run() {
   const origin = process.argv[2];
   assert.equal(new URL(origin).hostname, "127.0.0.1");
@@ -89,6 +163,7 @@ async function run() {
     await page.locator("#diag-clear").click();
     assert.deepEqual((await report(page)).events, []);
     await page.locator("#diagnostics form button").click();
+    await verifyDesktopZoom(page);
     await page.locator("#btn-exit-fullscreen").click();
     await page.locator("#btn-screen-fullscreen").waitFor();
     await page.setViewportSize({width: 1120, height: 725});

@@ -60,6 +60,46 @@ async fn desktop_fullscreen_cursor_and_diagnostic_export() {
         );
     }
     assert!(!events.iter().any(|e| e.starts_with("move:")), "{events:?}");
+    let scrolls: Vec<_> = events.iter().filter(|s| s.starts_with("scroll:")).collect();
+    assert_eq!(scrolls, ["scroll:0,-48"], "{events:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "needs Playwright on the test machine only"]
+async fn native_keyboard_only_reaches_the_paired_focused_screen() {
+    let events: Vec<_> = exercise_screen("native_keyboard", "--frame")
+        .await
+        .into_iter()
+        .filter(|e| e.starts_with("ime:") || e.starts_with("combo:"))
+        .collect();
+    let mut expected = Vec::new();
+    for first in ["ime:m", "ime:t"] {
+        expected.extend([
+            first,
+            "ime:中文🙂",
+            if cfg!(windows) {
+                "combo:[ctrl]+c"
+            } else {
+                "combo:[meta]+c"
+            },
+            if cfg!(windows) {
+                "combo:[ctrl]+v"
+            } else {
+                "combo:[meta]+v"
+            },
+            "combo:[ctrl+shift]+z",
+            "combo:[shift]+Tab",
+            "combo:[]+Return",
+            "combo:[]+Backspace",
+            "combo:[]+ArrowRight",
+            "combo:[]+ArrowRight",
+            "ime:测",
+            "combo:[]+Backspace",
+            "combo:[ctrl]+v",
+            "combo:[]+Tab",
+        ]);
+    }
+    assert_eq!(events, expected);
 }
 
 async fn exercise_screen(script: &str, format: &str) -> Vec<String> {

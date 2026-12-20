@@ -20,6 +20,7 @@ export function createDefaultRemoteRegistry(): RemoteCapabilityRegistry {
   registry.register({ id: "pointer", title: "触控板" });
   registry.register({ id: "screen", title: "实时画面" });
   registry.register({ id: "keyboard", title: "双模键盘" });
+  registry.register({ id: "native_keyboard", title: "原生键盘" });
   registry.register({ id: "media", title: "媒体音量" });
   registry.register({ id: "deck", title: "快捷宏面板" });
   registry.register({ id: "clipboard", title: "双向剪贴板" });

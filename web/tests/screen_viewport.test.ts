@@ -21,8 +21,28 @@ import {
   ScreenMiniKbState,
   ScreenViewportTransform,
   snapRectToDevicePixels,
+  sourcePixelZoom,
   VisualViewportTracker,
 } from "../src/capabilities/screen.ts";
+
+test("1:1 pixels requests an unscaled frame and maps physical pixels exactly on a Retina display", () => {
+  const viewer = { desktop: true, macSafari: false };
+  const target = { width: 2880, height: 1806, stretch: true };
+  assert.deepEqual(buildScreenSubscribeCommand("s", "pixel", 0, target, viewer).args,
+    { preset: "native", display: "0", flow: "ack", cursor: "local", still: "png" });
+  assert.equal(sourcePixelZoom(2880, 1806, 3840, 2160), 4 / 3);
+  assert.equal(sourcePixelZoom(0, 1806, 3840, 2160), 1);
+  for (const [w, h] of [[3840, 2160], [1920, 1080], [2160, 3840], [2800, 1575]]) {
+    const view = new ScreenViewportTransform();
+    view.zoom = sourcePixelZoom(2880, 1806, w, h);
+    const rect = view.computeImageRect(1440, 903, w, h);
+    const pixels = snapRectToDevicePixels(rect, 1440, 903, 2880, 1806);
+    assert.equal(pixels.width, w);
+    assert.equal(pixels.height, h);
+    assert.ok(Number.isInteger(pixels.left) && Number.isInteger(pixels.top));
+    assert.deepEqual(view.clientToNormalized(720, 451.5, 1440, 903, w, h), { x: 0.5, y: 0.5 });
+  }
+});
 
 test("decodes 12-byte big-endian ScreenFrame header and JPEG payload", () => {
   const packet = new Uint8Array([
@@ -144,7 +164,7 @@ test("Android regression: exiting fullscreen while holding phone in landscape mu
   );
   assert.deepEqual(
     SCREEN_QUALITY_OPTIONS.map((o) => o.key),
-    ["native", "auto", "hd", "balanced", "eco"],
+    ["native", "pixel", "auto", "hd", "balanced", "eco"],
   );
 });
 

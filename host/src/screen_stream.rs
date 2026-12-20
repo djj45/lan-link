@@ -551,7 +551,10 @@ impl ScreenStreamManager {
     }
 
     fn apply_config_update(&self, state: &mut ManagerState, display_changed: bool) {
-        if !display_changed && self.sync_live_worker_plan(state) {
+        // Synthetic frames have no capture session to restart. Match the
+        // live Windows worker: a viewport change keeps the last valid frame.
+        // Sending None here would falsely signal a locked desktop to viewers.
+        if !display_changed && (self.test_mode || self.sync_live_worker_plan(state)) {
             return;
         }
         self.restart(state);

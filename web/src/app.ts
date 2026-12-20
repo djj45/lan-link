@@ -41,14 +41,8 @@ import {
   type TouchpadGestureOutput,
   type TouchpadPreferences,
 } from "./capabilities/touchpad.ts";
-import {
-  buildImeCommitCommand,
-  renderHostKeyboard,
-  resolveLiveInputCommit,
-  StickyModifierBar,
-  type KeyboardInputMode,
-  type ModifierKey,
-} from "./capabilities/keyboard.ts";
+import { bindKeyboardPanel, renderHostKeyboard } from "./capabilities/keyboard.ts";
+import { bindNativeKeyboard, type NativeKeyboardController } from "./capabilities/native_keyboard.ts";
 import { bindDeckAndPresenter, renderHostDeck } from "./capabilities/deck.ts";
 import { bindComputers } from "./capabilities/computers.ts";
 import type { SharedFileItem } from "./capabilities/files.ts";
@@ -134,9 +128,7 @@ class LanControlApp {
   private pingTimer: number | null = null;
   private reqSeq = 0;
   private dragLocked = false;
-  private isImeComposing = false;
-  private kbMode: KeyboardInputMode = "live";
-  private readonly modifierBar = new StickyModifierBar();
+  private nativeKeyboard?: NativeKeyboardController;
   private readonly pendingReplies = new Map<string, (data: string | undefined, ok: boolean) => void>();
   private currentSession: ActiveSession | null = null;
 
@@ -145,6 +137,7 @@ class LanControlApp {
   private readonly viewer = viewerProfile(navigator.userAgent, navigator.maxTouchPoints ?? 0,
     window.matchMedia("(hover: hover) and (pointer: fine)").matches);
   private screenQuality: ScreenQualityName = this.viewer.macSafari ? "auto" : "native";
+  private fitQuality: ScreenQualityName = this.screenQuality;
   private refreshQualityOptions?: () => void;
   private screenDisplayIdx = 0;
   private screenDisplayCount = 1;
@@ -212,6 +205,7 @@ class LanControlApp {
       screen: this.activePanelId === "screen", quality: this.screenQuality, mode: this.screenTouchMode,
       zoom: this.screenTransform.zoom, stretch: this.screenTransform.stretchFill,
       queuedBytes: this.ws?.bufferedAmount ?? 0,
+      nativeKeyboard: this.nativeKeyboard?.status() ?? "off",
     }), async file => {
       const session = this.currentSession;
       if (!session || session.signal.aborted) return false;
@@ -229,11 +223,11 @@ class LanControlApp {
     this.bindTabs();
     this.bindTouchpad();
     this.bindScreenViewer();
-    this.bindKeyboard();
+    const isImeComposing = bindKeyboardPanel(() => this.nextReqId(), cmd => this.sendCommand(cmd));
     bindDeckAndPresenter({
       nextReqId: () => this.nextReqId(),
       sendCommand: (cmd) => this.sendCommand(cmd),
-      isImeComposing: () => this.isImeComposing,
+      isImeComposing,
       isImmersiveFullscreen: () => this.fsCtrl.immersive,
       exitImmersiveFullscreen: () => this.exitScreenFullscreen(),
     });
@@ -397,6 +391,7 @@ class LanControlApp {
     }
     this.currentSession = null;
     if (result.status === "revoked") {
+      if (this.fsCtrl.immersive) this.exitScreenFullscreen();
       clearStoredSession(session);
       this.setConnectionState("disconnected", "授权已失效");
       this.showBanner("电脑端已解除授权或更换了主机密钥，请重新扫码配对。");
@@ -482,6 +477,7 @@ class LanControlApp {
       this.ws = null;
       this.wsCipher = null;
       this.currentSession = null;
+      this.nativeKeyboard?.disable();
       this.lastSubSignature = "";
       if (this.viewportSubTimer !== null) {
         window.clearTimeout(this.viewportSubTimer);
@@ -731,6 +727,7 @@ class LanControlApp {
   }
 
   private clearScreenFrame(): void {
+    this.nativeKeyboard?.setReady(false);
     this.cancelScreenPointers?.();
     window.clearTimeout(this.fpsIdleTimer);
     this.lastHudText = "";
@@ -759,7 +756,9 @@ class LanControlApp {
     if (this.latestBitmap) {
       this.latestBitmap.close();
     }
+    const firstFrame = !this.latestBitmap;
     this.latestBitmap = bitmap;
+    if (firstFrame) this.nativeKeyboard?.setReady(true);
     this.latestFrameW = parsed.width;
     this.latestFrameH = parsed.height;
     this.screenDisplayIdx = parsed.displayIndex;
@@ -893,8 +892,10 @@ class LanControlApp {
       this.latestFrameH,
       this.screenTransform,
       (w, h) => this.currentScreenRotation(w, h),
-      this.viewer.macSafari && this.screenQuality !== "native",
+      this.viewer.macSafari && this.screenQuality !== "native" && this.screenQuality !== "pixel",
+      this.screenQuality === "pixel",
     );
+    if (this.screenQuality === "pixel") this.updateScreenHudText();
     if (this.latestBitmap) this.diagnostics.painted(performance.now() - started);
   }
 
@@ -921,12 +922,13 @@ class LanControlApp {
       }
       floatModeBtn.textContent = this.screenTouchMode === "direct" ? "👆 直点" : "🖱️ 指针";
       document.getElementById("screen-gesture-hint")!.textContent = this.viewer.desktop
-        ? "鼠标跟随 · 按住左键拖动 · 移至画面底边唤出任务栏"
+        ? "双指缩放 · ⌥ / Alt + 滚动平移 · 点百分比还原"
         : this.screenTouchMode === "direct"
         ? "长按拖动 · 双指轻点右键 · 双指缩放"
         : "双击按住拖动 · 双指轻点右键 · 双指滚动";
     };
 
+    syncTouchModeUi();
     const handleViewportChange = () => {
       if (this.activePanelId !== "screen") return;
       this.screenView.refreshSize();
@@ -950,7 +952,16 @@ class LanControlApp {
       this.syncLiveScreenViewport(false);
     };
 
+    this.nativeKeyboard = bindNativeKeyboard({
+      nextReqId: () => this.nextReqId(),
+      sendCommand: cmd => this.sendCommand(cmd),
+      host: () => this.activePanelId === "screen" && this.latestBitmap && this.currentSession?.access === "control" &&
+        !this.currentSession.signal.aborted && this.ws?.readyState === WebSocket.OPEN && this.wsCipher
+        ? this.currentSession.hostPlatform : null,
+      closeMiniKeyboard: () => this.screenInputCtrl?.closeMiniKeyboard(),
+    });
     this.screenInputCtrl = bindScreenInputViewport({
+      nativeKeyboard: this.nativeKeyboard,
       transform: this.screenTransform,
       nextReqId: () => this.nextReqId(),
       sendCommand: (cmd, onReply) => {
@@ -1011,7 +1022,25 @@ class LanControlApp {
       this.preferredPortraitRot = this.preferredPortraitRot === 90 ? 270 : 90;
       this.redrawScreenCanvas();
     });
+    const selectQuality = (next: ScreenQualityName, keepZoom = false) => {
+      if (this.screenQuality === next) return;
+      if (!keepZoom) this.cancelScreenPointers?.();
+      if (next === "pixel" || this.screenQuality === "pixel") {
+        if (next === "pixel") this.fitQuality = this.screenQuality;
+        if (!keepZoom) {
+          this.screenTransform.reset();
+          this.screenTransform.stretchFill = next !== "pixel" && loadStretchFillPref();
+        }
+      }
+      this.screenQuality = next;
+      this.refreshQualityOptions?.();
+      this.redrawScreenCanvas();
+      this.updateScreenHudText();
+      this.syncLiveScreenViewport(!keepZoom);
+    };
+
     const toggleStretchOrReset = () => {
+      if (this.screenQuality === "pixel") return selectQuality(this.fitQuality);
       this.cancelScreenPointers?.();
       const stretchFill = this.screenTransform.toggleStretchOrResetZoom();
       saveStretchFillPref(stretchFill);
@@ -1060,6 +1089,7 @@ class LanControlApp {
 
       qualityPopover.innerHTML = "";
       for (const opt of SCREEN_QUALITY_OPTIONS) {
+        if (opt.key === "pixel" && !this.viewer.desktop) continue;
         if (opt.key === "auto" && (!this.viewer.desktop || this.currentSession?.hostPlatform !== "windows")) continue;
         const selected = opt.key === this.screenQuality;
         const row = document.createElement("button");
@@ -1135,13 +1165,8 @@ class LanControlApp {
       const optBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-quality]");
       if (!optBtn || !optBtn.dataset.quality) return;
       const chosen = optBtn.dataset.quality as ScreenQualityName;
-      const changed = chosen !== this.screenQuality;
-      this.screenQuality = chosen;
-      renderQualityOptions();
+      selectQuality(chosen);
       closeQualityPopover();
-      if (changed) {
-        this.syncLiveScreenViewport(true);
-      }
     });
     document.addEventListener("pointerdown", (ev) => {
       if (qualityPopover.classList.contains("hidden")) return;
@@ -1217,6 +1242,10 @@ class LanControlApp {
             buildNormDragCommand(this.nextReqId(), item.phase, item.normX, item.normY),
           );
         } else if (item.kind === "pinch_pan" && this.latestFrameW > 0) {
+          if (item.scaleFactor !== 1) {
+            this.diagnostics.count("pinch");
+            if (this.screenQuality === "pixel") selectQuality("native", true);
+          }
           const rot = this.currentScreenRotation(stage.clientWidth, stage.clientHeight);
           const logicalSize = toLogicalViewportSize(stage.clientWidth, stage.clientHeight, rot);
           this.screenTransform.applyPinchAndPan(
@@ -1230,13 +1259,14 @@ class LanControlApp {
             item.anchor && toLogicalPoint(item.anchor.x, item.anchor.y),
           );
           this.updateScreenHudText();
-          this.redrawScreenCanvas();
+          this.scheduleScreenRedraw();
           this.syncLiveScreenViewport(false);
         }
       }
     };
 
     this.cancelScreenPointers = bindScreenPointers({
+      desktop: this.viewer.desktop,
       canvas,
       emitMousePosition: (x, y) => this.sendPointerBinary(
         POINTER_OP.ABSOLUTE, absoluteAxis(x), absoluteAxis(y), 0,
@@ -1348,136 +1378,6 @@ class LanControlApp {
       this.sendCommand(
         createCommand(this.nextReqId(), "pointer", "drag_lock", {
           active: String(this.dragLocked),
-        }),
-      );
-    });
-  }
-
-  private bindKeyboard(): void {
-    const imeInput = document.getElementById("ime-input") as HTMLTextAreaElement;
-    const sendBtn = document.getElementById("btn-send-ime")!;
-    const modeToggle = document.getElementById("kb-mode-toggle")!;
-    const modBar = document.getElementById("modifier-bar")!;
-
-    const syncModifierUi = () => {
-      const activeSet = new Set(this.modifierBar.activeList());
-      for (const m of modBar.querySelectorAll<HTMLButtonElement>(".mod-chip")) {
-        m.classList.toggle("active", activeSet.has(m.dataset.mod as ModifierKey));
-      }
-    };
-
-    modeToggle.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".seg-btn");
-      if (!btn || !btn.dataset.mode) return;
-      this.kbMode = btn.dataset.mode as KeyboardInputMode;
-      for (const b of modeToggle.querySelectorAll(".seg-btn")) {
-        b.classList.toggle("active", b === btn);
-      }
-      const isBatch = this.kbMode === "batch";
-      sendBtn.classList.toggle("hidden", !isBatch);
-      imeInput.placeholder = isBatch
-        ? "草稿模式：可自由编辑多行文字，点击下方「发送草稿」一次性加密上屏…"
-        : "实时模式下，手机选词或语音上屏后会立即加密发送到电脑…";
-    });
-
-    const flushBatchText = () => {
-      const cmd = buildImeCommitCommand(this.nextReqId(), imeInput.value);
-      if (cmd) {
-        this.sendCommand(cmd);
-        imeInput.value = "";
-      }
-    };
-
-    const tryFlushLiveInput = () => {
-      if (this.kbMode !== "live") return;
-      const resolved = resolveLiveInputCommit(
-        this.nextReqId(),
-        imeInput.value,
-        this.isImeComposing,
-        this.modifierBar,
-      );
-      if (resolved) {
-        this.sendCommand(resolved.command);
-        imeInput.value = "";
-        if (resolved.consumedModifiers) {
-          syncModifierUi();
-        }
-      }
-    };
-
-    imeInput.addEventListener("compositionstart", () => {
-      this.isImeComposing = true;
-    });
-    imeInput.addEventListener("compositionend", () => {
-      this.isImeComposing = false;
-      queueMicrotask(tryFlushLiveInput);
-    });
-    imeInput.addEventListener("input", () => {
-      if (!this.isImeComposing) {
-        tryFlushLiveInput();
-      }
-    });
-    imeInput.addEventListener("keydown", (ev) => {
-      if (ev.isComposing || this.isImeComposing || ev.keyCode === 229) {
-        return;
-      }
-      if (this.kbMode === "live" && ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
-        if (imeInput.value.length > 0) {
-          tryFlushLiveInput();
-        } else {
-          this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Return"));
-          syncModifierUi();
-        }
-      } else if (ev.key === "Backspace" && imeInput.value.length === 0) {
-        ev.preventDefault();
-        this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Backspace"));
-        syncModifierUi();
-      }
-    });
-
-    sendBtn.addEventListener("click", flushBatchText);
-    document.getElementById("btn-key-backspace")!.addEventListener("click", () => {
-      this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Backspace"));
-      syncModifierUi();
-    });
-    document.getElementById("btn-key-space")!.addEventListener("click", () => {
-      this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Space"));
-      syncModifierUi();
-    });
-    document.getElementById("btn-key-enter")!.addEventListener("click", () => {
-      if (this.kbMode === "batch" && imeInput.value.length > 0) {
-        flushBatchText();
-      } else {
-        this.sendCommand(this.modifierBar.consumeForShortcut(this.nextReqId(), "Return"));
-        syncModifierUi();
-      }
-    });
-
-    modBar.addEventListener("click", (ev) => {
-      const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>(".mod-chip");
-      if (!chip) return;
-      const mod = chip.dataset.mod as ModifierKey;
-      this.modifierBar.toggle(mod);
-      syncModifierUi();
-    });
-
-    document.getElementById("special-keys")!.addEventListener("click", (ev) => {
-      const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
-      if (!chip || !chip.dataset.key) return;
-      const cmd = this.modifierBar.consumeForShortcut(this.nextReqId(), chip.dataset.key);
-      syncModifierUi();
-      this.sendCommand(cmd);
-    });
-
-    const quickContainer = document.getElementById("quick-shortcuts")!;
-    quickContainer.addEventListener("click", (ev) => {
-      const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
-      if (!btn || !btn.dataset.key) return;
-      this.sendCommand(
-        createCommand(this.nextReqId(), "keyboard", "shortcut", {
-          modifiers: btn.dataset.modifiers ?? "",
-          key: btn.dataset.key,
         }),
       );
     });

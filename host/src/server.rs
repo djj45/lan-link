@@ -317,6 +317,9 @@ async fn serve_js_asset(Path(path): Path<String>) -> Response {
         "capabilities/registry.js" => Some(ASSET_REGISTRY_JS),
         "capabilities/touchpad.js" => Some(ASSET_TOUCHPAD_JS),
         "capabilities/keyboard.js" => Some(ASSET_KEYBOARD_JS),
+        "capabilities/native_keyboard.js" => {
+            Some(web_asset!("assets/capabilities/native_keyboard.js"))
+        }
         "capabilities/deck.js" => Some(ASSET_DECK_JS),
         "capabilities/clipboard.js" => Some(ASSET_CLIPBOARD_JS),
         "capabilities/screen.js" => Some(ASSET_SCREEN_JS),

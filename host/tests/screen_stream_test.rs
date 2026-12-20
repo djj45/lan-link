@@ -51,6 +51,28 @@ fn encodes_binary_screen_frames_and_manages_refcounted_subscriptions() {
 }
 
 #[test]
+fn changing_the_viewport_on_the_same_display_keeps_the_last_frame_available() {
+    let rect = Arc::new(Mutex::new(None));
+    let mgr = ScreenStreamManager::new_headless_for_test(rect.clone());
+    let mut rx = mgr.subscribe(ScreenStreamConfig::default());
+    mgr.inject_test_frame(&[1, 2, 3], 2880, 1620);
+    rx.borrow_and_update();
+    mgr.reconfigure_with_viewport(
+        ScreenStreamConfig::default(),
+        Some(lan_control_host::screen_stream::TargetViewport {
+            width: 3840,
+            height: 2160,
+            stretch: false,
+        }),
+    );
+    assert!(!rx.has_changed().unwrap());
+    assert_eq!(rx.borrow().as_ref().unwrap().pixel_width, 2880);
+    assert!(rect.lock().unwrap().is_some());
+    mgr.unsubscribe();
+    assert!(rx.borrow().is_none());
+}
+
+#[test]
 fn switching_displays_and_ending_the_stream_discard_pixels_and_input_bounds() {
     let rect = Arc::new(Mutex::new(None));
     let mgr = ScreenStreamManager::new_headless_for_test(rect.clone());

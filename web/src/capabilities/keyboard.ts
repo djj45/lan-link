@@ -122,3 +122,140 @@ export function renderHostKeyboard(platform: string): void {
     return btn;
   }));
 }
+
+export function bindKeyboardPanel(
+  nextReqId: () => string,
+  sendCommand: (cmd: CommandEnvelope) => void,
+): () => boolean {
+  let isImeComposing = false;
+  let kbMode: KeyboardInputMode = "live";
+  const modifierBar = new StickyModifierBar();
+  const imeInput = document.getElementById("ime-input") as HTMLTextAreaElement;
+  const sendBtn = document.getElementById("btn-send-ime")!;
+  const modeToggle = document.getElementById("kb-mode-toggle")!;
+  const modBar = document.getElementById("modifier-bar")!;
+
+  const syncModifierUi = () => {
+    const activeSet = new Set(modifierBar.activeList());
+    for (const m of modBar.querySelectorAll<HTMLButtonElement>(".mod-chip")) {
+      m.classList.toggle("active", activeSet.has(m.dataset.mod as ModifierKey));
+    }
+  };
+
+  modeToggle.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".seg-btn");
+    if (!btn || !btn.dataset.mode) return;
+    kbMode = btn.dataset.mode as KeyboardInputMode;
+    for (const b of modeToggle.querySelectorAll(".seg-btn")) {
+      b.classList.toggle("active", b === btn);
+    }
+    const isBatch = kbMode === "batch";
+    sendBtn.classList.toggle("hidden", !isBatch);
+    imeInput.placeholder = isBatch
+      ? "草稿模式：可自由编辑多行文字，点击下方「发送草稿」一次性加密上屏…"
+      : "实时模式下，手机选词或语音上屏后会立即加密发送到电脑…";
+  });
+
+  const flushBatchText = () => {
+    const cmd = buildImeCommitCommand(nextReqId(), imeInput.value);
+    if (cmd) {
+      sendCommand(cmd);
+      imeInput.value = "";
+    }
+  };
+
+  const tryFlushLiveInput = () => {
+    if (kbMode !== "live") return;
+    const resolved = resolveLiveInputCommit(
+      nextReqId(),
+      imeInput.value,
+      isImeComposing,
+      modifierBar,
+    );
+    if (resolved) {
+      sendCommand(resolved.command);
+      imeInput.value = "";
+      if (resolved.consumedModifiers) {
+        syncModifierUi();
+      }
+    }
+  };
+
+  imeInput.addEventListener("compositionstart", () => {
+    isImeComposing = true;
+  });
+  imeInput.addEventListener("compositionend", () => {
+    isImeComposing = false;
+    queueMicrotask(tryFlushLiveInput);
+  });
+  imeInput.addEventListener("input", () => {
+    if (!isImeComposing) {
+      tryFlushLiveInput();
+    }
+  });
+  imeInput.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || isImeComposing || ev.keyCode === 229) {
+      return;
+    }
+    if (kbMode === "live" && ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      if (imeInput.value.length > 0) {
+        tryFlushLiveInput();
+      } else {
+        sendCommand(modifierBar.consumeForShortcut(nextReqId(), "Return"));
+        syncModifierUi();
+      }
+    } else if (ev.key === "Backspace" && imeInput.value.length === 0) {
+      ev.preventDefault();
+      sendCommand(modifierBar.consumeForShortcut(nextReqId(), "Backspace"));
+      syncModifierUi();
+    }
+  });
+
+  sendBtn.addEventListener("click", flushBatchText);
+  document.getElementById("btn-key-backspace")!.addEventListener("click", () => {
+    sendCommand(modifierBar.consumeForShortcut(nextReqId(), "Backspace"));
+    syncModifierUi();
+  });
+  document.getElementById("btn-key-space")!.addEventListener("click", () => {
+    sendCommand(modifierBar.consumeForShortcut(nextReqId(), "Space"));
+    syncModifierUi();
+  });
+  document.getElementById("btn-key-enter")!.addEventListener("click", () => {
+    if (kbMode === "batch" && imeInput.value.length > 0) {
+      flushBatchText();
+    } else {
+      sendCommand(modifierBar.consumeForShortcut(nextReqId(), "Return"));
+      syncModifierUi();
+    }
+  });
+
+  modBar.addEventListener("click", (ev) => {
+    const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>(".mod-chip");
+    if (!chip) return;
+    const mod = chip.dataset.mod as ModifierKey;
+    modifierBar.toggle(mod);
+    syncModifierUi();
+  });
+
+  document.getElementById("special-keys")!.addEventListener("click", (ev) => {
+    const chip = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
+    if (!chip || !chip.dataset.key) return;
+    const cmd = modifierBar.consumeForShortcut(nextReqId(), chip.dataset.key);
+    syncModifierUi();
+    sendCommand(cmd);
+  });
+
+  const quickContainer = document.getElementById("quick-shortcuts")!;
+  quickContainer.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>(".key-chip");
+    if (!btn || !btn.dataset.key) return;
+    sendCommand(
+      createCommand(nextReqId(), "keyboard", "shortcut", {
+        modifiers: btn.dataset.modifiers ?? "",
+        key: btn.dataset.key,
+      }),
+    );
+  });
+  return () => isImeComposing;
+}

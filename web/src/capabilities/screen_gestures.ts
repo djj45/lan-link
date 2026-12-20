@@ -236,7 +236,16 @@ export class DirectTouchGestureEngine {
   }
 }
 
+// Chromium represents trackpad pinch as logarithmic Ctrl+wheel deltas.
+// Keep fractional pixels, and bound coarse wheel/page steps as well.
+export function wheelPinchScale(deltaY: number, mode: number): number {
+  if (!Number.isFinite(deltaY)) return 1;
+  const unit = mode === 1 ? 16 : mode === 2 ? 100 : 1;
+  return Math.exp(Math.max(-Math.log(4), Math.min(Math.log(4), -deltaY * unit / 100)));
+}
+
 interface ScreenPointerOptions {
+  desktop: boolean;
   canvas: HTMLCanvasElement;
   trackpad: TouchpadGestureEngine;
   useTrackpad: () => boolean;
@@ -274,11 +283,60 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
     });
   }
 
+  let hover: Point | null = null;
+  let gesture: { scale: number; anchor: Point } | null = null;
+
+  function zoomAt(anchor: Point, factor: number): void {
+    if (factor === 1 || factor <= 0 || !Number.isFinite(factor)) return;
+    clearMouse();
+    emitDirect([{ kind: "pinch_pan", scaleFactor: factor, panDx: 0, panDy: 0, anchor }]);
+  }
+
+  canvas.addEventListener("wheel", ev => {
+    if (!ev.ctrlKey || ev.metaKey) return;
+    ev.preventDefault();
+    if (!gesture) zoomAt({ x: ev.clientX, y: ev.clientY }, wheelPinchScale(ev.deltaY, ev.deltaMode));
+  }, { passive: false });
+
+  // Safari's scale is cumulative. On iPad the same pinch can also produce
+  // pointer events, so leave actual touchscreen gestures to the touch engine.
+  if (options.desktop) {
+    document.addEventListener("gesturestart", event => {
+      if (event.target !== canvas && !canvas.matches(":hover")) return;
+      if (document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      const ev = event as Event & { clientX?: number; clientY?: number };
+      const rect = canvas.getBoundingClientRect();
+      const atPointer = ev.clientX != null && ev.clientY != null && (ev.clientX || ev.clientY)
+        ? { x: ev.clientX, y: ev.clientY } : hover;
+      gesture = { scale: 1, anchor: atPointer ?? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } };
+    }, { passive: false });
+    document.addEventListener("gesturechange", event => {
+      if (!gesture) return;
+      event.preventDefault();
+      const { scale } = event as Event & { scale: number };
+      if (!Number.isFinite(scale) || scale <= 0) return;
+      zoomAt(gesture.anchor, scale / gesture.scale);
+      gesture.scale = scale;
+    }, { passive: false });
+    document.addEventListener("gestureend", event => {
+      if (gesture) event.preventDefault();
+      gesture = null;
+    }, { passive: false });
+  }
+
   bindDesktopMouse(canvas, (button, event) => {
     clearMouse();
     const pos = toNorm(event.clientX, event.clientY);
     if (pos) emitDirect([{ kind: "tap", button, normX: pos.x, normY: pos.y, clicks: 1 }]);
   }, (dx, dy, event) => {
+    if (gesture) return;
+    if (event.altKey && options.zoom() > 1) {
+      const delta = physicalDeltaToLogical(dx, dy, options.rotation());
+      clearMouse();
+      emitDirect([{ kind: "pinch_pan", scaleFactor: 1, panDx: delta.dx, panDy: delta.dy }]);
+      return;
+    }
     const pos = toNorm(event.clientX, event.clientY);
     if (!pos || (!dx && !dy)) return;
     clearMouse();
@@ -294,6 +352,7 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
     if (edge) options.emitMousePosition(edge.x, edge.y);
   }
   canvas.addEventListener("pointerleave", ev => {
+    hover = null;
     if (ev.pointerType === "mouse" && !ev.buttons) exitDesktop(ev);
   });
   let holdTimer: number | undefined;
@@ -303,6 +362,7 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
   }
 
   const cancel = () => {
+    hover = gesture = null;
     clearMouse();
     clearHold();
     preview(null, false);
@@ -338,6 +398,7 @@ export function bindScreenPointers(options: ScreenPointerOptions): () => void {
   canvas.addEventListener("pointermove", ev => {
     const ts = eventTimeMs(ev);
     if (ev.pointerType === "mouse" && ev.buttons === 0) {
+      hover = { x: ev.clientX, y: ev.clientY };
       const point = toNorm(ev.clientX, ev.clientY, "hover");
       if (!point) return exitDesktop(ev);
       insideDesktop = true;

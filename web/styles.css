@@ -919,6 +919,54 @@ body.kb-open .tabbar {
 
 #screen-drag-preview.dragging { outline-color: #34d399; }
 
+/* Keep a real editor for native IME candidate placement, clear it on commit. */
+#native-keyboard-input {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 90;
+  width: min(24em, calc(100% - 24px));
+  height: 38px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  color: var(--text);
+  background: var(--surface-elevated);
+  font: 16px/22px system-ui, sans-serif;
+  white-space: pre;
+  overflow: hidden;
+  resize: none;
+  pointer-events: none;
+  opacity: 0;
+}
+
+#native-keyboard-input.composing { opacity: 1; }
+
+.screen-float-dock [data-native-keyboard] {
+  flex-shrink: 0;
+  height: 38px;
+  background: rgba(15, 20, 30, 0.9);
+  color: #f8fafc;
+}
+
+button[data-native-keyboard].active {
+  border-color: #34d399;
+  background: #065f46;
+  color: #ecfdf5;
+}
+
+button[data-native-keyboard][aria-pressed="true"]:not(.active) {
+  color: #fde68a;
+  border-color: #d97706;
+}
+
+button[data-native-keyboard]:disabled { opacity: 0.6; }
+
+@media (max-width: 520px) {
+  .screen-float-dock .float-exit-btn span { display: none; }
+  .screen-float-dock .float-exit-btn { width: 38px; padding: 0; }
+}
+
 .screen-hud {
   position: absolute;
   left: 10px;

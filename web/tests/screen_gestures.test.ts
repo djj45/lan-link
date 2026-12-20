@@ -1,10 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { wheelPinchScale } from "../src/capabilities/screen_gestures.ts";
 import {
   DirectTouchGestureEngine,
   DIRECT_TOUCH_DRAG_HOLD_MS,
   ScreenViewportTransform,
 } from "../src/capabilities/screen.ts";
+
+test("trackpad zoom preserves subpixel wheel motion, reverses cleanly and clamps extreme input", () => {
+  assert.ok(wheelPinchScale(-0.2, 0) > 1);
+  assert.ok(wheelPinchScale(0.2, 0) < 1);
+  assert.equal(wheelPinchScale(1, 1), wheelPinchScale(16, 0));
+  assert.equal(wheelPinchScale(-1, 2), Math.E);
+  assert.equal(wheelPinchScale(-4000, 0), 4);
+  assert.equal(wheelPinchScale(Infinity, 0), 1);
+  const view = new ScreenViewportTransform();
+  const zoom = (delta: number) => view.applyPinchAndPan(wheelPinchScale(delta, 0), 0, 0,
+    1440, 903, 2880, 1620, { x: 360, y: 451.5 });
+  for (let i = 0; i < 10; i++) zoom(-5);
+  assert.ok(Math.abs(view.zoom - Math.exp(0.5)) < 0.000001);
+  assert.ok(Math.abs(view.clientToNormalized(360, 451.5, 1440, 903, 2880, 1620)!.x - 0.25) < 1e-6);
+  for (let i = 0; i < 10; i++) zoom(5);
+  assert.ok(Math.abs(view.zoom - 1) < 1e-6);
+});
 
 test("a Retina mouse reaches the hidden taskbar without making black bars clickable", () => {
   const transform = new ScreenViewportTransform();
