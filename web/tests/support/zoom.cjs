@@ -28,14 +28,18 @@ async function run() {
       globalThis.gpuStarts = 0;
       const context = HTMLCanvasElement.prototype.getContext;
       HTMLCanvasElement.prototype.getContext = function (type,...args) {
-        if (type === "webgl2" && args.length) globalThis.gpuStarts++;
-        return context.call(this,type,...args);
+        const result = context.call(this,type,...args);
+        if (type === "webgl2" && args.length) {
+          globalThis.gpuStarts++;
+          globalThis.zoomGpu = !!result;
+        }
+        return result;
       };
       const inspect = image => {
         if (!(image instanceof ImageBitmap)) return;
         if (image.width === 2800) globalThis.full++;
         if (image.width < 1300) globalThis.crops++;
-        if (image.width >= 1600 && image.width <= 2400) globalThis.midCrops++;
+        if (image.width >= 1600 && image.width < 2700) globalThis.midCrops++;
       };
       const draw = CanvasRenderingContext2D.prototype.drawImage;
       CanvasRenderingContext2D.prototype.drawImage = function (image, ...args) {
@@ -82,7 +86,25 @@ async function run() {
     }, scale);
     // The very first pinch reuses a context prepared while idle.
     await page.waitForFunction(() => globalThis.gpuStarts === 1);
-    assert.equal(await pinch(1.49), true);
+    // Only the exact-size desktop Safari canvas should skip compositor filtering.
+    assert.equal(await canvas.evaluate(c => c.style.imageRendering), webkit ? "pixelated" : "");
+    // An earlier full image must support GPU scaling even before a new
+    // crop exists. A 105% pinch leaves a horizontal letterbox strip.
+    assert.equal(await pinch(1.05), true);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => done())));
+    const edge = await page.evaluate(() => {
+      const layer = document.querySelector(".screen-detail");
+      const c = document.createElement("canvas").getContext("2d");
+      c.drawImage(layer ?? document.querySelector("#screen-canvas"), 1400, 2, 1, 1, 0, 0, 1, 1);
+      return [!!globalThis.zoomGpu, !!layer, ...c.getImageData(0,0,1,1).data];
+    });
+    assert.equal(edge[0], edge[1]);
+    assert.deepEqual(edge.slice(2), [6,8,12,255]);
+    assert.equal(await canvas.evaluate(c => c.style.imageRendering), "");
+    assert.equal(await pinch(1.30 / 1.05), true);
+    await page.waitForFunction(() => globalThis.midCrops > 0);
+    await page.evaluate(() => { globalThis.midCrops = 0; });
+    assert.equal(await pinch(1.49 / 1.30), true);
     await page.waitForFunction(() => globalThis.midCrops > 0);
     assert.equal(await pinch(3 / 1.49), true);
     await page.waitForFunction(() => globalThis.crops > 0);

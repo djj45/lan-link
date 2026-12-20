@@ -4,6 +4,9 @@ use crate::{
     derive_subkey, random_bytes, CryptoError,
 };
 
+pub(crate) const WS_AAD: usize = 9;
+const WS_TAG: usize = 16;
+
 pub const WS_KIND_TEXT: u8 = 0x01;
 pub const WS_KIND_BINARY: u8 = 0x02;
 
@@ -73,27 +76,39 @@ impl WsCipherSession {
         let mut nonce = [0u8; 12];
         nonce[4..12].copy_from_slice(&seq.to_be_bytes());
 
-        let mut aad = [0u8; 9];
+        let mut aad = [0u8; WS_AAD];
         aad[0] = kind;
-        aad[1..9].copy_from_slice(&seq.to_be_bytes());
+        aad[1..].copy_from_slice(&seq.to_be_bytes());
 
         let ct = chacha20_poly1305_seal(&self.tx_key, &nonce, &aad, payload);
-        let mut wire = Vec::with_capacity(9 + ct.len());
+        let mut wire = Vec::with_capacity(WS_AAD + ct.len());
         wire.extend_from_slice(&aad);
         wire.extend_from_slice(&ct);
         wire
     }
 
     pub fn open_frame(&mut self, wire: &[u8]) -> Result<(u8, Vec<u8>), CryptoError> {
-        if wire.len() < 9 + 16 {
+        let (header, body) = wire
+            .split_at_checked(WS_AAD)
+            .ok_or(CryptoError::AuthenticationFailed)?;
+        let (nonce, next) = self.check_header(header, body.len())?;
+        let plain = chacha20_poly1305_open(&self.rx_key, &nonce, header, body)?;
+        self.rx_seq = next;
+        Ok((header[0], plain))
+    }
+
+    // Validate the shape and sequence before allocating a plaintext buffer.
+    // Only commit the new sequence after successful authentication.
+    fn check_header(&self, header: &[u8], body_len: usize) -> Result<([u8; 12], u64), CryptoError> {
+        if header.len() != WS_AAD || body_len < WS_TAG {
             return Err(CryptoError::AuthenticationFailed);
         }
-        let kind = wire[0];
+        let kind = header[0];
         if kind != WS_KIND_TEXT && kind != WS_KIND_BINARY {
             return Err(CryptoError::AuthenticationFailed);
         }
         let mut seq_bytes = [0u8; 8];
-        seq_bytes.copy_from_slice(&wire[1..9]);
+        seq_bytes.copy_from_slice(&header[1..]);
         let seq = u64::from_be_bytes(seq_bytes);
         if seq != self.rx_seq {
             return Err(CryptoError::ReplayOrOutOfOrder);
@@ -101,12 +116,27 @@ impl WsCipherSession {
 
         let mut nonce = [0u8; 12];
         nonce[4..12].copy_from_slice(&seq_bytes);
-        let aad = &wire[0..9];
-        let plain = chacha20_poly1305_open(&self.rx_key, &nonce, aad, &wire[9..])?;
-        self.rx_seq = self
-            .rx_seq
-            .checked_add(1)
-            .ok_or(CryptoError::ReplayOrOutOfOrder)?;
-        Ok((kind, plain))
+        let next = seq.checked_add(1).ok_or(CryptoError::ReplayOrOutOfOrder)?;
+        Ok((nonce, next))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn open_body(
+        &mut self,
+        header: &[u8],
+        body: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        use chacha20poly1305::{
+            aead::{AeadInOut, KeyInit},
+            ChaCha20Poly1305, Tag,
+        };
+        let (nonce, next) = self.check_header(header, body.len())?;
+        let (message, tag) = body.split_at_mut(body.len() - WS_TAG);
+        let tag = Tag::try_from(&*tag).map_err(|_| CryptoError::AuthenticationFailed)?;
+        ChaCha20Poly1305::new((&self.rx_key).into())
+            .decrypt_inout_detached((&nonce).into(), header, message.into(), &tag)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+        self.rx_seq = next;
+        Ok(message.len())
     }
 }

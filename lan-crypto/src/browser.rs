@@ -171,7 +171,7 @@ impl NoiseKeys {
 
     #[wasm_bindgen(js_name = clientCipher)]
     pub fn client_cipher(&self, salt: &[u8]) -> Result<FrameCipher, JsError> {
-        Ok(FrameCipher(crate::WsCipherSession::new_client(
+        Ok(FrameCipher::from(crate::WsCipherSession::new_client(
             self.0.ws_key(),
             fixed(salt)?,
         )))
@@ -179,14 +179,33 @@ impl NoiseKeys {
 }
 
 #[wasm_bindgen]
-pub struct FrameCipher(crate::WsCipherSession);
+pub struct FrameCipher {
+    session: crate::WsCipherSession,
+    scratch: Zeroizing<Vec<u8>>,
+}
+
+impl From<crate::WsCipherSession> for FrameCipher {
+    fn from(session: crate::WsCipherSession) -> Self {
+        Self {
+            session,
+            scratch: Zeroizing::new(Vec::new()),
+        }
+    }
+}
+
+fn frame_error(err: crate::CryptoError) -> JsError {
+    match err {
+        crate::CryptoError::ReplayOrOutOfOrder => JsError::new("ws_replay_or_out_of_order"),
+        _ => JsError::new(err.as_code()),
+    }
+}
 
 #[wasm_bindgen]
 impl FrameCipher {
     #[wasm_bindgen(js_name = newClient)]
     pub fn new_client(key: Vec<u8>, salt: &[u8]) -> Result<Self, JsError> {
         let key = Zeroizing::new(key);
-        Ok(Self(crate::WsCipherSession::new_client(
+        Ok(Self::from(crate::WsCipherSession::new_client(
             fixed(&key)?,
             fixed(salt)?,
         )))
@@ -195,7 +214,7 @@ impl FrameCipher {
     #[wasm_bindgen(js_name = newHost)]
     pub fn new_host(key: Vec<u8>, salt: &[u8]) -> Result<Self, JsError> {
         let key = Zeroizing::new(key);
-        Ok(Self(crate::WsCipherSession::new_host(
+        Ok(Self::from(crate::WsCipherSession::new_host(
             fixed(&key)?,
             fixed(salt)?,
         )))
@@ -203,17 +222,42 @@ impl FrameCipher {
 
     #[wasm_bindgen(js_name = sealFrame)]
     pub fn seal_frame(&mut self, kind: u8, payload: &[u8]) -> Vec<u8> {
-        self.0.seal_frame(kind, payload)
+        self.session.seal_frame(kind, payload)
     }
 
     #[wasm_bindgen(js_name = openFrame)]
     pub fn open_frame(&mut self, wire: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.0
+        self.session
             .open_frame(wire)
             .map(|(_, plaintext)| plaintext)
-            .map_err(|err| match err {
-                crate::CryptoError::ReplayOrOutOfOrder => JsError::new("ws_replay_or_out_of_order"),
-                _ => JsError::new(err.as_code()),
-            })
+            .map_err(frame_error)
+    }
+
+    // The WebSocket owns this ArrayBuffer. Reuse it as the output only after
+    // authentication, so the socket worker can transfer it without a JS slice.
+    #[wasm_bindgen(js_name = openReceived)]
+    pub fn open_received(
+        &mut self,
+        wire: &js_sys::Uint8Array,
+    ) -> Result<js_sys::Uint8Array, JsError> {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let len = wire.length() as usize;
+        if !(crate::WS_AAD..=LIMIT).contains(&len) {
+            return Err(JsError::new("invalid_length"));
+        }
+        if self.scratch.len() < len {
+            self.scratch.resize(len.next_power_of_two(), 0);
+        }
+        let buf = &mut self.scratch[..len];
+        wire.copy_to(buf);
+        let (header, body) = buf.split_at_mut(crate::WS_AAD);
+        let result = self.session.open_body(header, body);
+        let payload = result.map(|count| {
+            let view = wire.subarray(crate::WS_AAD as u32, (crate::WS_AAD + count) as u32);
+            view.copy_from(&body[..count]);
+            view
+        });
+        buf.fill(0);
+        payload.map_err(frame_error)
     }
 }

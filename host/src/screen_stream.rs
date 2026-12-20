@@ -145,7 +145,7 @@ impl DetailWindow {
             || y1 > 10000
             || x1 <= x0
             || y1 <= y0
-            || u32::from(x1 - x0) * u32::from(y1 - y0) > 54_000_000
+            || u32::from(x1 - x0) * u32::from(y1 - y0) > 68_000_000
         {
             return None;
         }

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { browserInfo } from "../src/capabilities/diagnostics.ts";
-import { buildScreenSubscribeCommand, decodeScreenFrame, fitCanvasToSource, viewerProfile } from "../src/capabilities/screen.ts";
+import { browserInfo, Diagnostics } from "../src/capabilities/diagnostics.ts";
+import { buildScreenSubscribeCommand, decodeScreenFrame, fitCanvasToSource, ScreenDecoder, viewerProfile } from "../src/capabilities/screen.ts";
 
 const safari = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.4 Safari/605.1.15";
 const edge = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/135.0.0.0 Safari/537.36 Edg/135.0";
@@ -16,7 +16,7 @@ test("diagnostics only export the platform, coarse browser version and touch cap
     { platform: "Other", browser: "Other", major: 0, touch: false });
 });
 
-test("desktop Safari can pipeline native frames without changing tablet and adaptive queues", () => {
+test("desktop Safari pipelines every worker preset while main-thread and tablet fallbacks stay bounded", () => {
   const mac = viewerProfile(safari, 0, true);
   const tablet = viewerProfile(safari, 5, true);
   const chrome = viewerProfile(edge, 0, true);
@@ -35,9 +35,33 @@ test("desktop Safari can pipeline native frames without changing tablet and adap
     { ...args, cursor: "local", still: "png", regions: "png", queue: "latest" });
   assert.deepEqual(buildScreenSubscribeCommand("1", "native", 0, vp, mac, true).args,
     { ...args, cursor: "local", still: "png", regions: "png" });
-  assert.equal(buildScreenSubscribeCommand("1", "pixel", 0, vp, mac, true).args.queue, undefined);
-  assert.equal(buildScreenSubscribeCommand("1", "auto", 0, vp, mac, true).args.queue, "latest");
+  for (const preset of ["native", "pixel", "auto", "balanced", "hd", "eco"] as const) {
+    const {args} = buildScreenSubscribeCommand("1", preset, 0, vp, mac, true);
+    assert.equal(args.queue, undefined, preset);
+    assert.equal(args.flow, "ack");
+    assert.equal(buildScreenSubscribeCommand("2", preset, 0, vp, mac).args.queue, "latest");
+    assert.equal(buildScreenSubscribeCommand("3", preset, 0, vp, tablet).args.queue, undefined);
+  }
+  assert.equal(buildScreenSubscribeCommand("1", "auto", 0, vp, chrome).args.queue, "latest");
+  assert.equal(buildScreenSubscribeCommand("1", "auto", 0, vp, chrome, true).args.motion, "1080");
   assert.equal(buildScreenSubscribeCommand("1", "balanced", 0, undefined, mac).args.still, undefined);
+});
+
+test("diagnostics distinguish indexed motion, true-colour PNG and JPEG in transferred views", async () => {
+  const types: boolean[] = [];
+  const stats = new Diagnostics();
+  stats.decoded = (...args) => { types.push(!!args[6]); };
+  const decoder = new ScreenDecoder(() => {}, async () => ({} as ImageBitmap), undefined, stats);
+  for (const [flag, type] of [[1, 3], [1, 2], [0, 3]]) {
+    // Large authenticated socket frames retain the original header before
+    // their payload. The image offset must include the typed array offset.
+    const packet = new Uint8Array(64).subarray(9);
+    packet.set([16, 0, 1, flag, 7, 137, 4, 61, 0, 0, 0, 1]);
+    packet[12 + 25] = type;
+    decoder.push(packet);
+    await Promise.resolve();
+  }
+  assert.deepEqual(types, [true, false, false]);
 });
 
 test("Retina backing stores match motion or still source and preserve black bars", () => {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  buildScreenSubscribeCommand, decodeScreenFrame, ScreenViewportTransform, snapRectToDevicePixels,
+  buildScreenSubscribeCommand, decodeScreenFrame, desktopZoomViewport, ScreenViewportTransform, snapRectToDevicePixels,
 } from "../src/capabilities/screen.ts";
 import { detailRect, useDetail, visibleDetail } from "../src/capabilities/screen_detail.ts";
 import { ScreenSurface } from "../src/capabilities/screen_surface.ts";
@@ -50,12 +50,30 @@ test("Retina pinch requests outward-rounded bounds without changing the inverse 
 test("intermediate Retina zoom can use a bounded crop while smaller windows keep exact device pixels", () => {
   const view = new ScreenViewportTransform();
   view.zoom = 1.49;
-  assert.equal(useDetail(view.zoom,false),true);
-  assert.equal(useDetail(view.zoom,true),false);
-  assert.equal(useDetail(1.01,false),false);
-  assert.equal(useDetail(2,true),true);
+  assert.equal(useDetail(view.zoom,4291,2414),true);
+  assert.equal(useDetail(view.zoom,2874,1617),false);
+  assert.equal(useDetail(1.01,4250,2200),false);
+  assert.equal(useDetail(2,3200,1800),true);
   const bounds = view.computeImageRect(1440,903,3840,2160);
   assert.equal(visibleDetail(bounds,1440,903), "1644,1259,8356,8741");
+});
+
+test("Retina chooses a bounded crop at 130% and excludes the window's unused black bars", () => {
+  const view = new ScreenViewportTransform();
+  const full = {width:2880,height:1806};
+  const win = {width:2828,height:1085};
+  const at = (size: typeof full, zoom: number) => {
+    view.zoom = zoom;
+    const rect = view.computeImageRect(size.width/2, size.height/2, 3840, 2160);
+    return desktopZoomViewport(rect, size.width/2, size.height/2, size, view.zoom);
+  };
+  assert.equal(at(full,1.05)?.width,3024);
+  assert.equal(at(full,1.29)?.detail,undefined);
+  assert.equal(at(full,1.30)?.detail,"1153,712,8847,9288");
+  for (const zoom of [1.36,1.43,1.44,1.49,1.8,1.99,2,3,4]) assert.ok(at(full,zoom)?.detail, "zoom "+zoom);
+  // 2828 x 1.49 exceeds 4096 but the projected image itself is only 2874 pixels across.
+  assert.deepEqual(at(win,1.49), {width:2874,height:1617,stretch:false});
+  assert.ok(at(win,1.95)?.detail);
 });
 
 test("only the native desktop opts in, without asking the host to shrink the desktop first", () => {

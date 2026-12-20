@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { stripTypeScriptTypes } from "node:module";
@@ -51,3 +52,18 @@ for (const staticFile of ["index.html", "styles.css", "manifest.webmanifest"]) {
   }
 }
 compileTsTree(srcDir, path.join(distDir, "assets"));
+
+// Identify the actual page and Wasm served by this build, including releases
+// built outside a Git checkout. Keep paths and machine details out of reports.
+const digest = createHash("sha256");
+for (const file of fs.readdirSync(distDir, { recursive: true }).sort()) {
+  if (!/\.(js|css|html|wasm)$/.test(file)) continue;
+  const pathName = path.join(distDir, file);
+  digest.update(file.replaceAll("\\", "/") + "\0");
+  digest.update(file.endsWith(".wasm") ? fs.readFileSync(pathName)
+    : fs.readFileSync(pathName, "utf8").replaceAll("\r\n", "\n"));
+}
+const diagnostics = path.join(distDir, "assets/capabilities/diagnostics.js");
+const code = fs.readFileSync(diagnostics, "utf8");
+if (!code.includes("__REMOTE_BUILD__")) throw new Error("Missing Remote build marker");
+fs.writeFileSync(diagnostics, code.replace("__REMOTE_BUILD__", digest.digest("hex").slice(0, 10)));

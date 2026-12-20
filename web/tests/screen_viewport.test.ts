@@ -44,6 +44,19 @@ test("1:1 pixels requests an unscaled frame and maps physical pixels exactly on 
   }
 });
 
+test("a one-row Retina height discrepancy keeps 1929x1085 native pixels without hiding edges", () => {
+  const transform = new ScreenViewportTransform();
+  const source = { width: 1929, height: 1085 };
+  const rect = transform.computeImageRect(1414, 543, 1929, 1085);
+  const projected = snapRectToDevicePixels(rect, 1414, 543, 2828, 1086);
+  assert.equal(projected.width, 1931);
+  const exact = snapRectToDevicePixels(rect, 1414, 543, 2828, 1086, source);
+  assert.deepEqual(exact, {left: projected.left + 1, top: 0, ...source});
+  for (const width of [1920, 1933]) {
+    assert.deepEqual(snapRectToDevicePixels(rect, 1414, 543, 2828, 1086, {...source, width}), projected);
+  }
+});
+
 test("decodes 12-byte big-endian ScreenFrame header and JPEG payload", () => {
   const packet = new Uint8Array([
     SCREEN_FRAME_OPCODE,

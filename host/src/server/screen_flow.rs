@@ -157,6 +157,38 @@ mod tests {
     }
 
     #[test]
+    fn worker_presets_allow_overlap_but_stop_at_the_negotiated_ack_limit() {
+        let now = std::time::Instant::now();
+        for (preset, desktop, limit) in [
+            (ScreenQualityPreset::Native, DesktopStream::Regions, 2),
+            (ScreenQualityPreset::Native, DesktopStream::Adaptive, 2),
+            (ScreenQualityPreset::Hd, DesktopStream::LocalCursor, 3),
+            (ScreenQualityPreset::Balanced, DesktopStream::LocalCursor, 3),
+            (ScreenQualityPreset::Eco, DesktopStream::LocalCursor, 3),
+        ] {
+            let cfg = ScreenStreamConfig {
+                preset,
+                desktop,
+                ..Default::default()
+            };
+            let mut f = ScreenFlowControl::default();
+            f.configure(true, cfg, false);
+            for seq in 1..=limit {
+                assert!(f.can_send(now));
+                f.on_sent(seq, now);
+            }
+            assert!(!f.can_send(now));
+            f.on_ack(1, Some(true));
+            assert!(f.can_send(now));
+            f.on_sent(limit + 1, now);
+            assert!(!f.can_send(now));
+            f.configure(true, cfg, true);
+            f.on_sent(10, now);
+            assert!(!f.can_send(now));
+        }
+    }
+
+    #[test]
     fn cached_detail_is_only_delivered_to_a_viewer_that_requested_it() {
         let args = [
             ("cursor", "local"),

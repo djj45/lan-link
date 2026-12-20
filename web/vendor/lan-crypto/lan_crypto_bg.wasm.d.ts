@@ -12,6 +12,7 @@ export const derivePairingMasterKey: (a: number, b: number, c: number, d: number
 export const framecipher_newClient: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const framecipher_newHost: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const framecipher_openFrame: (a: number, b: number, c: number) => [number, number, number, number];
+export const framecipher_openReceived: (a: number, b: any) => [number, number, number];
 export const framecipher_sealFrame: (a: number, b: number, c: number, d: number) => [number, number];
 export const hexDecode: (a: number, b: number) => [number, number, number, number];
 export const hexEncode: (a: number, b: number) => [number, number];

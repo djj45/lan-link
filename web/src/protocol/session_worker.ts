@@ -38,8 +38,8 @@ scope.onmessage = async ({ data }) => {
         close: () => scope.postMessage({ type: "closed" }),
         error: () => scope.postMessage({ type: "error" }),
         frame(kind, payload, decryptMs) {
-          // wasm-bindgen returns an owned slice. Transfer the authenticated
-          // bytes directly without cloning a multi-megabyte desktop frame.
+          // Both the socket buffer and the small-frame fallback are owned here.
+          // Transfer only after authentication. The view may have a nonzero offset.
           scope.postMessage({ type: "frame", kind, payload, decryptMs, queued: channel!.bufferedAmount },
             [payload.buffer as ArrayBuffer]);
         },

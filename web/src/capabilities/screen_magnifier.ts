@@ -30,7 +30,12 @@ void main() {
   // Keep the same filter on the overlap and fill only the newly exposed strip.
   vec2 local = pos + 0.5;
   if (any(lessThan(local,vec2(0.))) || any(greaterThanEqual(local,crop))) {
-    vec2 point = (desktop.xy + local) * preview / desktop.zw;
+    vec2 world = desktop.xy + local;
+    if (any(lessThan(world,vec2(0.))) || any(greaterThanEqual(world,desktop.zw)) || preview.x == 0.) {
+      pixel = vec4(6.,8.,12.,255.) / 255.;
+      return;
+    }
+    vec2 point = world * preview / desktop.zw;
     vec2 uv = clamp(point,vec2(0.5),preview - 0.5) + vec2(0.,crop.y);
     pixel = textureLod(source,uv / vec2(textureSize(source,0)),0.);
     return;
@@ -118,7 +123,8 @@ function createFilter(onLost: () => void) {
         canvas.height = vh;
         gl.viewport(0,0,vw,vh);
       }
-      if (image !== last) {
+      // Region updates mutate the same source canvas between draws.
+      if (image !== last || "getContext" in image) {
         gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,image);
         last = image;
       }
@@ -206,9 +212,13 @@ export class Magnifier {
   }
 
   draw(ctx: CanvasRenderingContext2D, image: Image, rect: ContainedRect,
-    vw: number, vh: number, fw: number, fh: number, detail?: DetailLayout, upright = true): void {
+    vw: number, vh: number, fw: number, fh: number, detail?: DetailLayout, upright = true,
+    previewZoom = false): void {
     if (this.timer !== undefined) this.lastDraw = performance.now();
-    if (!detail) {
+    // The gesture moves locally before the host can deliver the new crop.
+    // Treat the previous complete frame as a texture with no overview.
+    const enlarge = upright && rect.width > fw * 1.04 && rect.height > fh * 1.04 && vw * vh <= 10_000_000;
+    if (!detail && !(previewZoom && enlarge)) {
       // Erase desktop pixels but keep the compiled program until the screen
       // session ends. Pinching back and forth should not recreate WebGL.
       if (this.mode !== "normal") {
@@ -220,16 +230,15 @@ export class Magnifier {
       ctx.drawImage(image,rect.left,rect.top,rect.width,rect.height);
       return;
     }
-    const area = detailRect(detail,rect,fw,fh);
+    const layout = detail ?? {x:0, y:0, width:fw, height:fh, previewWidth:0, previewHeight:0};
+    const area = detail ? detailRect(detail,rect,fw,fh) : rect;
     const covers = (r: ContainedRect) =>
       r.left <= 0 && r.top <= 0 && r.left + r.width >= vw && r.top + r.height >= vh;
-    // Keep the 1:1 path untouched. Limit GPU memory for unusual window sizes.
-    const canEnhance = covers(rect) && upright && rect.width / fw >= 1.3 && vw * vh <= 10_000_000;
-    if (canEnhance && !this.filter) this.prepare();
-    if (canEnhance && this.filter && !this.unavailable) {
+    if (enlarge && !this.filter) this.prepare();
+    if (enlarge && this.filter && !this.unavailable) {
       const started = performance.now();
       try {
-        if (this.filter.draw(image, area, vw, vh, fw, fh, detail)) {
+        if (this.filter.draw(image, area, vw, vh, fw, fh, layout)) {
           this.releaseStage();
           // Present directly. Copying WebGL back into the 2D canvas makes
           // WebKit wait for every Retina-sized frame to finish on the GPU.
@@ -249,7 +258,7 @@ export class Magnifier {
     if (this.filter && this.unavailable) this.clear();
     this.filter?.canvas.remove();
     this.mode = "smooth";
-    if (!covers(area)) {
+    if (detail && !covers(area)) {
       // During a pinch or a pan the old crop can leave the viewport.
       // Fill exposed edges with the overview from the same capture.
       ctx.imageSmoothingQuality = "low";
@@ -258,11 +267,11 @@ export class Magnifier {
     }
     // Low quality is bilinear on enlargement. At high zoom a 2x nearest
     // pass first narrows the blur without requiring WebGL or pixel readback.
-    const {width, height} = detail;
+    const {width, height} = layout;
     if (area.width >= width * 2.4 && width * height <= 2_000_000) {
       const stage = this.stage ??= document.createElement("canvas").getContext("2d", {alpha: false}) ?? undefined;
       if (stage) {
-        if (this.staged !== image) {
+        if (this.staged !== image || "getContext" in image) {
           if (stage.canvas.width !== 2*width || stage.canvas.height !== 2*height) {
             stage.canvas.width = 2*width;
             stage.canvas.height = 2*height;

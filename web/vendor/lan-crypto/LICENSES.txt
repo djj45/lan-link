@@ -87,7 +87,7 @@ DEALINGS IN THE SOFTWARE.
 
 ---
 
-cfg-if v1.0.5, wasm-bindgen v0.2.130, wasm-bindgen-shared v0.2.130
+cfg-if v1.0.5, js-sys v0.3.107, wasm-bindgen v0.2.130, wasm-bindgen-shared v0.2.130
 
 Copyright (c) 2014 Alex Crichton
 

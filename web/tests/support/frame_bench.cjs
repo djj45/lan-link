@@ -5,7 +5,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { headlessChromium } = require("./lan-browser.cjs");
 
-async function measure(browser, origin, reference) {
+async function measure(browser, origin, reference, preset) {
   const page = await browser.newPage({
     viewport: {width: 1400, height: 880}, deviceScaleFactor: 2,
     userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.2 Safari/605.1.15",
@@ -32,26 +32,33 @@ async function measure(browser, origin, reference) {
     await page.locator('[data-panel="screen"]').click();
     await page.locator("#btn-float-menu-toggle").click();
     const quality = page.locator("#btn-float-quality");
-    if (!(await quality.textContent()).includes("原生超清")) {
-      await quality.click();
-      await page.locator('[data-quality="native"]').click();
-    }
+    await quality.click();
+    await page.locator('[data-quality="' + preset + '"]').click();
     await page.locator("#screen-float-menu [data-diagnostics]").click();
     await page.waitForTimeout(1800);
-    await page.locator("#diag-clear").click();
+    // A modal can hide the stage or throttle animation frames in WebKit.
+    // Measure while viewing the desktop, with the menu and dialog closed.
+    await page.evaluate(() => {
+      document.querySelector("#diagnostics").close();
+      const menu = document.querySelector("#btn-float-menu-toggle");
+      if (menu.ariaExpanded === "true") menu.click();
+      document.querySelector("#diag-clear").click();
+    });
     await page.waitForTimeout(6500);
+    await page.evaluate(() => document.querySelector("#screen-float-menu [data-diagnostics]").click());
     const [download] = await Promise.all([page.waitForEvent("download"), page.locator("#diag-download").click()]);
     const log = JSON.parse(await fs.readFile(await download.path(),"utf8"));
     const s = log.samples.filter(sample => sample.frames > 0);
-    const sum = k => s.reduce((total,v) => total + v[k],0);
-    assert.ok(s.length && s.every(v => v.quality === "native" && v.frame.join("x") === "2800x1575"));
+    const sum = k => s.reduce((total,v) => total + (v[k] ?? 0),0);
+    assert.ok(s.length && s.every(v => v.quality === preset && v.frame.join("x") === "2800x1575"));
     assert.equal(sum("errors"),0);
     const round = n => Math.round(n*10)/10;
     console.log(JSON.stringify({
-      build: reference ? "reference" : "current", variant: s[0].wasm, thread: s[0].frameThread, decoder: s[0].decodeThread,
-      frames: sum("frames"), frameKB: round(sum("bytes")/sum("frames")/1000),
+      build: reference ? "reference" : "current", preset, variant: s[0].wasm, thread: s[0].frameThread, decoder: s[0].decodeThread,
+      queue: s[0].frameQueue, indexed: sum("indexedFrames"),
+      frames: sum("frames"), decoded: sum("decoded"), painted: sum("painted"), skips: sum("skipped"), frameKB: round(sum("bytes")/sum("frames")/1000),
       decryptMs: round(sum("decryptMs")/sum("frames")), decodeMs: round(sum("decodeMs")/sum("decoded")),
-      MBps: round(sum("bytes")/sum("decryptMs")/1000), paintedFps: round(sum("painted")*1000/sum("duration")),
+      paintMs: round(sum("paintMs")/sum("painted")), MBps: round(sum("bytes")/sum("decryptMs")/1000), paintedFps: round(sum("painted")*1000/sum("duration")),
     }));
   } finally {
     await page.close();
@@ -65,8 +72,12 @@ async function main() {
     ? await require("playwright").webkit.launch({headless:true}) : await headlessChromium();
   try {
     const reference = process.env.LAN_CONTROL_BENCH_REFERENCE;
-    if (reference) await measure(browser,origin,reference);
-    await measure(browser,origin);
+    // The synthetic image stays identical to isolate the selected queue policy.
+    for (const preset of (process.env.LAN_CONTROL_BENCH_PRESETS || "native").split(",")) {
+      assert.ok(["native","balanced","hd","eco","auto","pixel"].includes(preset));
+      if (reference) await measure(browser,origin,reference,preset);
+      await measure(browser,origin,undefined,preset);
+    }
   } finally {
     await browser.close();
   }

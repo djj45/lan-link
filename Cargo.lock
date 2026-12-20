@@ -911,6 +911,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "js-sys",
  "sha2",
  "snow",
  "wasm-bindgen",

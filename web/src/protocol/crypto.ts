@@ -129,6 +129,16 @@ export class WsCipherSession {
     return this.#cipher.sealFrame(kind, payload) as Uint8Array<ArrayBuffer>;
   }
 
+  // Only use for an owned WebSocket message. Large frames can overwrite
+  // their authenticated ciphertext and transfer that same buffer to the page.
+  openSocketFrame(buffer: ArrayBuffer): { kind: number; payload: Uint8Array } {
+    if (!this.#cipher) throw new Error("session_closed");
+    const wire = new Uint8Array(buffer);
+    if (wire.length < 16 * 1024 || wire.length > 4 * 1024 * 1024) return this.openFrame(wire);
+    const payload = this.#cipher.openReceived(wire);
+    return { kind: wire[0]!, payload };
+  }
+
   openFrame(wire: Uint8Array): { kind: number; payload: Uint8Array } {
     if (!this.#cipher) throw new Error("session_closed");
     // The shared decoder has authenticated the entire header, including kind.

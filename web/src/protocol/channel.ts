@@ -36,7 +36,7 @@ export function openChannel(session: ActiveSession, events: ChannelEvents): Secu
     try {
       if (!(ev.data instanceof ArrayBuffer)) throw new Error("invalid_frame");
       const start = performance.now();
-      const { kind, payload } = cipher.openFrame(new Uint8Array(ev.data));
+      const { kind, payload } = cipher.openSocketFrame(ev.data);
       events.frame(kind, payload, performance.now() - start);
     } catch {
       // Authentication/ordering failures invalidate this connection immediately.

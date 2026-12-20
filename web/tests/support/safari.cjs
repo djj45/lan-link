@@ -61,6 +61,7 @@ async function run() {
         colors.add([...center].slice(0,3).join(","));
         return colors.has("33,184,87") && colors.has("216,55,92");
       });
+      assert.equal(await page.locator("#screen-canvas").evaluate(c => c.style.imageRendering), "pixelated");
       await page.locator("#btn-float-menu-toggle").click();
       await page.locator("#screen-float-menu [data-diagnostics]").click();
       const [download] = await Promise.all([
@@ -69,10 +70,12 @@ async function run() {
       const raw = await fs.readFile(await download.path(), "utf8");
       assert.doesNotMatch(raw, /ticket|masterKey|deviceId|fingerprint|127\.0\.0|https?:|X-Lan-|auth=/iu);
       const log = JSON.parse(raw);
+      assert.match(log.webBuild,/^[0-9a-f]{10}$/);
       const samples = log.samples.filter(s => s.regions > 0);
       assert.ok(samples.length > 0);
       assert.ok(samples.every(s => s.quality === "native" && s.sizeChanges === 0 &&
         s.wasm === (fallback ? "baseline" : "simd") && s.frameThread === (fallback ? "page" : "worker") &&
+        s.frameQueue === (fallback ? "latest" : "pipeline") && s.indexedFrames === 0 &&
         s.decodeThread === (fallback ? "page" : "worker")));
       assert.equal(log.samples.reduce((sum,s) => sum+s.errors,0), 1);
       await page.locator("#diag-send").click();

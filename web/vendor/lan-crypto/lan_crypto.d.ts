@@ -8,6 +8,7 @@ export class FrameCipher {
     static newClient(key: Uint8Array | number[], salt: Uint8Array | number[]): FrameCipher;
     static newHost(key: Uint8Array | number[], salt: Uint8Array | number[]): FrameCipher;
     openFrame(wire: Uint8Array | number[]): Uint8Array;
+    openReceived(wire: Uint8Array): Uint8Array;
     sealFrame(kind: number, payload: Uint8Array | number[]): Uint8Array;
 }
 
@@ -75,6 +76,7 @@ export interface InitOutput {
     readonly framecipher_newClient: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly framecipher_newHost: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly framecipher_openFrame: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly framecipher_openReceived: (a: number, b: any) => [number, number, number];
     readonly framecipher_sealFrame: (a: number, b: number, c: number, d: number) => [number, number];
     readonly hexDecode: (a: number, b: number) => [number, number, number, number];
     readonly hexEncode: (a: number, b: number) => [number, number];

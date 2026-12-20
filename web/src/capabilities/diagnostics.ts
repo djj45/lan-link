@@ -1,6 +1,7 @@
 // Keep only fixed, numeric observations and enumerated states in tab memory.
 // Never take an Error, URL, raw UA, command, clipboard, or session as log data.
 const WINDOW_MS = 300_000;
+const webBuild = "__REMOTE_BUILD__";
 type Connection = "connecting" | "connected" | "disconnected";
 type EventName = Connection | "screen_start" | "screen_stop" | "screen_unavailable"
   | "fullscreen_request" | "fullscreen_native" | "fullscreen_fallback" | "fullscreen_exit"
@@ -39,6 +40,7 @@ interface ViewState {
   queuedBytes: number;
   wasm: "simd" | "baseline";
   frameThread: "worker" | "page";
+  frameQueue: "pipeline" | "latest";
   decodeThread: "worker" | "page";
   scaling: "normal" | "sharp" | "crisp" | "smooth";
   gpuSetupMs: number;
@@ -46,7 +48,7 @@ interface ViewState {
 
 function counters() {
   return {
-    frames: 0, bytes: 0, png: 0, regions: 0, detailFrames: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
+    frames: 0, bytes: 0, png: 0, indexedFrames: 0, regions: 0, detailFrames: 0, sizeChanges: 0, decoded: 0, painted: 0, skipped: 0, errors: 0,
     decryptMs: 0, maxDecryptMs: 0, decodeMs: 0, maxDecodeMs: 0, paintMs: 0, maxPaintMs: 0, maxGapMs: 0,
     pinch: 0, hover: 0, absolute: 0, bottomEdge: 0, touch: 0, cancel: 0, drag: 0, scroll: 0,
   };
@@ -115,8 +117,9 @@ export class Diagnostics {
     this.lastFrame = now;
   }
 
-  decoded(width: number, height: number, png: boolean, ms: number, region = false, detail = false): void {
+  decoded(width: number, height: number, png: boolean, ms: number, region = false, detail = false, indexed = false): void {
     if (this.paused) return;
+    if (indexed) this.stats.indexedFrames++;
     if (region) this.stats.regions++;
     if (detail) this.stats.detailFrames++;
     if (this.frameSize[0] && (width !== this.frameSize[0] || height !== this.frameSize[1])) this.stats.sizeChanges++;
@@ -137,7 +140,7 @@ export class Diagnostics {
     this.stats.maxPaintMs = Math.max(this.stats.maxPaintMs, ms);
   }
 
-  private sample(): void {
+  sample(): void {
     if (!this.readView || this.paused) return;
     const now = performance.now();
     const duration = Math.round(now - this.lastSample);
@@ -159,7 +162,7 @@ export class Diagnostics {
     this.samples.push({
       t: this.time(), duration, state: this.connection, rttMs: this.rtt, ...layout,
       nativeKeyboard: view.nativeKeyboard, wasm: view.wasm, frameThread: view.frameThread, decodeThread: view.decodeThread,
-      scaling: view.scaling, gpuSetupMs: view.gpuSetupMs,
+      frameQueue: view.frameQueue, scaling: view.scaling, gpuSetupMs: view.gpuSetupMs,
       screen: view.screen, quality: view.quality, mode: view.mode, zoom: Math.round(view.zoom * 100) / 100,
       stretch: view.stretch, queuedBytes: view.queuedBytes, frame: this.frameSize, ...stats,
     });
@@ -172,7 +175,7 @@ export class Diagnostics {
     this.sample();
     this.trim();
     return JSON.stringify({
-      schema: "lan-control-diagnostics/1", ...currentBrowser(),
+      schema: "lan-control-diagnostics/1", webBuild, ...currentBrowser(),
       secureContext: window.isSecureContext, elapsedMs: this.time(), events: this.events, samples: this.samples,
     });
   }
@@ -203,7 +206,7 @@ export class Diagnostics {
       const latency = this.rtt === null ? "等待连接" : this.rtt + " ms";
       const resolution = this.frameSize[0] ? this.frameSize.join("×") : "未接收画面";
       const fps = last && Number(last.duration) > 0 ? Math.round(Number(last.painted) * 1000 / Number(last.duration)) : 0;
-      summary.textContent = [platform, browser + " " + major, latency, resolution, this.paused ? "已暂停" : fps ? fps + " fps" : "暂无新帧"].join(" · ");
+      summary.textContent = [platform, browser + " " + major, latency, resolution, this.paused ? "已暂停" : fps ? fps + " fps" : "暂无新帧", "网页 " + webBuild].join(" · ");
     };
     window.setInterval(() => {
       if (!document.hidden) this.sample();

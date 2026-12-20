@@ -157,6 +157,7 @@ async function run() {
     assert.ok(log.events.some(e => e.event === "fullscreen_request"));
     assert.ok(log.events.some(e => e.event === "mark"));
     assert.ok(log.samples.some(s => s.absolute && s.bottomEdge), JSON.stringify(log.samples));
+    assert.match(log.webBuild, /^[0-9a-f]{10}$/);
     assert.ok(log.samples.some(s => s.png > 0 && s.painted > 0));
     assert.ok(log.samples.some(s => s.quality === "native" && s.painted > 0));
     const sample = log.samples.find(s => s.painted > 0);

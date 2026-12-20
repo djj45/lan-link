@@ -60,6 +60,7 @@ import {
   buildNormMoveCommand,
   buildNormTapCommand,
   buildScreenSubscribeCommand,
+  screenQueue,
   buildScreenUnsubscribeCommand,
   coverZoom,
   ScreenCanvasView,
@@ -151,6 +152,7 @@ class LanControlApp {
   private latestFrameW = 0;
   private latestFrameH = 0;
   private frameCounter = 0;
+  private frameAwaitingPaint = false;
   private lastFpsTickMs = performance.now();
   private measuredFps = 0;
   private fpsIdleTimer?: number;
@@ -164,7 +166,7 @@ class LanControlApp {
       this.scheduleScreenRedraw();
       this.syncLiveScreenViewport(false);
     }
-  });
+  }, this.viewer.macSafari);
   private readonly imageDecoder = new BitmapDecoder(this.viewer.macSafari);
   private readonly screenDecoder = new ScreenDecoder(
     (frame, image) => this.showScreenFrame(frame, image),
@@ -210,6 +212,7 @@ class LanControlApp {
       queuedBytes: this.ws?.bufferedAmount ?? 0,
       wasm: this.currentSession instanceof BackgroundSession ? this.currentSession.variant : wasmVariant,
       frameThread: this.currentSession instanceof BackgroundSession ? "worker" : "page",
+      frameQueue: screenQueue(this.viewer, this.screenQuality, this.currentSession instanceof BackgroundSession),
       scaling: this.screenView.scaling,
       gpuSetupMs: this.screenView.gpuSetupMs,
       decodeThread: this.imageDecoder.thread,
@@ -630,7 +633,8 @@ class LanControlApp {
   }
 
   private syncLiveScreenViewport(immediate = false): void {
-    const zoomed = this.viewer.desktop && this.screenQuality === "native" && this.screenTransform.zoom >= MIN_DETAIL_ZOOM;
+    const zoomed = this.viewer.desktop && this.screenQuality === "native" &&
+      this.screenTransform.zoom >= MIN_DETAIL_ZOOM && !!this.currentTargetViewport()?.detail;
     if (this.viewportSubTimer !== null) {
       // Keep refreshing the crop during a long pan. The callback samples the
       // newest position, so it cannot send a superseded gesture coordinate.
@@ -725,6 +729,7 @@ class LanControlApp {
     window.clearTimeout(this.fpsIdleTimer);
     this.lastHudText = "";
     this.screenHud.textContent = "等待电脑画面…";
+    this.frameAwaitingPaint = false;
     this.screenDecoder.clear();
     this.imageDecoder.clear();
     this.surface.clear();
@@ -773,6 +778,15 @@ class LanControlApp {
       }
     }
 
+    this.frameAwaitingPaint = true;
+    this.scheduleScreenRedraw();
+  }
+
+  private trackScreenPaint(): void {
+    // The decoder can replace a frame before the next animation callback.
+    // Count each new frame that actually reached the canvas once, matching
+    // the diagnostics counter even if the user has paused logging.
+    this.frameAwaitingPaint = false;
     this.frameCounter += 1;
     const now = performance.now();
     if (now - this.lastFpsTickMs >= 500) {
@@ -790,7 +804,6 @@ class LanControlApp {
       this.updateScreenHudText();
     }, 1200);
     this.updateScreenHudText();
-    this.scheduleScreenRedraw();
   }
 
   private currentScreenRotation(physW: number, physH: number): ScreenRotationDeg {
@@ -889,12 +902,17 @@ class LanControlApp {
       this.latestFrameH,
       this.screenTransform,
       (w, h) => this.currentScreenRotation(w, h),
-      this.viewer.macSafari && !["native", "pixel", "auto"].includes(this.screenQuality),
+      // Adaptive 1080p motion also benefits from avoiding a second Retina
+      // resample on the page. A full-size still restores the native canvas.
+      this.viewer.macSafari && this.screenQuality !== "native" && this.screenQuality !== "pixel",
       this.screenQuality === "pixel",
       this.surface.detail,
+      this.viewer.desktop && this.currentSession?.hostPlatform === "windows" && this.screenQuality === "native",
     );
-    if (this.screenQuality === "pixel") this.updateScreenHudText();
-    if (this.surface.image) this.diagnostics.painted(performance.now() - started);
+    if (this.surface.image && this.frameAwaitingPaint) {
+      this.diagnostics.painted(performance.now() - started);
+      this.trackScreenPaint();
+    } else if (this.screenQuality === "pixel") this.updateScreenHudText();
   }
 
   private bindScreenViewer(): void {
@@ -1022,6 +1040,7 @@ class LanControlApp {
     });
     const selectQuality = (next: ScreenQualityName, keepZoom = false) => {
       if (this.screenQuality === next) return;
+      this.diagnostics.sample(); // Close the previous preset's interval before switching.
       if (!keepZoom) this.cancelScreenPointers?.();
       if (next === "pixel" || this.screenQuality === "pixel") {
         if (next === "pixel") this.fitQuality = this.screenQuality;

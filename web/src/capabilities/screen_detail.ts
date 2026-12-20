@@ -9,12 +9,11 @@ export interface DetailLayout {
   previewHeight: number;
 }
 
-// At about 145% a Retina viewport may already exceed the stream's
-// 4096-pixel limit. Avoid requesting a complete 4K frame for such a view.
-export const MIN_DETAIL_ZOOM = 1.44;
-
-export function useDetail(zoom: number, fitsScaledViewport: boolean): boolean {
-  return zoom >= 2 || (zoom >= MIN_DETAIL_ZOOM && !fitsScaledViewport);
+// Near 1.3x on a 2880-pixel display the picture already approaches 4K.
+// For a small window it is cheaper to keep scaling to exact device pixels.
+export const MIN_DETAIL_ZOOM = 1.30;
+export function useDetail(zoom: number, projectedWidth: number, projectedHeight: number): boolean {
+  return zoom >= 2 || (zoom >= MIN_DETAIL_ZOOM && Math.max(projectedWidth, projectedHeight) >= 3600);
 }
 
 // Describe only the visible desktop area. Round the edges out so no part
@@ -25,7 +24,7 @@ export function visibleDetail(rect: ContainedRect, viewW: number, viewH: number)
   const top = Math.max(0, Math.floor(-rect.top / rect.height * 10000));
   const right = Math.min(10000, Math.ceil((viewW - rect.left) / rect.width * 10000));
   const bottom = Math.min(10000, Math.ceil((viewH - rect.top) / rect.height * 10000));
-  if (!(right > left && bottom > top) || (right - left) * (bottom - top) > 54_000_000) return;
+  if (!(right > left && bottom > top) || (right - left) * (bottom - top) > 68_000_000) return;
   return [left,top,right,bottom].join(",");
 }
 
@@ -55,7 +54,7 @@ export function readDetail(view: DataView, fw: number, fh: number): DetailLayout
   const w = Math.max(width, previewWidth), h = height + previewHeight;
   if (!width || !height || x + width > fw || y + height > fh ||
       previewWidth !== Math.ceil(fw / 8) || previewHeight !== Math.ceil(fh / 8) ||
-      h > 4096 || w * h > 5 * 1024 * 1024 || w * h >= fw * fh) return null;
+      h > 4096 || w * h > 6400 * 1024 || w * h >= fw * fh) return null;
   if (view.getUint8(3) === 5) {
     if (view.byteLength < 48 || view.getUint32(24) !== 0x89504e47 || view.getUint32(28) !== 0x0d0a1a0a ||
         view.getUint32(32) !== 13 || view.getUint32(36) !== 0x49484452 ||

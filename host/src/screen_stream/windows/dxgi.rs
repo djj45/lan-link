@@ -1,6 +1,6 @@
 //! DXGI Desktop Duplication capture, D3D11 3D supersampled downscaler, dirty-rect
 //! motion classification, and O(1) hardware cursor patch compositing.
-use std::time::Instant;
+use std::{sync::OnceLock, time::Instant};
 
 use windows::{
     core::{Interface, PCSTR},
@@ -329,6 +329,24 @@ fn compile_hlsl(entry: &[u8], target: &[u8]) -> windows::core::Result<ID3DBlob> 
     blob.ok_or(windows::core::Error::empty())
 }
 
+// Viewport changes need new render targets, not another HLSL compilation.
+// Cache only immutable bytecode. Each capture owns its own device objects.
+fn shader_bytecode(
+    cache: &'static OnceLock<Vec<u8>>,
+    entry: &[u8],
+    target: &[u8],
+) -> windows::core::Result<&'static [u8]> {
+    if let Some(bytes) = cache.get() {
+        return Ok(bytes);
+    }
+    let blob = compile_hlsl(entry, target)?;
+    // The compiler owns this memory until the blob is released below.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    Ok(cache.get_or_init(|| bytes.to_vec()))
+}
+
 /// Downscales desktop frames directly on the D3D11 3D engine (no cross-engine
 /// VideoProcessor queue sync) using a Catmull-Rom + CAS pixel shader.
 struct ShaderScaler {
@@ -349,20 +367,10 @@ impl ShaderScaler {
         src_srv: &ID3D11ShaderResourceView,
         dst_size: (u16, u16),
     ) -> windows::core::Result<Self> {
-        let vs_blob = compile_hlsl(b"vs_main\0", b"vs_4_0\0")?;
-        let ps_blob = compile_hlsl(b"ps_main\0", b"ps_4_0\0")?;
-        let vs_bytes = unsafe {
-            std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer().cast::<u8>(),
-                vs_blob.GetBufferSize(),
-            )
-        };
-        let ps_bytes = unsafe {
-            std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer().cast::<u8>(),
-                ps_blob.GetBufferSize(),
-            )
-        };
+        static VS: OnceLock<Vec<u8>> = OnceLock::new();
+        static PS: OnceLock<Vec<u8>> = OnceLock::new();
+        let vs_bytes = shader_bytecode(&VS, b"vs_main\0", b"vs_4_0\0")?;
+        let ps_bytes = shader_bytecode(&PS, b"ps_main\0", b"ps_4_0\0")?;
 
         let mut vs = None;
         let mut ps = None;
@@ -1248,6 +1256,55 @@ mod tests {
             assert!((f32::from(b) - (128.0 + 107.0 * t)).abs() < 12.0);
             let neutral = rgb(x, 18);
             assert!(neutral.iter().max().unwrap() - neutral.iter().min().unwrap() <= 8);
+        }
+    }
+
+    #[test]
+    fn windowed_retina_preserves_thin_strokes_across_the_two_to_one_boundary() {
+        let mut pixels = Vec::new();
+        for y in 0..80 {
+            for x in 0..1200 {
+                let gray = if x < 400 {
+                    ((x + y) % 2) as u8 * 255
+                } else if x < 800 {
+                    (x % 2) as u8 * 255
+                } else if x % 12 == 0 {
+                    32
+                } else {
+                    255
+                };
+                pixels.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+        }
+        let Some((device, context, srv)) = test_texture(&pixels, (1200, 80)) else {
+            return;
+        };
+        for (w, h) in [(600u16, 40u16), (603, 40), (614, 41), (616, 41)] {
+            let scaler = ShaderScaler::new(&device, &context, &srv, (w, h)).unwrap();
+            let (w, h) = (usize::from(w), usize::from(h));
+            let mut output = vec![0; w * h * 4];
+            copy_mapped_rows(
+                &context,
+                scaler.scale_to_staging(&context),
+                w,
+                h,
+                &mut output,
+            )
+            .unwrap();
+            let row = &output[(h / 2 * w) * 4..(h / 2 * w + w) * 4];
+            for x in (6..w / 3 - 6).chain(w / 3 + 6..2 * w / 3 - 6) {
+                assert!((124..=131).contains(&row[x * 4]), "alias at {w}, {x}");
+            }
+            // Even when vertical rules fall between output centres, each
+            // stroke remains visible. A centred half-size stroke gets contrast.
+            for x in (816..1188).step_by(12) {
+                let i = x * w / 1200;
+                let darkest = (i - 1..=i + 1).map(|j| row[j * 4]).min().unwrap();
+                assert!(darkest < 204, "missing rule at {w}, {i}");
+                if w == 600 {
+                    assert!(darkest < 130);
+                }
+            }
         }
     }
 

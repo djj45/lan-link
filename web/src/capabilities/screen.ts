@@ -63,6 +63,23 @@ export function nativeScreenViewport(
   return { width: w, height: h, stretch };
 }
 
+export function desktopZoomViewport(
+  rect: ContainedRect, cssW: number, cssH: number,
+  device: {width: number; height: number}, zoom: number,
+): ScreenTargetViewport | undefined {
+  if (cssW <= 0 || cssH <= 0) return;
+  // Letterbox bars are not transmitted. Don't fall back to 4K just because
+  // the unused horizontal space in a short Safari window exceeds the cap.
+  const w = Math.round(rect.width * device.width / cssW);
+  const h = Math.round(rect.height * device.height / cssH);
+  if (![w,h].every(n => Number.isFinite(n) && n > 0)) return;
+  if (useDetail(zoom, w, h)) {
+    const detail = visibleDetail(rect, cssW, cssH);
+    if (detail) return {...device, stretch: false, detail};
+  }
+  return nativeScreenViewport(w, h, 1, false);
+}
+
 // Fit normally scales by min(view/frame). Inverting that scale lets one
 // received pixel land on one physical display pixel, independent of DPR.
 export function sourcePixelZoom(viewW: number, viewH: number, frameW: number, frameH: number): number {
@@ -117,6 +134,13 @@ export function decodeScreenFrame(bytes: Uint8Array): DecodedScreenFrame | null 
   };
 }
 
+export function screenQueue(
+  viewer: ReturnType<typeof viewerProfile>, preset: ScreenQualityName, backgroundFrames: boolean,
+): "latest" | "pipeline" {
+  // All worker presets can overlap ordered authentication with decode.
+  return viewer.desktop && !backgroundFrames && (viewer.macSafari || preset === "auto") ? "latest" : "pipeline";
+}
+
 export function buildScreenSubscribeCommand(
   reqId: string,
   preset: ScreenQualityName = "native",
@@ -133,9 +157,7 @@ export function buildScreenSubscribeCommand(
   if (viewer?.desktop) {
     args.cursor = "local";
     if (preset === "native" || preset === "pixel" || preset === "auto") args.still = "png";
-    // The worker can authenticate the next native frame during image decode.
-    const pipeline = backgroundFrames && (preset === "native" || preset === "pixel");
-    if ((viewer.macSafari && !pipeline) || preset === "auto") args.queue = "latest";
+    if (screenQueue(viewer, preset, backgroundFrames) === "latest") args.queue = "latest";
     if (viewer.macSafari && (preset === "native" || preset === "pixel")) args.regions = "png";
     if (preset === "auto") args.motion = "1080";
   }
@@ -495,18 +517,32 @@ export function snapRectToDevicePixels(
   cssLogicalH: number,
   devLogicalW: number,
   devLogicalH: number,
+  source?: { width: number; height: number },
 ): ContainedRect {
   if (cssLogicalW <= 0 || cssLogicalH <= 0 || devLogicalW <= 0 || devLogicalH <= 0) {
     return { left: 0, top: 0, width: 0, height: 0 };
   }
   const scaleX = devLogicalW / cssLogicalW;
   const scaleY = devLogicalH / cssLogicalH;
-  return {
+  const rect = {
     left: Math.round(cssRect.left * scaleX),
     top: Math.round(cssRect.top * scaleY),
     width: Math.round(cssRect.width * scaleX),
     height: Math.round(cssRect.height * scaleY),
   };
+  if (source) {
+    // A single physical pixel of height rounding in a 16:9 window can
+    // add two to its fitted width. Avoid an expensive full-canvas rescale
+    // for that extra row, without clipping more of an oversized image.
+    const dx = rect.width - source.width, dy = rect.height - source.height;
+    if (dx >= -1 && dx <= 2 && dy >= -1 && dy <= 2 && (dx <= 1 || dy <= 1)) {
+      rect.left += Math.trunc(dx / 2);
+      rect.top += Math.trunc(dy / 2);
+      rect.width = source.width;
+      rect.height = source.height;
+    }
+  }
+  return rect;
 }
 
 /**
@@ -794,7 +830,11 @@ export class ScreenDecoder {
         if (version === this.version) {
           this.draw(frame, bitmap);
           decoded = true;
-          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start, !!frame.region, !!frame.detail);
+          // PNG IHDR stores the colour type at byte 25. Count motion
+          // palettes separately from the later full-colour idle refresh.
+          const indexed = !!frame.png && !frame.detail && !frame.region && frame.jpegBytes[25] === 3;
+          this.stats?.decoded(frame.width, frame.height, !!frame.png, performance.now() - start,
+            !!frame.region, !!frame.detail, indexed);
         } else bitmap.close();
       } catch {
         if (version === this.version) this.stats?.count("errors");
@@ -833,7 +873,10 @@ export class ScreenCanvasView {
   private readonly floatZoomBtn: HTMLElement | null;
   private readonly coverBtn = document.getElementById("btn-float-cover")!;
 
-  constructor(onResize: () => void) {
+  private readonly macSafari: boolean;
+
+  constructor(onResize: () => void, macSafari = false) {
+    this.macSafari = macSafari;
     this.magnifier = new Magnifier(onResize);
     this.stage = document.getElementById("screen-stage")!;
     this.canvas = document.getElementById("screen-canvas") as HTMLCanvasElement;
@@ -915,11 +958,11 @@ export class ScreenCanvasView {
     const rot = resolveRot(this.cssW, this.cssH);
     const logicalDev = toLogicalViewportSize(baseDevW, baseDevH, rot);
     const scaled = nativeScreenViewport(logicalDev.width, logicalDev.height, transform.zoom, transform.stretchFill);
-    if (desktopFrame && preset === "native" && useDetail(transform.zoom, !!scaled) && !transform.stretchFill &&
+    if (desktopFrame && preset === "native" && transform.zoom > 1 && !transform.stretchFill &&
         !transform.keyboardOpen && rot === 0 && desktopFrame.width > 0 && desktopFrame.height > 0) {
       const rect = transform.computeImageRect(this.cssW, this.cssH, desktopFrame.width, desktopFrame.height);
-      const detail = visibleDetail(rect, this.cssW, this.cssH);
-      if (detail) return {width: logicalDev.width, height: logicalDev.height, stretch: false, detail};
+      const target = desktopZoomViewport(rect, this.cssW, this.cssH, logicalDev, transform.zoom);
+      if (target) return target;
     }
     return scaled;
   }
@@ -1017,6 +1060,7 @@ export class ScreenCanvasView {
 
   clear(): void {
     this.magnifier.clear();
+    this.canvas.style.imageRendering = "";
     this.previewDrag(null, false);
     this.coverBtn.classList.add("hidden");
     this.stage.classList.remove("controls-over-image");
@@ -1063,6 +1107,7 @@ export class ScreenCanvasView {
     limitBackingStore = false,
     pixels = false,
     detail?: DetailLayout,
+    desktopZoom = false,
   ): void {
     if (this.cssW <= 0 || this.cssH <= 0) this.refreshSize();
     const cssW = this.cssW;
@@ -1110,19 +1155,21 @@ export class ScreenCanvasView {
       cssLogical.height,
       devLogical.width,
       devLogical.height,
+      { width: frameW, height: frameH },
     );
-    if (
-      Math.abs(devRect.width - frameW) <= 1 &&
-      Math.abs(devRect.height - frameH) <= 1
-    ) {
-      devRect.left += Math.trunc((devRect.width - frameW) / 2);
-      devRect.top += Math.trunc((devRect.height - frameH) / 2);
-      devRect.width = frameW;
-      devRect.height = frameH;
-    }
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     const exactOneToOne = devRect.width === frameW && devRect.height === frameH;
+    if (this.macSafari) {
+      // At 542.5 CSS px on Retina, WebKit may resample a 1085 px canvas
+      // even when drawImage is 1:1. Avoid that extra compositor filter
+      // only when both the frame and the backing store match device pixels.
+      const dpr = window.devicePixelRatio || 1;
+      const direct = exactOneToOne && !detail && rot === 0 && (window.visualViewport?.scale ?? 1) === 1 &&
+        devW === Math.round(cssW * dpr) && devH === Math.round(cssH * dpr);
+      const sampling = direct ? "pixelated" : "";
+      if (this.canvas.style.imageRendering !== sampling) this.canvas.style.imageRendering = sampling;
+    }
     ctx.imageSmoothingEnabled = !exactOneToOne;
     if (!exactOneToOne) {
       ctx.imageSmoothingQuality = limitBackingStore ? "medium" : "high";
@@ -1161,7 +1208,8 @@ export class ScreenCanvasView {
       }
     }
 
-    this.magnifier.draw(ctx, bitmap, devRect, devLogical.width, devLogical.height, frameW, frameH, detail, rot === 0);
+    const previewZoom = desktopZoom && transform.zoom > 1 && !transform.stretchFill && !transform.keyboardOpen;
+    this.magnifier.draw(ctx, bitmap, devRect, devLogical.width, devLogical.height, frameW, frameH, detail, rot === 0, previewZoom);
     ctx.restore();
     if (this.previewRaf === null) this.drawPreview();
   }

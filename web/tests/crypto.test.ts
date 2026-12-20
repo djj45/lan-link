@@ -98,6 +98,42 @@ test("matches RFC 8439 ChaCha20-Poly1305 sunscreen vector and rejects tampered c
   assert.throws(() => chacha20Poly1305Open(key, nonce, aad, tampered), /authentication_failed/);
 });
 
+test("owned socket buffers are reused only after ordered authentication, including across size changes", () => {
+  const key = new Uint8Array(32).fill(53), salt = new Uint8Array(16).fill(81);
+  const host = WsCipherSession.newHost(key, salt), viewer = WsCipherSession.newClient(key, salt);
+  const payload = new Uint8Array(312_291).fill(79);
+  const first = host.sealFrame(WS_KIND_BINARY, payload);
+  const replay = first.slice();
+  const second = host.sealFrame(WS_KIND_TEXT, utf8Encode("text"));
+  assert.throws(() => viewer.openSocketFrame(second.buffer), /ws_replay_or_out_of_order/);
+  for (const offset of [0, 400, first.length - 1]) {
+    const bad = first.slice();
+    bad[offset] ^= offset === 0 ? 3 : 1;
+    const saved = bad.slice();
+    assert.throws(() => viewer.openSocketFrame(bad.buffer), /authentication_failed/);
+    assert.deepEqual(bad, saved);
+  }
+  const opened = viewer.openSocketFrame(first.buffer);
+  assert.equal(opened.kind, WS_KIND_BINARY);
+  assert.equal(opened.payload.buffer, first.buffer);
+  assert.deepEqual(opened.payload, payload);
+  const copy = structuredClone(opened.payload, {transfer:[first.buffer]});
+  assert.equal(first.byteLength, 0);
+  assert.throws(() => viewer.openSocketFrame(replay.buffer), /ws_replay_or_out_of_order/);
+  assert.equal(utf8Decode(viewer.openSocketFrame(second.buffer).payload), "text");
+  for (const n of [32768, 524288, 20000, 4*1024*1024-25, 4*1024*1024, 20]) {
+    const data = new Uint8Array(n).fill(n % 251);
+    const wire = host.sealFrame(WS_KIND_BINARY, data);
+    const result = viewer.openSocketFrame(wire.buffer);
+    assert.equal(result.payload.buffer === wire.buffer, wire.length >= 16384 && wire.length <= 4*1024*1024);
+    assert.deepEqual(result.payload, data);
+  }
+  assert.deepEqual(copy, payload);
+  host.destroy();
+  viewer.destroy();
+  assert.throws(() => viewer.openSocketFrame(new ArrayBuffer(40000)), /session_closed/);
+});
+
 test("matches Rust protocol framing, anti-replay sequence numbers, and LANCRY1 chunked streaming", () => {
   const ecdh = hexDecode("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
   const clientPub = hexDecode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");

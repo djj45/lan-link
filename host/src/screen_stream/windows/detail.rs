@@ -6,6 +6,7 @@ use crate::screen_stream::DetailWindow;
 
 const PREVIEW_STEP: usize = 8;
 const MAX_PIXELS: usize = 5 * 1024 * 1024;
+const WIDE_MAX_PIXELS: usize = 6400 * 1024;
 
 fn axis(first: u16, last: u16, side: usize, divisor: usize) -> (usize, usize) {
     let low = usize::from(first) * side / 10000;
@@ -28,6 +29,14 @@ fn pack(
         return None;
     }
     let [x0, y0, x1, y1] = window.0;
+    // Older viewers only request windows up to 54% of the source and
+    // validate against 5 Mi pixels. Preserve their original decode limit.
+    let area = u32::from(x1 - x0) * u32::from(y1 - y0);
+    let limit = if area > 54_000_000 {
+        WIDE_MAX_PIXELS
+    } else {
+        MAX_PIXELS
+    };
     let pw = w.div_ceil(PREVIEW_STEP);
     let ph = h.div_ceil(PREVIEW_STEP);
     // At intermediate zoom a fixed guard band can tip a valid viewport
@@ -36,8 +45,7 @@ fn pack(
         let (x, width) = axis(x0, x1, w, divisor);
         let (y, height) = axis(y0, y1, h, divisor);
         let count = width.max(pw) * (height + ph);
-        (height + ph <= 4096 && count <= MAX_PIXELS && count < w * h)
-            .then_some((x, y, width, height))
+        (height + ph <= 4096 && count <= limit && count < w * h).then_some((x, y, width, height))
     })?;
     let stride = width.max(pw);
     let rows = height + ph;
@@ -184,6 +192,16 @@ mod tests {
             assert!(x <= x0 * 3840 / 10000 && y <= y0 * 2160 / 10000);
             assert!(x + cw >= (x1 * 3840).div_ceil(10000) && y + ch >= (y1 * 2160).div_ceil(10000));
         }
+    }
+
+    #[test]
+    fn first_retina_crop_at_130_percent_is_bounded_and_keeps_every_visible_pixel() {
+        let src = vec![0; 3840 * 2160 * 4];
+        let mut image = Vec::new();
+        let bounds = DetailWindow([1153, 712, 8847, 9288]);
+        let [x, y, w, h, _, _] = pack(&src, (3840, 2160), bounds, &mut image).unwrap();
+        assert!(image.len() <= WIDE_MAX_PIXELS * 4);
+        assert!(x <= 442 && y <= 153 && x + w >= 3398 && y + h >= 2007);
     }
 
     #[test]

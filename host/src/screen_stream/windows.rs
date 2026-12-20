@@ -6,6 +6,7 @@
 //! travel to WebSocket tasks.
 pub(super) mod detail;
 mod dxgi;
+mod motion_png;
 mod region;
 
 use std::{
@@ -32,10 +33,21 @@ use crate::windows_desktop::interactive;
 const LARGE_FRAME_PIXELS: usize = 5_000_000; // > ~2880x1700 (e.g. full 4K 3840x2160)
 const MEDIUM_FRAME_PIXELS: usize = 2_500_000; // > 1920x1080 (e.g. 2.5K)
 const NATIVE_SETTLED_JPEG_QUALITY: u8 = 97;
-const SETTLE_DELAY: Duration = Duration::from_millis(150);
 const DXGI_RETRY_BACKOFF: Duration = Duration::from_secs(3);
 const ENCODE_WORKERS: usize = 2;
 const MAX_RECYCLED_BUFFERS: usize = 3;
+
+// Keep expensive full-frame refreshes out of short wheel/trackpad pauses.
+// Small crops and JPEG-only streams can still refine quickly.
+fn settle_delay(desktop: DesktopStream, size: (u16, u16)) -> Duration {
+    let large_png = matches!(desktop, DesktopStream::Text | DesktopStream::Regions)
+        && u32::from(size.0) * u32::from(size.1) > 2_000_000;
+    Duration::from_millis(if large_png || desktop == DesktopStream::Adaptive {
+        450
+    } else {
+        150
+    })
+}
 
 /// Target capture frame rate on Windows DXGI. All presets unlock up to 60 fps
 /// while WebSocket ack backpressure adapts smoothly to the client and Wi-Fi link.
@@ -166,7 +178,10 @@ fn encode_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>, text_crop: boo
     let mut encoder = png::Encoder::new(&mut *out, w.into(), h.into());
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    if text_crop {
+    if text_crop
+        || (pixels.len() > 2_000_000 * 4
+            && motion_png::looks_like_text(pixels.as_chunks::<4>().0, w.into()))
+    {
         // Repeated glyphs and solid fills compress well across rows. Sub
         // filtering breaks those matches and makes text scrolls much larger.
         encoder.set_deflate_compression(png::DeflateCompression::Level(1));
@@ -182,7 +197,9 @@ fn encode_png(pixels: &[u8], size: (u16, u16), out: &mut Vec<u8>, text_crop: boo
 }
 
 fn motion_size(desktop: DesktopStream, size: (u16, u16)) -> (u16, u16) {
-    if desktop != DesktopStream::Adaptive {
+    // Safari's 1929x1085 window is only 0.47% wider than 1080p. Keep
+    // device pixels aligned instead of reallocating two nearly equal targets.
+    if desktop != DesktopStream::Adaptive || (size.0 <= 1939 && size.1 <= 1090) {
         return size;
     }
     let scale = 1.0_f64
@@ -475,6 +492,7 @@ impl Drop for Surface {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Encoding {
     Jpeg,
+    TextMotion,
     Still,
     Reference,
     Local,
@@ -495,6 +513,7 @@ impl Encoding {
         match desktop {
             DesktopStream::Detail(window) => Self::Detail(window, false),
             DesktopStream::Regions if local => Self::Local,
+            DesktopStream::Regions => Self::TextMotion,
             _ => Self::Jpeg,
         }
     }
@@ -668,6 +687,7 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
     let mut encoded_buf = Vec::<u8>::with_capacity(512 * 1024);
     let mut region_buf = Vec::new();
     let mut detail_buf = Vec::new();
+    let mut motion = motion_png::MotionPng::default();
     loop {
         let (job, reference) = {
             let mut state = lock.lock().expect("encode pool lock");
@@ -704,6 +724,8 @@ fn encode_worker_loop(shared: Arc<(Mutex<PoolState>, Condvar)>, ctx: Arc<SharedC
         };
         let encoded = if layout.is_some() {
             Some(())
+        } else if job.encoding == Encoding::TextMotion {
+            motion.encode(&job.pixels, job.size, &mut encoded_buf)
         } else if job.encoding.lossless() {
             encode_still_png(&job.pixels, job.size, &mut encoded_buf)
         } else {
@@ -878,6 +900,7 @@ impl Worker {
                     let still_encoding = Encoding::still(config.desktop);
                     let lossless = still_encoding.lossless();
                     let regions = config.desktop == DesktopStream::Regions;
+                    let settle_after = settle_delay(config.desktop, still_size);
                     let size = motion_size(config.desktop, still_size);
                     let motion_preset = if config.desktop == DesktopStream::Adaptive {
                         ScreenQualityPreset::Balanced
@@ -946,7 +969,7 @@ impl Worker {
                                         cap.pixels(),
                                     );
                                     pending_settle_at =
-                                        lossless.then(|| Instant::now() + SETTLE_DELAY);
+                                        lossless.then(|| Instant::now() + settle_after);
                                 }
                                 Ok(false) => {
                                     sent_initial_fallback = false;
@@ -1013,10 +1036,7 @@ impl Worker {
                                 };
                                 // Don't alternate between two resolutions on every caret blink.
                                 // Keep isolated small changes at full size once motion has settled.
-                                let detailed = lossless
-                                    && settled
-                                    && !major_motion
-                                    && pending_settle_at.is_none();
+                                let detailed = lossless && settled && !major_motion;
                                 let high = detailed
                                     .then(|| cap.still_pixels(still_size).ok())
                                     .flatten();
@@ -1036,12 +1056,13 @@ impl Worker {
                                 );
                                 // Hover/caret updates must stay at the settled resolution.
                                 // Avoid a second full PNG for each local, lossless update.
-                                settled = detailed && regions;
+                                settled = detailed
+                                    && (regions || config.desktop == DesktopStream::Adaptive);
                                 next_capture_at = Some(acquired_at + pace_interval);
-                                pending_settle_at = (!settled
+                                pending_settle_at = (!(detailed && regions)
                                     && (lossless
                                         || needs_settle_after(config.preset, size, motion)))
-                                .then(|| Instant::now() + SETTLE_DELAY);
+                                .then(|| Instant::now() + settle_after);
                             }
                             Ok(
                                 DxgiStep::Timeout
@@ -1169,7 +1190,7 @@ impl Worker {
                             Encoding::motion(config.desktop, settled),
                             pixels,
                         );
-                        pending_settle_at = lossless.then(|| Instant::now() + SETTLE_DELAY);
+                        pending_settle_at = lossless.then(|| Instant::now() + settle_after);
                         Some(true)
                     });
 
@@ -1243,6 +1264,32 @@ mod tests {
     }
 
     #[test]
+    fn large_still_restores_colours_merged_during_motion() {
+        let (w, h) = (1929, 1085);
+        let mut pixels = [255; 4].repeat(w * h);
+        for y in 0..h {
+            let at = (y * w + 9) * 4;
+            pixels[at..at + 4].copy_from_slice(&[250, 253, 252, 255]);
+        }
+        let mut buf = Vec::new();
+        let size = (w as u16, h as u16);
+        motion_png::MotionPng::default()
+            .encode(&pixels, size, &mut buf)
+            .unwrap();
+        assert_eq!(buf[25], png::ColorType::Indexed as u8);
+        encode_still_png(&pixels, size, &mut buf).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&buf))
+            .read_info()
+            .unwrap();
+        let mut rgb = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut rgb).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        for row in rgb.chunks_exact(w * 3) {
+            assert_eq!(row[24..33], [255, 255, 255, 252, 253, 250, 255, 255, 255]);
+        }
+    }
+
+    #[test]
     fn only_adaptive_desktops_limit_motion_size_and_never_upscale() {
         let size = (2880, 1620);
         assert_eq!(motion_size(DesktopStream::Shared, size), size);
@@ -1253,6 +1300,39 @@ mod tests {
             (1728, 1080)
         );
         assert_eq!(motion_size(DesktopStream::Adaptive, (960, 540)), (960, 540));
+        assert_eq!(
+            motion_size(DesktopStream::Adaptive, (1929, 1085)),
+            (1929, 1085)
+        );
+        assert_eq!(
+            motion_size(DesktopStream::Adaptive, (2048, 1152)),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn brief_scroll_gaps_do_not_trigger_full_retina_pngs() {
+        let slow = Duration::from_millis(450);
+        let fast = Duration::from_millis(150);
+        for desktop in [
+            DesktopStream::Adaptive,
+            DesktopStream::Text,
+            DesktopStream::Regions,
+        ] {
+            for size in [(1929, 1085), (2880, 1620), (3840, 2160)] {
+                assert_eq!(settle_delay(desktop, size), slow);
+            }
+        }
+        assert_eq!(settle_delay(DesktopStream::Shared, (3840, 2160)), fast);
+        assert_eq!(settle_delay(DesktopStream::Text, (1280, 720)), fast);
+        assert_eq!(settle_delay(DesktopStream::Adaptive, (1280, 720)), slow);
+        assert_eq!(
+            settle_delay(
+                DesktopStream::Detail(DetailWindow([0, 0, 2500, 2800])),
+                (3840, 2160)
+            ),
+            fast
+        );
     }
 
     #[test]
